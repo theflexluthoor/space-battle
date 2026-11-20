@@ -1,0 +1,12 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\SpaceBattle.Contracts\SpaceBattle.Contracts.csproj" />
+    <ProjectReference Include="..\SpaceBattle.BattleCore\SpaceBattle.BattleCore.csproj" />
+    <ProjectReference Include="..\SpaceBattle.Rules\SpaceBattle.Rules.csproj" />
+    <ProjectReference Include="..\SpaceBattle.Tournament\SpaceBattle.Tournament.csproj" />
+  </ItemGroup>
+</Project>

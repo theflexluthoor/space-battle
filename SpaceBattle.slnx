@@ -1,0 +1,15 @@
+<Solution>
+  <Folder Name="/src/">
+    <Project Path="src/SpaceBattle.App/SpaceBattle.App.csproj" />
+    <Project Path="src/SpaceBattle.BattleCore/SpaceBattle.BattleCore.csproj" />
+    <Project Path="src/SpaceBattle.Contracts/SpaceBattle.Contracts.csproj" />
+    <Project Path="src/SpaceBattle.Rules/SpaceBattle.Rules.csproj" />
+    <Project Path="src/SpaceBattle.Tournament/SpaceBattle.Tournament.csproj" />
+  </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/SpaceBattle.Architecture.Tests/SpaceBattle.Architecture.Tests.csproj" />
+    <Project Path="tests/SpaceBattle.BattleCore.Tests/SpaceBattle.BattleCore.Tests.csproj" />
+    <Project Path="tests/SpaceBattle.Rules.Tests/SpaceBattle.Rules.Tests.csproj" />
+    <Project Path="tests/SpaceBattle.Tournament.Tests/SpaceBattle.Tournament.Tests.csproj" />
+  </Folder>
+</Solution>

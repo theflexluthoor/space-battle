@@ -1,0 +1,6 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <ItemGroup>
+    <ProjectReference Include="..\SpaceBattle.BattleCore\SpaceBattle.BattleCore.csproj" />
+    <ProjectReference Include="..\SpaceBattle.Contracts\SpaceBattle.Contracts.csproj" />
+  </ItemGroup>
+</Project>

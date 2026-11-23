@@ -48,7 +48,7 @@
 
 | Шаг | Статус | Фаза | Краткое название | Потоки / Hot Spots | Ключевые паттерны |
 |---:|:---:|---|---|---|---|
-| **01** | `[ ]` | Фундамент | Контракты обмена и базовые примитивы | Связь `3 → 5` | Strongly Typed ID, Result Pattern, Pub-Sub |
+| **01** | `[x]` | Фундамент | Контракты обмена и базовые примитивы | Связь `3 → 5` | Strongly Typed ID, Result Pattern, Pub-Sub |
 | **02** | `[ ]` | Фундамент | Архитектурные фитнес-тесты границ | Все границы | Fitness Functions, Dependency Rule |
 | **03** | `[ ]` | Контекст 3 | Математика, каталоги кораблей и оружия | `3.7`, `3.8` | Value Object, Factory Method, Catalog |
 | **04** | `[ ]` | Контекст 3 | Корабль, ракета, флотилия и команды | `3.2`–`3.4`, `3.10` | Aggregate Root, Builder, Command, Port |
@@ -72,13 +72,13 @@
 ### Фаза 0. Архитектурный фундамент, контракты и тесты границ
 
 #### Шаг 1. Интеграционные контракты и базовые примитивы (`SpaceBattle.Contracts`)
-- **Статус:** `[ ] Не начат`
+- **Статус:** `[x] Выполнен`
 - **Покрытие Event Storming:** межконтекстный контракт `BattleCore (3) → Tournament (5)`, базовые примитивы событий и результатов.
-- **Проекты:** `SpaceBattle.Contracts`.
+- **Проекты:** `SpaceBattle.Contracts`, `tests/SpaceBattle.Contracts.Tests`.
 - **Что реализуется:**
   - Сильно типизированные идентификаторы (`readonly record struct`): `SessionId`, `PlayerId`, `FleetId`, `ShipId`, `MissileId`, `SeasonId`, `RuleId`.
   - Базовые маркерные интерфейсы событий: `IDomainEvent`, `IIntegrationEvent`.
-  - Контракты межконтекстной шины: `IIntegrationEventPublisher`, `IIntegrationEventHandler<TEvent>`.
+  - Контракты межконтекстной шины: `IIntegrationEventPublisher`, `IIntegrationEventConsumer<TEvent>`.
   - Интеграционное событие `BattleSessionCompletedEvent` (`SessionId`, участники, исход – победитель или ничья, признак рейтингового матча, длительность в тактах, `CompletedAtUtc`).
   - Унифицированный тип бизнес-результата `DomainResult` / `DomainResult<T>` и `DomainError` (разделение ожидаемых доменных отказов и системных исключений).
   - Удаление шаблонного `src/SpaceBattle.Contracts/Class1.cs`.
@@ -89,10 +89,23 @@
 <details>
 <summary><strong>Отчёт по реализации (для защиты) – Шаг 1</strong></summary>
 
-- **Созданные/изменённые файлы:** _(заполняется после реализации)_
-- **Применённые паттерны и принципы SOLID:** _(заполняется после реализации)_
-- **Закрытые инварианты / риски:** _(заполняется после реализации)_
-- **Тезисы для защиты:** _(заполняется после реализации)_
+- **Созданные/изменённые файлы:**
+  - `src/SpaceBattle.Contracts/Identifiers/`: `SessionId.cs`, `PlayerId.cs`, `FleetId.cs`, `ShipId.cs`, `MissileId.cs`, `SeasonId.cs`, `RuleId.cs` (удалён шаблонный `Class1.cs`).
+  - `src/SpaceBattle.Contracts/Results/`: `DomainError.cs`, `DomainResult.cs`, `DomainResultOfT.cs`.
+  - `src/SpaceBattle.Contracts/Events/`: `IDomainEvent.cs`, `IIntegrationEvent.cs`, `IIntegrationEventPublisher.cs`, `IIntegrationEventConsumer.cs`, `BattleOutcome.cs`, `BattleSessionCompletedEvent.cs`.
+  - `tests/SpaceBattle.Contracts.Tests/`: добавлен тестовый проект (подключён в `SpaceBattle.slnx`) с наборами `IdentifiersTests`, `DomainResultTests`, `BattleSessionCompletedEventTests`.
+- **Применённые паттерны и принципы SOLID:**
+  - **Strongly Typed ID (`readonly record struct`):** вместо «сырых» `Guid` и `string` каждый идентификатор – отдельный неизменяемый тип значения с `IComparable<T>` и операторами сравнения. Исключает ошибки вида «передал `FleetId` вместо `PlayerId`» на этапе компиляции и даёт детерминированную сортировку (задел под `HS-6`, `HS-8`, `HS-9`, `HS-11`).
+  - **Result Pattern (`DomainResult`, `DomainResult<T>`, `DomainError`):** ожидаемые бизнес-отказы (нехватка топлива, пустой БК, запрет деактивации) передаются явно как значения с методами `Map`, `Bind`, `Match` и атрибутами `[MemberNotNullWhen]`, без использования исключений для управления потоком. Фабрики `Success<T>` / `Failure<T>` вынесены в не-generic `DomainResult` (соблюдение правила статанализа `CA1000`).
+  - **Static Factory Method (`BattleSessionCompletedEvent.CreateVictory` / `CreateDraw`):** закрытый конструктор и две фабрики делают невозможным создание невалидного состояния события (победа без `WinnerId`, победитель вне участников, ничья с победителем или матч игрока с самим собой).
+  - **ISP и DIP (`IIntegrationEventPublisher`, `IIntegrationEventConsumer<in TEvent>`):** узкие контракты публикации и контравариантной обработки позволяют `BattleCore` публиковать `BattleSessionCompletedEvent`, а `Tournament` – обрабатывать его без прямой зависимости друг от друга и без привязки к конкретной шине (in-memory, RabbitMQ, Kafka).
+- **Закрытые инварианты / риски:**
+  - Запрет пустых идентификаторов и пустых кодов ошибок на границе создания (`From`, `Parse`, `Create`).
+  - Автоматическая нормализация времени событий к UTC (`ToUniversalTime()`).
+  - Предусмотрены поля `SessionId` (идемпотентность пересчёта рейтинга в Контексте 5) и `TotalTicks` (детекция фиктивных коротких матчей в `HS-10`).
+- **Тезисы для защиты:**
+  - *Почему `SpaceBattle.Contracts` вынесен отдельно?* Чтобы Контекст 3 (`BattleCore`) и Контекст 5 (`Tournament`) общались только через стабильный иммутабельный контракт, а компилятор физически запрещал утечку доменных сущностей (`SpaceShip`, `MissileEntity`) в рейтинговую подсистему.
+  - *Почему `Result Pattern`, а не исключения?* Исключения сигнализируют о баге или сбое среды; бизнес-блокировка манёвра из-за отсутствия топлива – штатный сценарий домена, который быстрее, чище и безопаснее выражать через `DomainResult` (и это же поддерживает LSP в цепочке интерцепторов).
 
 </details>
 
@@ -398,7 +411,7 @@
   - Стратегия расчёта рейтинга `IRatingCalculator` + `EloRatingCalculator` (поддержка победы, поражения и ничьей).
   - Политика противодействия сговору `IAntiWinTradingPolicy` + `SlidingWindowAntiWinTradingPolicy` (**решение `HS-10`**: деградация коэффициента прироста при частых повторных боях одной пары оппонентов в окне времени и при подозрительно коротких «сливах» ниже порога тактов).
   - Порты репозиториев и адаптеры в памяти: `IPlayerProfileRepository`, `IProcessedSessionStore`, `IActiveBattleChecker` (порт границы с Контекстом 2/3).
-  - Обработчик `BattleSessionCompletedHandler : IIntegrationEventHandler<BattleSessionCompletedEvent>`:
+  - Обработчик `BattleSessionCompletedHandler : IIntegrationEventConsumer<BattleSessionCompletedEvent>`:
     - проверка идемпотентности по `SessionId` (повторная доставка того же события не меняет рейтинг);
     - пропуск нерейтинговых матчей;
     - расчёт, валидация анти-сговора и обновление профилей.

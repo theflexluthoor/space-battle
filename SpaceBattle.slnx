@@ -9,6 +9,7 @@
   <Folder Name="/tests/">
     <Project Path="tests/SpaceBattle.Architecture.Tests/SpaceBattle.Architecture.Tests.csproj" />
     <Project Path="tests/SpaceBattle.BattleCore.Tests/SpaceBattle.BattleCore.Tests.csproj" />
+    <Project Path="tests/SpaceBattle.Contracts.Tests/SpaceBattle.Contracts.Tests.csproj" />
     <Project Path="tests/SpaceBattle.Rules.Tests/SpaceBattle.Rules.Tests.csproj" />
     <Project Path="tests/SpaceBattle.Tournament.Tests/SpaceBattle.Tournament.Tests.csproj" />
   </Folder>

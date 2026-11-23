@@ -1,0 +1,3 @@
+[*.cs]
+# Allow underscores in unit test method names (Method_Scenario_ExpectedOutcome convention)
+dotnet_diagnostic.CA1707.severity = none

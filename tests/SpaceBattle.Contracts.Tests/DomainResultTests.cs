@@ -1,3 +1,4 @@
+using System.Globalization;
 using SpaceBattle.Contracts.Results;
 
 namespace SpaceBattle.Contracts.Tests;
@@ -29,6 +30,8 @@ public sealed class DomainResultTests
         Assert.True(result.IsFailure);
         Assert.NotNull(result.Error);
         Assert.Equal("Fuel.Insufficient", result.Error.Code);
+        Assert.Equal("Not enough fuel for maneuver.", result.Error.Message);
+        Assert.Equal("Fuel.Insufficient: Not enough fuel for maneuver.", result.Error.ToString());
 
         string matched = result.Match(
             onSuccess: static () => "ok",
@@ -38,7 +41,16 @@ public sealed class DomainResultTests
     }
 
     [Fact]
-    public void GenericSuccess_ShouldExposeValueAndSupportMapAndBind()
+    public void ProtectedConstructor_WithInconsistentState_ShouldThrowArgumentException()
+    {
+        DomainError error = new("Domain.Invalid", "Invalid state.");
+
+        Assert.Throws<ArgumentException>(() => new TestableDomainResult(isSuccess: true, error: error));
+        Assert.Throws<ArgumentException>(() => new TestableDomainResult(isSuccess: false, error: null));
+    }
+
+    [Fact]
+    public void GenericSuccess_ShouldExposeValueAndSupportMapBindAndMatch()
     {
         DomainResult<int> initial = DomainResult.Success(10);
 
@@ -52,27 +64,49 @@ public sealed class DomainResultTests
 
         Assert.True(chained.IsSuccess);
         Assert.Equal(25, chained.Value);
+
+        string matched = chained.Match(
+            onSuccess: static v => v.ToString(CultureInfo.InvariantCulture),
+            onFailure: static error => error.Code);
+
+        Assert.Equal("25", matched);
     }
 
     [Fact]
-    public void GenericFailure_ShouldThrowOnValueAccessAndShortCircuitMapAndBind()
+    public void GenericFailure_ShouldThrowOnValueAccessAndShortCircuitMapBindAndMatch()
     {
-        DomainError expectedError = new("Ammo.Empty", "Ammo bay is empty.");
-        DomainResult<int> failed = DomainResult.Failure<int>(expectedError);
-        bool mapperCalled = false;
+        DomainResult<int> failed = DomainResult.Failure<int>("Ammo.Empty", "Ammo bay is empty.");
+        bool callbackCalled = false;
 
         Assert.False(failed.TryGetValue(out _));
         Assert.Throws<InvalidOperationException>(() => _ = failed.Value);
 
         DomainResult<string> mapped = failed.Map(v =>
         {
-            mapperCalled = true;
-            return v.ToString(System.Globalization.CultureInfo.InvariantCulture);
+            callbackCalled = true;
+            return v.ToString(CultureInfo.InvariantCulture);
         });
 
-        Assert.False(mapperCalled);
+        DomainResult<string> bound = failed.Bind(v =>
+        {
+            callbackCalled = true;
+            return DomainResult.Success(v.ToString(CultureInfo.InvariantCulture));
+        });
+
+        string matched = failed.Match(
+            onSuccess: v =>
+            {
+                callbackCalled = true;
+                return v.ToString(CultureInfo.InvariantCulture);
+            },
+            onFailure: static error => error.Code);
+
+        Assert.False(callbackCalled);
         Assert.True(mapped.IsFailure);
-        Assert.Equal(expectedError, mapped.Error);
+        Assert.True(bound.IsFailure);
+        Assert.Equal("Ammo.Empty", mapped.Error.Code);
+        Assert.Equal("Ammo.Empty", bound.Error.Code);
+        Assert.Equal("Ammo.Empty", matched);
     }
 
     [Fact]
@@ -81,4 +115,7 @@ public sealed class DomainResultTests
         Assert.Throws<ArgumentException>(() => new DomainError("   ", "Message"));
         Assert.Throws<ArgumentException>(() => new DomainError("Code", "   "));
     }
+
+    private sealed class TestableDomainResult(bool isSuccess, DomainError? error)
+        : DomainResult(isSuccess, error);
 }

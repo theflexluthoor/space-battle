@@ -48,8 +48,8 @@ public sealed record BattleSessionCompletedEvent : IIntegrationEvent
 
     public PlayerId? WinnerId { get; }
 
-    public PlayerId? LoserId => Outcome == BattleOutcome.Victory && WinnerId.HasValue
-        ? (WinnerId.Value == FirstPlayerId ? SecondPlayerId : FirstPlayerId)
+    public PlayerId? LoserId => WinnerId is { } winner
+        ? (winner == FirstPlayerId ? SecondPlayerId : FirstPlayerId)
         : null;
 
     public bool IsRated { get; }

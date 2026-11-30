@@ -51,7 +51,7 @@
 | Шаг | Статус | Фаза | Краткое название | Потоки / Hot Spots | Ключевые паттерны |
 |---:|:---:|---|---|---|---|
 | **01** | `[x]` | Фундамент | Контракты обмена и базовые примитивы | Связь `3 → 5` | Strongly Typed ID, Result Pattern, Pub-Sub |
-| **02** | `[ ]` | Фундамент | Архитектурные фитнес-тесты границ | Все границы | Fitness Functions, Dependency Rule |
+| **02** | `[x]` | Фундамент | Архитектурные фитнес-тесты границ | Все границы | Fitness Functions, Dependency Rule |
 | **03** | `[ ]` | Контекст 3 | Математика, каталоги кораблей и оружия | `3.7`, `3.8` | Value Object, Factory Method, Catalog |
 | **04** | `[ ]` | Контекст 3 | Корабль, ракета, флотилия и команды | `3.2`–`3.4`, `3.10` | Aggregate Root, Builder, Command, Port |
 | **05** | `[ ]` | Контекст 3 | CCD-коллизии, урон, сенсоры, победа | `3.5`, `3.9`, `3.11`, `3.12`, `HS-7` | Domain Service, Strategy, Policy |
@@ -115,7 +115,7 @@
 ---
 
 #### Шаг 2. Автоматические архитектурные тесты (`SpaceBattle.Architecture.Tests`)
-- **Статус:** `[ ] Не начат`
+- **Статус:** `[x] Выполнен`
 - **Покрытие Event Storming:** границы всех 3 реализуемых Bounded Contexts и направление зависимостей.
 - **Проекты:** `Directory.Packages.props`, `tests/SpaceBattle.Architecture.Tests`.
 - **Что реализуется:**
@@ -134,10 +134,22 @@
 <details>
 <summary><strong>Отчёт по реализации (для защиты) – Шаг 2</strong></summary>
 
-- **Созданные/изменённые файлы:** _(заполняется после реализации)_
-- **Применённые паттерны и принципы SOLID:** _(заполняется после реализации)_
-- **Закрытые инварианты / риски:** _(заполняется после реализации)_
-- **Тезисы для защиты:** _(заполняется после реализации)_
+- **Созданные/изменённые файлы:**
+  - `Directory.Packages.props` и `tests/SpaceBattle.Architecture.Tests/SpaceBattle.Architecture.Tests.csproj`: подключён пакет `NetArchTest.Rules` `1.3.2` через Central Package Management.
+  - `tests/SpaceBattle.Architecture.Tests/SolutionAssemblies.cs`: централизованный реестр загружаемых сборок (`Assembly.Load` без привязки к шаблонным `Class1.cs`, что защищает тесты от поломки при замене шаблонов реальным кодом).
+  - `tests/SpaceBattle.Architecture.Tests/BoundedContextDependencyTests.cs`: автоматические проверки границ всех 4 сборок (`Contracts`, `BattleCore`, `Rules`, `Tournament`) на двух уровнях – ссылок сборки (`GetReferencedAssemblies()`) и IL-зависимостей типов (`NetArchTest.Rules`), плюс запрет зависимости доменов от `System.Console`.
+  - `tests/SpaceBattle.Architecture.Tests/DomainConventionsTests.cs`: проверки DDD-инвариантов и требований курса (`sealed` + суффикс `Event` + отсутствие мутабельных сеттеров у событий, `readonly struct` + `IComparable<T>` у идентификаторов, **автоматический запрет классического GoF Singleton** и мутабельных `static`-полей, именование интерфейсов на `I`).
+  - Удалён шаблонный `tests/SpaceBattle.Architecture.Tests/UnitTest1.cs`.
+- **Применённые паттерны и принципы SOLID:**
+  - **Architectural Fitness Functions (Эволюционная архитектура):** архитектурные ограничения переведены из текстовых договорённостей в исполняемые автотесты, которые запускаются в GitHub Actions CI на каждом коммите.
+  - **Dependency Rule / DIP и OCP:** тест `BattleCore_ShouldNotDependOnRulesTournamentOrHost` программно доказывает, что Контекст 3 закрыт для модификации со стороны плагинов Контекста 4 и не зависит от Контекста 5; тест `Tournament_ShouldNotDependOnBattleCoreRulesOrHost` гарантирует физическую изоляцию Контекста 5.
+  - **SRP (изоляция UI от домена):** тест `DomainAndContractAssemblies_ShouldNotDependOnSystemConsole` не позволяет «протащить» консольный вывод в ядро или правила (вся будущая 2D-демо останется строго в `SpaceBattle.App`).
+  - **Автоматический контроль запрета GoF Singleton:** тесты `DomainAndContractClasses_ShouldNotImplementClassicGoFSingleton` и `DomainAndContractAssemblies_ShouldNotContainMutableStaticFields` гарантируют отсутствие глобального разделяемого состояния, что критично для детерминизма (`HS-6`, `HS-9`) и многопоточности (`HS-11`, миграция потоков).
+- **Закрытые инварианты / риски:**
+  - Защита от деградации архитектуры (architectural drift) при дальнейшей разработке всех оставшихся 13 шагов.
+  - Двухуровневая проверка ссылок: `GetReferencedAssemblies()` ловит даже «пустую» запрещённую `<ProjectReference>`, а `NetArchTest.Rules` ловит использование запрещённых типов в IL.
+- **Тезисы для защиты:**
+  - *Как вы доказываете, что границы Bounded Contexts и запрет Singleton действительно соблюдаются во всём проекте?* Не словами, а автоматическими архитектурными фитнес-функциями в `SpaceBattle.Architecture.Tests`, которые валят сборку и CI при любой попытке нарушить направление зависимостей, добавить GoF Singleton, мутабельное статическое поле или вызов `Console` в доменный проект.
 
 </details>
 

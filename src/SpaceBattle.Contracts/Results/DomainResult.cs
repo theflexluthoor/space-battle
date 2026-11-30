@@ -7,7 +7,7 @@ namespace SpaceBattle.Contracts.Results;
 /// </summary>
 public class DomainResult
 {
-    private static readonly DomainResult SuccessSingleton = new(isSuccess: true, error: null);
+    private static readonly DomainResult CachedSuccess = new(isSuccess: true, error: null);
 
     protected DomainResult(bool isSuccess, DomainError? error)
     {
@@ -35,7 +35,7 @@ public class DomainResult
 
     public static DomainResult Success()
     {
-        return SuccessSingleton;
+        return CachedSuccess;
     }
 
     public static DomainResult Failure(DomainError error)

@@ -40,6 +40,8 @@
   - Инварианты защищены внутри агрегатов и Value Objects (`readonly record struct`); нет публичных «анемичных» сеттеров, нарушающих бизнес-правила.
   - Предсказуемые бизнес-отказы (нехватка топлива, пустой БК, запрет деактивации) возвращаются через типизированные результаты (`DomainResult` / доменные события), а не через исключения.
   - В домене запрещены `DateTime.Now` и `Random.Shared` – используются `TimeProvider` и детерминированный генератор с явным `seed`.
+  - **Запрет классического GoF Singleton:** никаких статических `.Instance` и глобального мутабельного состояния; управление временем жизни зависимостей выполняется исключительно через DI в Composition Root.
+  - **Потокобезопасность без дедлоков:** доменные агрегаты остаются однопоточными (SRP), а конкурентный доступ и перенос между потоками инкапсулируются в Deadlock-Free Proxy и воркеры с очередью команд (Thread Confinement).
 - **Процесс:** 1 шаг = 1 атомарный коммит по **Conventional Commits** с зелёными `dotnet build` и `dotnet test`.
 
 ---
@@ -59,9 +61,10 @@
 | **09** | `[ ]` | Контекст 4 | Интерцепторы топлива и боекомплекта | `4.1`, `4.2`, `4.3` | Interceptor, Guard, Null Object |
 | **10** | `[ ]` | Контекст 4 | Среда боя: метеоритный кластер | `4.4`, `4.5` | Plugin/Hook, Factory, Strategy |
 | **11** | `[ ]` | Контекст 4 | Корабль-заправщик и защита от Deadlock | `4.6`, `HS-8` | State (FSM), Strategy, Mediator |
-| **12** | `[ ]` | Контекст 5 | Профиль, рейтинг, идемпотентность, анти-сговор | `5.1`, `5.3`, `HS-10` | Strategy, Idempotent Receiver, State, Repository |
-| **13** | `[ ]` | Контекст 5 | Лидерборд, конкурентность и закрытие сезона | `5.2`, `5.4`, `HS-11` | CQRS Snapshot, Optimistic Concurrency, Memento |
-| **14** | `[ ]` | Интеграция | Composition Root, демо-турнир и ADR | Сквозной сценарий | Composition Root, DI, Adapter, Facade |
+| **12** | `[ ]` | Контекст 5 | Профиль, рейтинг, идемпотентность, AB-BA Proxy | `5.1`, `5.3`, `HS-10` | Strategy, Idempotent Receiver, Synchronization Proxy |
+| **13** | `[ ]` | Контекст 5 | Лидерборд, Deadlock-Free Proxy, закрытие сезона | `5.2`, `5.4`, `HS-11` | Synchronization Proxy, CQRS Snapshot, Memento |
+| **14** | `[ ]` | Рантайм | Воркеры потоков и перенос игры на другой поток | Потоковая миграция | Active Object Proxy, State (MoveTo/Stop), Command |
+| **15** | `[ ]` | Интеграция | Composition Root, живая 2D-демо, турнир и ADR | Сквозной сценарий | Composition Root, DI, Adapter, Facade |
 
 ---
 
@@ -401,7 +404,7 @@
 
 ### Фаза 3. Контекст 5 – Турниры, рейтинг и лидерборд (`SpaceBattle.Tournament`)
 
-#### Шаг 12. Профиль игрока, расчёт рейтинга, идемпотентность и анти-win-trading (`SpaceBattle.Tournament`)
+#### Шаг 12. Профиль игрока, расчёт рейтинга, идемпотентность, анти-win-trading и `OrderedLock` Proxy (`SpaceBattle.Tournament`)
 - **Статус:** `[ ] Не начат`
 - **Покрытие Event Storming:** Потоки `5.1` (Расчёт и применение рейтингов), `5.3` (Добровольная деактивация профиля); инварианты `R >= 100`, идемпотентность по `SessionId`, заморозка очков при выходе; **Hot Spot `HS-10`** (Win-trading и сговор).
 - **Проекты:** `SpaceBattle.Tournament`, `tests/SpaceBattle.Tournament.Tests`.
@@ -411,16 +414,17 @@
   - Стратегия расчёта рейтинга `IRatingCalculator` + `EloRatingCalculator` (поддержка победы, поражения и ничьей).
   - Политика противодействия сговору `IAntiWinTradingPolicy` + `SlidingWindowAntiWinTradingPolicy` (**решение `HS-10`**: деградация коэффициента прироста при частых повторных боях одной пары оппонентов в окне времени и при подозрительно коротких «сливах» ниже порога тактов).
   - Порты репозиториев и адаптеры в памяти: `IPlayerProfileRepository`, `IProcessedSessionStore`, `IActiveBattleChecker` (порт границы с Контекстом 2/3).
+  - **Deadlock-Free Synchronization Proxy (`OrderedLockProfileRepositoryProxy`):** оборачивает `IPlayerProfileRepository` и при атомарном обновлении пары игроков `(A, B)` всегда захватывает блокировки в строгом каноническом порядке `min(PlayerId) → max(PlayerId)` (нарушает 4-е условие Коффмана *Circular Wait*, математически исключая классический AB-BA deadlock при одновременном финише `A vs B` и `B vs A`).
   - Обработчик `BattleSessionCompletedHandler : IIntegrationEventConsumer<BattleSessionCompletedEvent>`:
     - проверка идемпотентности по `SessionId` (повторная доставка того же события не меняет рейтинг);
     - пропуск нерейтинговых матчей;
-    - расчёт, валидация анти-сговора и обновление профилей.
+    - расчёт, валидация анти-сговора и потокобезопасное обновление пары профилей.
   - Сервис добровольной деактивации `PlayerDeactivationService` (если нет активного боя → деактивировать профиль и заморозить рейтинг; если есть активный бой → оставить запрос в ожидании).
   - Read Model: `PlayerRatedMatchHistory`.
-  - Удаление шаблонного `src/SpaceBattle.Tournament/Class1.cs` и unit-тесты на все инварианты и `HS-10`.
-- **Принципы и паттерны:** **Value Object**, **Aggregate Root**, **Strategy**, **Idempotent Receiver**, **State**, **Ports & Adapters (Repository)**.
-- **Критерий приёмки:** повторный приход `BattleSessionCompletedEvent` с тем же `SessionId` строго идемпотентен; рейтинг никогда не опускается ниже 100; сговор пары игроков демпфируется политикой `HS-10`.
-- **Рекомендуемый коммит:** `feat(tournament): add player profile, idempotent Elo rating and anti-win-trading`
+  - Удаление шаблонного `src/SpaceBattle.Tournament/Class1.cs`, unit-тесты на все инварианты, `HS-10` и многопоточный стресс-тест против AB-BA deadlock с жёстким таймаутом.
+- **Принципы и паттерны:** **Synchronization Proxy (Deadlock-Free Lock Ordering)**, **Value Object**, **Aggregate Root**, **Strategy**, **Idempotent Receiver**, **State**, **Ports & Adapters (Repository)**.
+- **Критерий приёмки:** повторный приход `BattleSessionCompletedEvent` с тем же `SessionId` строго идемпотентен; рейтинг никогда не опускается ниже 100; сговор пары игроков демпфируется политикой `HS-10`; параллельные обновления `(A, B)` и `(B, A)` завершаются без дедлока.
+- **Рекомендуемый коммит:** `feat(tournament): add player profile, idempotent Elo rating, anti-win-trading and deadlock-free proxy`
 
 <details>
 <summary><strong>Отчёт по реализации (для защиты) – Шаг 12</strong></summary>
@@ -434,21 +438,22 @@
 
 ---
 
-#### Шаг 13. Сезонный лидерборд, конкурентные обновления и закрытие сезона (`SpaceBattle.Tournament`)
+#### Шаг 13. Сезонный лидерборд, `DeadlockFreeLeaderboardProxy` и закрытие сезона (`SpaceBattle.Tournament`)
 - **Статус:** `[ ] Не начат`
 - **Покрытие Event Storming:** Потоки `5.2` (Пересчёт турнирной таблицы и `Top-100 Leaderboard`), `5.4` (Завершение сезона администратором и фиксация рангов); **Hot Spot `HS-11`** (конкурентные блокировки лидерборда при массовом финише).
 - **Проекты:** `SpaceBattle.Tournament`, `tests/SpaceBattle.Tournament.Tests`.
 - **Что реализуется:**
-  - Агрегат `SeasonLeaderboard` (идентификатор `SeasonId`, состояние `Open` / `Closed`, версия `Version`, детерминированная сортировка по рейтингу + tie-breaker по `PlayerId`, исключение деактивированных или корректная заморозка рангов по правилам сезона).
-  - **Решение `HS-11` (конкурентность при массовом финише):**
-    - разделение записи и чтения (**CQRS-подход в памяти**): читатели `Top-100 Leaderboard` получают **неизменяемый снимок (`ImmutableArray` / snapshot)** за `O(1)` без блокировок (`lock-free reads`);
-    - писатели обновляют состояние через оптимистичную конкурентность (`Version` + CAS / контролируемый сериализованный writer или `Channel`-пакетирование), исключая дедлоки и потерю обновлений при параллельном завершении десятков матчей.
+  - Чистый однопоточный агрегат `SeasonLeaderboard : ISeasonLeaderboard` (идентификатор `SeasonId`, состояние `Open` / `Closed`, версия `Version`, детерминированная сортировка по рейтингу + tie-breaker по `PlayerId`, заморозка рангов деактивированных по правилам сезона) – без единого `lock` внутри (соблюдение **SRP**).
+  - **Deadlock-Free Synchronization / Caching Proxy (`DeadlockFreeLeaderboardProxy : ISeasonLeaderboard`) – прямое решение `HS-11`:**
+    - **Lock-free чтения (`CQRS` в памяти):** читатели `Top-100 Leaderboard` получают неизменяемый снимок (`ImmutableArray` snapshot) через `Volatile.Read` за `O(1)` без блокировок;
+    - **Плоский `System.Threading.Lock` (.NET 10) без вложенности:** на запись берётся ровно один короткий lock без рекурсивных захватов;
+    - **Запрет внешних вызовов под блокировкой:** публикация событий и вызов `IAnalyticsExporter` (`ClickHouse`) выполняются строго *после* освобождения блокировки (исключает обратные вызовы и дедлоки с внешними сервисами).
   - Завершение сезона (`CloseSeason(SeasonId)`): создание неизменяемого снимка итоговых рангов (`SeasonFinalStandings` – Memento/Snapshot), публикация `SeasonClosedEvent`, запрет дальнейших обновлений в закрытом сезоне.
   - Порт внешней аналитики `IAnalyticsExporter` (абстракция `ClickHouse Analytics` с `InMemoryAnalyticsExporter`).
-  - Конкурентный стресс-тест: `N` параллельных `Task`-ов одновременно завершают матчи → ни одно обновление не потеряно, ранги консистентны, чтение `Top-100` не падает и не блокируется.
-- **Принципы и паттерны:** **CQRS (Immutable Read Model Snapshot)**, **Memento / Snapshot**, **Optimistic Concurrency / Serialized Writer**, **Ports & Adapters**, **SRP**.
-- **Критерий приёмки:** многопоточный тест массового финиша (`HS-11`) стабильно зелёный; закрытый сезон полностью иммутабелен.
-- **Рекомендуемый коммит:** `feat(tournament): add thread-safe season leaderboard, snapshots and season closure`
+  - Конкурентный стресс-тест с жёстким таймаутом: `N` параллельных `Task`-ов одновременно завершают матчи и читают `Top-100` → ни одно обновление не потеряно, дедлоков нет, закрытый сезон полностью иммутабелен.
+- **Принципы и паттерны:** **Synchronization & Caching Proxy (Deadlock-Free)**, **CQRS (Immutable Read Model Snapshot)**, **Memento / Snapshot**, **Ports & Adapters**, **SRP**, **LSP**.
+- **Критерий приёмки:** многопоточный тест массового финиша (`HS-11`) стабильно зелёный без дедлоков; закрытый сезон полностью иммутабелен.
+- **Рекомендуемый коммит:** `feat(tournament): add season leaderboard, deadlock-free synchronization proxy and season closure`
 
 <details>
 <summary><strong>Отчёт по реализации (для защиты) – Шаг 13</strong></summary>
@@ -462,32 +467,67 @@
 
 ---
 
-### Фаза 4. Интеграция, демонстрация и материалы к защите
+### Фаза 4. Многопоточное исполнение и перенос сессии между потоками
 
-#### Шаг 14. Composition Root, сквозной сценарий и архитектурные решения (`SpaceBattle.App` + `docs/adr/`)
+#### Шаг 14. Воркеры исполнения, паттерн State и перенос игры на другой поток (`SpaceBattle.BattleCore` / `Execution`)
 - **Статус:** `[ ] Не начат`
-- **Покрытие Event Storming:** сквозная интеграция Контекстов `3 + 4 + 5`, демонстрационные адаптеры границ `1, 2, 6`.
-- **Проекты:** `Directory.Packages.props`, `SpaceBattle.App`, `tests/SpaceBattle.Architecture.Tests` (или интеграционный тест), `docs/adr/`.
+- **Покрытие Event Storming:** требование архитектуры – бесшовный перенос активной игровой сессии (`BattleSession` + `RuleBus`) на другой поток во время боя без потери тиков, гонок данных и дедлоков.
+- **Проекты:** `SpaceBattle.BattleCore` (пространство имён `Execution`, либо отдельный слой исполнения), `tests/SpaceBattle.BattleCore.Tests`.
 - **Что реализуется:**
-  - Подключение `Microsoft.Extensions.DependencyInjection` в `SpaceBattle.App` (единый **Composition Root**).
-  - Реализация `InMemoryIntegrationEventBus` в `App` – связывает `BattleSessionCompletedEvent` из `BattleCore` с `BattleSessionCompletedHandler` в `Tournament` без прямых зависимостей между модулями.
-  - Демонстрационные адаптеры нереализуемых контекстов:
-    - Простые детерминированные боты (`IBotCommandSource`) с разными стратегиями поведения.
-    - Консольный наблюдатель кадров боя (вывод тактов, ресурсов, столкновений, дозаправок и итогов).
-  - Сквозной демо-сценарий (через `TournamentDemoFacade`):
-    1. Регистрация классов кораблей и оружия (`3.7`, `3.8`).
-    2. Компоновка флотилий (`3.10`) и сборка `RuleBus` (`Fuel`, `Ammo`, `Meteorites`, `Refueler` – `4.1`–`4.7`).
-    3. Проведение серии рейтинговых боёв (`3.1`–`3.6`, `3.9`, `3.11`, `3.12`).
-    4. Автоматический идемпотентный пересчёт рейтингов и обновление `Top-100` лидерборда (`5.1`, `5.2`).
-    5. Добровольная деактивация одного игрока (`5.3`) и закрытие сезона с фиксацией итоговых рангов (`5.4`).
-  - Краткие ADR-документы в `docs/adr/` по ключевым решениям (`HS-6`–`HS-11` и выбор модульного монолита).
-  - Финальная проверка `dotnet build`, `dotnet test`, `dotnet run --project src/SpaceBattle.App`.
-- **Принципы и паттерны:** **Composition Root**, **Dependency Injection**, **Adapter**, **Facade**, **Event-Driven Modular Monolith**.
-- **Критерий приёмки:** `dotnet run --project src/SpaceBattle.App` наглядно демонстрирует работу всех трёх контекстов в консоли; все unit- и архитектурные тесты зелёные.
-- **Рекомендуемый коммит:** `feat(app): wire Composition Root, end-to-end tournament demo and ADRs`
+  - Интерфейс `IBattleSessionRunner` и выделенный рабочий поток `BattleWorker` с потокобезопасной очередью задач (`BlockingCollection<IWorkerTask>` / `Channel<IWorkerTask>`).
+  - **Паттерн State (`IWorkerState`)** для цикла рабочего потока:
+    - `RunningState` – штатное исполнение тиков/команд сессии на своём потоке (`Environment.CurrentManagedThreadId`);
+    - `MoveToState` – перенаправление задач мигрируемой сессии в очередь целевого `BattleWorker`;
+    - `SoftStopState` – корректная остановка после доработки очереди;
+    - `HardStopState` – немедленная остановка рабочего потока.
+  - **Active Object / Deadlock-Free Proxy (`BattleSessionExecutionProxy : IBattleSessionRunner`):**
+    - все операции (`StepTickAsync`, `SubmitCommandAsync`, `GetSnapshotAsync`, `MigrateToAsync(targetWorker)`) ставятся в очередь текущего потока-владельца (принцип *Thread Confinement* – никаких вложенных `lock` внутри `BattleCore`/`Rules`, дедлок невозможен);
+    - `MigrateToAsync(targetWorker)` помещает в очередь `WorkerA` барьерную команду переноса → `WorkerA` дорабатывает текущий такт, атомарно передаёт владение на `WorkerB` (с гарантией happens-before через потокобезопасную очередь), перекладывает отложенные задачи и фиксирует событие `BattleSessionMigratedEvent(SessionId, FromThreadId, ToThreadId, AtTick)`.
+  - Автоматические многопоточные тесты:
+    - доказанная смена `ManagedThreadId` до и после миграции;
+    - **100% детерминизм после переноса:** финал и история тиков боя с переносом на середине полностью совпадают с эталонным боем на одном потоке при том же `seed`;
+    - стресс-тест многократных переносов `WorkerA ↔ WorkerB` с жёстким таймаутом (отсутствие дедлоков и потерянных команд).
+- **Принципы и паттерны:** **Active Object / Deadlock-Free Proxy**, **State Pattern (`Running` / `MoveTo` / `SoftStop` / `HardStop`)**, **Command Queue**, **Thread Confinement**, **SRP**, **DIP** (без Singleton – воркеры создаются явно).
+- **Критерий приёмки:** тесты доказывают реальную смену потока выполнения, отсутствие дедлоков и полную побайтовую/потиковую идентичность симуляции до и после переноса.
+- **Рекомендуемый коммит:** `feat(core): add worker thread execution, state machine and deadlock-free session migration proxy`
 
 <details>
 <summary><strong>Отчёт по реализации (для защиты) – Шаг 14</strong></summary>
+
+- **Созданные/изменённые файлы:** _(заполняется после реализации)_
+- **Применённые паттерны и принципы SOLID:** _(заполняется после реализации)_
+- **Закрытые инварианты / риски:** _(заполняется после реализации)_
+- **Тезисы для защиты:** _(заполняется после реализации)_
+
+</details>
+
+---
+
+### Фаза 5. Интеграция, живая консольная демонстрация и материалы к защите
+
+#### Шаг 15. Composition Root, живая 2D-демонстрация в консоли, мини-турнир и ADR (`SpaceBattle.App` + `docs/adr/`)
+- **Статус:** `[ ] Не начат`
+- **Покрытие Event Storming:** сквозная интеграция Контекстов `3 + 4 + 5`, перенос потока на лету, демонстрационные адаптеры границ `1, 2, 6` (без `Moq`).
+- **Проекты:** `Directory.Packages.props`, `SpaceBattle.App`, `tests/SpaceBattle.Architecture.Tests` (интеграционная проверка), `docs/adr/`.
+- **Что реализуется:**
+  - Подключение `Microsoft.Extensions.DependencyInjection` в `SpaceBattle.App` (единый **Composition Root** – без классического GoF Singleton).
+  - Реализация `InMemoryIntegrationEventBus` в `App` – связывает `BattleSessionCompletedEvent` из `BattleCore` с `BattleSessionCompletedHandler` в `Tournament` без прямых зависимостей между модулями.
+  - Живые демонстрационные адаптеры (без `Moq`):
+    - Встроенные ИИ-стратегии (`HunterBot`, `KiterBot`, `SniperBot` – реализации `IBotCommandSource`) и опциональный `KeyboardBotCommandSource` (управление кораблём с клавиатуры – демонстрация **LSP + Adapter**).
+    - **Анимированный консольный 2D-рендерер (`ConsoleBattleSpectator`):** отрисовка сектора в терминале (корабли `▲ ▶ ▼ ◀`, ракеты `*`, метеориты `O`, заправщик `R`, попадания `X`), панель телеметрии щитов/корпуса/топлива/БК, журнал `RuleBus`, отображение текущего `Worker` и `ThreadId`, пауза/пошаговый режим (`[Space]`) и перенос игры на другой поток прямо во время боя (`[M]`).
+  - Интерактивное меню сценариев (через `TournamentDemoFacade`):
+    1. Живой 2D-бой «Бот vs Бот» с переносом потока на лету (`Worker-1 → Worker-2`).
+    2. Сравнение **OCP**: один и тот же бой с одинаковым `seed` без плагинов (`BattleCore`) и со всеми плагинами `RuleBus` (`Fuel`, `Ammo`, `Meteorites`, `Refueler`).
+    3. Сквозной мини-турнир (включая параллельный финиш матчей через `OrderedLockProfileRepositoryProxy` и `DeadlockFreeLeaderboardProxy`): таблица `Top-100`, демонстрация идемпотентности по `SessionId`, добровольная деактивация игрока (`5.3`) и закрытие сезона с фиксацией рангов (`5.4`).
+    4. *(Опционально)* Интерактивный бой «Человек vs Бот».
+  - Краткие ADR-документы в `docs/adr/` по ключевым решениям (`HS-6`–`HS-11`, выбор модульного монолита, Deadlock-Free Proxy и миграция потока).
+  - Финальная проверка `dotnet build`, `dotnet test`, `dotnet run --project src/SpaceBattle.App`.
+- **Принципы и паттерны:** **Composition Root**, **Dependency Injection**, **Adapter**, **Facade**, **Event-Driven Modular Monolith**.
+- **Критерий приёмки:** `dotnet run --project src/SpaceBattle.App` наглядно демонстрирует живой 2D-бой, перенос потока в реальном времени, работу плагинов и турнирный лидерборд; все unit- и архитектурные тесты зелёные.
+- **Рекомендуемый коммит:** `feat(app): wire Composition Root, live 2D console battle demo, thread migration and ADRs`
+
+<details>
+<summary><strong>Отчёт по реализации (для защиты) – Шаг 15</strong></summary>
 
 - **Созданные/изменённые файлы:** _(заполняется после реализации)_
 - **Применённые паттерны и принципы SOLID:** _(заполняется после реализации)_

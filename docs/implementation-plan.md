@@ -42,7 +42,7 @@
   - В домене запрещены `DateTime.Now` и `Random.Shared` – используются `TimeProvider` и детерминированный генератор с явным `seed`.
   - **Запрет классического GoF Singleton:** никаких статических `.Instance` и глобального мутабельного состояния; управление временем жизни зависимостей выполняется исключительно через DI в Composition Root.
   - **Потокобезопасность без дедлоков:** доменные агрегаты остаются однопоточными (SRP), а конкурентный доступ и перенос между потоками инкапсулируются в Deadlock-Free Proxy и воркеры с очередью команд (Thread Confinement).
-- **Процесс:** 1 шаг = 1 атомарный коммит по **Conventional Commits** с зелёными `dotnet build` и `dotnet test`.
+- **Процесс:** 1 шаг = 1 атомарный коммит по **Conventional Commits** с зелёными `dotnet build`, `dotnet test` и строгим правилом **100% Line & Branch Coverage** (`dotnet test /p:CollectCoverage=true`).
 
 ---
 

@@ -36,13 +36,17 @@
   - **LSP:** любые реализации стратегий (урон, победа, рейтинг, выбор цели заправщика) строго соблюдают контракты базовых интерфейсов.
   - **ISP:** узкие интерфейсы портов (`IBotCommandSource`, `IBattleActionInterceptor`, `ITickPhaseHook`, `IRatingCalculator`, `IAnalyticsExporter`).
   - **DIP:** доменные контексты зависят от абстракций, а не от инфраструктуры; `Rules` зависит от абстракций `BattleCore`, `Tournament` изолирован от `BattleCore` через `Contracts`.
-- **Чистый домен и детерминизм:**
+- **Чистый домен, математическая точность и детерминизм:**
   - Инварианты защищены внутри агрегатов и Value Objects (`readonly record struct`); нет публичных «анемичных» сеттеров, нарушающих бизнес-правила.
   - Предсказуемые бизнес-отказы (нехватка топлива, пустой БК, запрет деактивации) возвращаются через типизированные результаты (`DomainResult` / доменные события), а не через исключения.
-  - В домене запрещены `DateTime.Now` и `Random.Shared` – используются `TimeProvider` и детерминированный генератор с явным `seed`.
-  - **Запрет классического GoF Singleton:** никаких статических `.Instance` и глобального мутабельного состояния; управление временем жизни зависимостей выполняется исключительно через DI в Composition Root.
-  - **Потокобезопасность без дедлоков:** доменные агрегаты остаются однопоточными (SRP), а конкурентный доступ и перенос между потоками инкапсулируются в Deadlock-Free Proxy и воркеры с очередью команд (Thread Confinement).
-- **Процесс:** 1 шаг = 1 атомарный коммит по **Conventional Commits** с зелёными `dotnet build`, `dotnet test` и строгим правилом **100% Line & Branch Coverage** (`dotnet test /p:CollectCoverage=true`).
+  - В домене запрещены `DateTime.Now` и `Random.Shared` – используются `TimeProvider` и детерминированный генератор с явным `seed` (`IRandomSource`).
+  - **Точная дискретная геометрия (по курсу ООАиП):** угол курса хранится как рациональная дробь `Direction / DirectionsNumber` в кольце вычетов `Z_N` (изоморфизм, нулевое накопление ошибки округления); корабль хранит дискретный угол и скалярный модуль скорости, а вектор скорости пересчитывается заново на каждом шаге (погрешность `O(1)`, не накапливается при поворотах).
+  - **Отказ от ручных `switch`/`if`-лесенок по типам:** полиморфное поведение выражается через виртуальную диспетчеризацию (`IBattleCommand.Execute`, узкие интерфейсы, стратегии), что одновременно защищает OCP и эффективнее по производительности.
+  - **Строгий LSP и разделение интерфейсов поведения:** `IMovable` и `IRotatable` не наследуют друг от друга (ракета движется, но не вращается); паттерн `Composite` не применяется к сборке `SpaceShip`; в общем интерфейсе паттерна `Builder` не объявляется `Build()` / `GetResult()`.
+  - **JSON-сериализуемость доменного состояния:** Value Objects, агрегаты и команды проектируются как чистые сериализуемые модели без скрытых несериализуемых инфраструктурных ссылок (задел под JSON-снимок и миграцию игр).
+  - **Запрет классического GoF Singleton:** никаких статических `.Instance` и глобального мутабельного состояния; управление временем жизни зависимостей выполняется исключительно через DI / стратегии IoC-контейнера со скоупами.
+  - **Потокобезопасность без дедлоков:** доменные агрегаты и внутренние очереди игр остаются однопоточными (SRP, экономия объектов ядра ОС), а конкурентный доступ и перенос между потоками инкапсулируются в Deadlock-Free Proxy и воркеры с очередью команд (Thread Confinement).
+- **Процесс и артефакты разработки с ИИ:** 1 шаг = 1 атомарный коммит по **Conventional Commits** с приоритетом добавления новых файлов над правкой старых (контроль OCP по Git-диффам), зелёными `dotnet build`, `dotnet test`, строгим правилом **100% Line & Branch Coverage** (`scripts/coverage.cmd` / `scripts/coverage.sh`), актуальным `AGENTS.md` и журналом решений в этом документе и `docs/adr/`.
 
 ---
 
@@ -162,15 +166,20 @@
 - **Покрытие Event Storming:** Потоки `3.7` (Регистрация класса корабля), `3.8` (Регистрация типа оружия); инвариант дискретных углов курса.
 - **Проекты:** `SpaceBattle.BattleCore`, `tests/SpaceBattle.BattleCore.Tests`.
 - **Что реализуется:**
-  - Value Objects (`readonly record struct`): `Vector2D`, `DiscreteAngle` (фиксированное число направлений, например `N` дискретных секторов с нормализацией по модулю и вычислением единичного вектора курса), `SectorBounds`, `HitPoints`.
+  - Value Objects (`readonly record struct`, JSON-совместимые):
+    - `Vector2D` (операции сложения, вычитания, масштабирования, скалярного произведения, дистанции, валидация конечности координат);
+    - `DiscreteAngle` (рациональная дробь `Direction / DirectionsNumber` в кольце вычетов `Z_N`, `N >= 2`, нормализация по модулю, поворот `RotationDirection` CW/CCW на `steps`, вычисление единичного вектора и вектора скорости `ToVelocityVector(speed)` без накопления погрешности округления);
+    - `SectorBounds` (прямоугольные границы арены, проверка принадлежности точки и хитбокса-окружности);
+    - `HitPoints` + `DamageAbsorptionResult` (неотрицательный запас прочности/щитов `0 <= Current <= Maximum`, иммутабельный расчёт поглощения и остатка урона).
   - Детерминированная абстракция случайности `IRandomSource` и реализация `SeededRandomSource`.
-  - Агрегаты/спецификации каталогов:
-    - `ShipClass` (ТТХ: корпус, щиты, скорость, радиус хитбокса, базовая ёмкость топлива/БК, статус `Draft`/`Published`, валидация ТТХ).
-    - `ShipClassCatalog` (регистрация и публикация, доменное событие `ShipClassRegistered`).
-    - `WeaponType` и `WeaponCatalog` (урон, скорость ракеты, радиус поражения, перезарядка, валидация ТТХ, событие `WeaponTypeRegistered`).
-  - Unit-тесты валидации ТТХ, граничных значений и дискретной арифметики углов.
-- **Принципы и паттерны:** **Value Object**, **Static Factory Method** (`Create` с возвратом `DomainResult`), **Catalog / Repository**, **SRP**, **Immutability**.
-- **Критерий приёмки:** невозможно создать `ShipClass`/`WeaponType` с невалидными ТТХ (отрицательный корпус, нулевая скорость ракеты и т.д.); углы всегда нормализованы.
+  - Сильно типизированные идентификаторы каталогов внутри `BattleCore`: `ShipClassId`, `WeaponTypeId` (`readonly record struct : IComparable<T>`).
+  - Агрегаты/спецификации и каталоги (с инъекцией `TimeProvider` и событиями с суффиксом `Event` согласно `DomainConventionsTests`):
+    - `ShipClass` (ТТХ: корпус, щиты, скалярная скорость, радиус хитбокса, базовая ёмкость топлива/БК, статус `PublicationStatus.Draft`/`Published`, валидация ТТХ через `DomainResult`);
+    - `ShipClassCatalog` (регистрация, публикация и политика `RegisterAndPublish`, доменные события `ShipClassRegisteredEvent`, `ShipClassPublishedEvent`);
+    - `WeaponType` и `WeaponCatalog` (урон, скорость ракеты, радиус поражения, перезарядка, статус `Draft`/`Published`, валидация ТТХ, события `WeaponTypeRegisteredEvent`, `WeaponTypePublishedEvent`).
+  - Удаление шаблонного `src/SpaceBattle.BattleCore/Class1.cs` и unit-тесты валидации ТТХ, граничных значений, дискретной арифметики углов и детерминизма со **100% Line & Branch Coverage**.
+- **Принципы и паттерны:** **Value Object**, **Static Factory Method** (`Create` с возвратом `DomainResult`), **Catalog / Repository**, **SRP**, **Immutability**, **Discrete Modular Arithmetic ($\mathbb{Z}_n$)**.
+- **Критерий приёмки:** невозможно создать `ShipClass`/`WeaponType` с невалидными ТТХ (отрицательный корпус, нулевая скорость ракеты и т.д.); углы всегда нормализованы в `Z_N` без накопления ошибки округления; 100% покрытие и зелёные архитектурные тесты.
 - **Рекомендуемый коммит:** `feat(core): add math value objects, ship class and weapon catalogs`
 
 <details>
@@ -187,17 +196,19 @@
 
 #### Шаг 4. Агрегаты корабля, ракеты, флотилии, расстановка и команды (`SpaceBattle.BattleCore`)
 - **Статус:** `[ ] Не начат`
-- **Покрытие Event Storming:** Потоки `3.2` (Перемещение корабля), `3.3` (Поворот корабля CW/CCW), `3.4` (Пуск и движение ракеты), `3.10` (Компоновка и расстановка флотилии).
+- **Покрытие Event Storming:** Потоки `3.2` (Перемещение корабля), `3.3` (Поворот корабля CW/CCW), `3.4` (Пуск и движение ракеты), `3.10` (Компоновка и расстановка флотилии), задел под `3.6` (`FleetAggregate` / `FleetDestroyedEvent`).
 - **Проекты:** `SpaceBattle.BattleCore`, `tests/SpaceBattle.BattleCore.Tests`.
 - **Что реализуется:**
-  - Агрегат `SpaceShip` (позиция, дискретный курс, текущие щиты/корпус, статус `Alive`/`Destroyed`, методы `MoveStraight()`, `Rotate(RotationDirection)`, `ApplyDamage(...)`).
-  - Агрегат `MissileEntity` (позиция, вектор скорости, владелец, `WeaponType`, шаг перемещения `Advance()`, деактивация при выходе за границы сектора или попадании).
-  - Агрегат `FleetAggregate` (принадлежность `PlayerId`, коллекция кораблей, проверка живых кораблей, событие `FleetDestroyed`).
-  - Агрегат `FleetComposition` + `FleetCompositionBuilder`: пошаговая сборка флотилии и валидация инварианта готовности (все корабли из опубликованных классов, в пределах `SectorBounds`, без наложения хитбоксов, минимум 1 корабль).
-  - Иерархия команд управления (`IBattleCommand`: `MoveShipCommand`, `RotateShipCommand`, `LaunchMissileCommand`) и порт `IBotCommandSource` (граница с Контекстом 1).
-  - Unit-тесты на движение, поворот, пуск ракеты и нарушение инвариантов расстановки.
-- **Принципы и паттерны:** **Aggregate Root**, **Builder** (пошаговая валидирующая сборка флотилии), **Command**, **Port / Adapter** (`IBotCommandSource`), **Encapsulation**.
-- **Критерий приёмки:** все инварианты `SpaceShip`, `MissileEntity` и `FleetComposition` покрыты unit-тестами; уничтоженный корабль не может двигаться или стрелять.
+  - Независимые узкие интерфейсы поведения (ISP/LSP): `IMovable`, `IRotatable` (не наследуют друг от друга; ракета реализует только `IMovable`, корабль — оба).
+  - Агрегат `SpaceShip : IMovable, IRotatable` (позиция, дискретный курс `DiscreteAngle`, скалярная скорость из `ShipClass` с пересчётом `Velocity` на каждом шаге без накопления погрешности, текущие щиты/корпус `HitPoints`, статус `Alive`/`Destroyed`, методы `MoveStraight()`, `Rotate(RotationDirection, int)`, `ApplyDamage(...)`, `LaunchMissile(...)`, доменные события `ShipMovedEvent`, `ShipRotatedEvent`, `ShipDamagedEvent`, `ShipDestroyedEvent`, `MissileLaunchedEvent`; без паттерна `Composite`).
+  - Агрегат `MissileEntity : IMovable` (позиция, постоянный вектор скорости, владелец `FleetId`/`ShipId`, `WeaponType`, шаг `Advance()` / `Advance(SectorBounds)`, деактивация `Deactivate(MissileDeactivationReason)` при выходе за границы сектора или попадании, события `MissileMovedEvent`, `MissileDeactivatedEvent`).
+  - Агрегат `FleetAggregate` (принадлежность `PlayerId` и `FleetId`, канонически упорядоченная коллекция кораблей, проверка живых кораблей, детерминированное событие `FleetDestroyedEvent`).
+  - Агрегат `FleetComposition` + интерфейс `IFleetCompositionBuilder` (без `Build()` в интерфейсе по правилу Builder/LSP) + `FleetCompositionBuilder`: пошаговая сборка флотилии и валидация инварианта готовности (минимум 1 корабль, все корабли из опубликованных классов, уникальные `ShipId`, в пределах `SectorBounds` с учётом радиуса хитбокса, без наложения хитбоксов) + межфлотильная проверка готовности арены `ValidateArenaReadiness`.
+  - Полиморфная сериализуемая иерархия команд (`IBattleCommand` с методом `Execute(IBattleCommandContext)` — **без `switch` по типам команд!**): `MoveShipCommand`, `RotateShipCommand`, `LaunchMissileCommand`, `NullBattleCommand` (Null Object, задел под `O(1)` остановку `BridgeCommand`), `MacroBattleCommand` (композиция команд).
+  - Порт `IBotCommandSource` и иммутабельные снимки телеметрии (`BotDecisionContext`, `ShipTelemetry`, `MissileTelemetry`) — граница с Контекстом 1 без утечки мутабельных агрегатов ботам.
+  - Unit-тесты на движение, поворот, пуск/деактивацию ракеты, команды/макрокоманду, защиту уничтоженного корабля и все нарушения инвариантов расстановки со **100% Line & Branch Coverage**.
+- **Принципы и паттерны:** **Aggregate Root**, **Builder** (интерфейс без `Build()` + валидирующий строитель), **Command** + **MacroCommand** + **Null Object**, **Port / Adapter** (`IBotCommandSource`), **ISP/LSP/OCP**, **Encapsulation**.
+- **Критерий приёмки:** все инварианты `SpaceShip`, `MissileEntity`, `FleetAggregate`, `FleetComposition` и команд покрыты unit-тестами на 100%; уничтоженный корабль не может двигаться, поворачиваться или стрелять; нулевые предупреждения и зелёные архитектурные тесты.
 - **Рекомендуемый коммит:** `feat(core): add ship, missile, fleet aggregates and command model`
 
 <details>
@@ -310,6 +321,7 @@
   - Агрегат `RuleBus` (реализует `IRuleExecutionPipeline` из `BattleCore`), `IRulePlugin` (объединяет метаданные `RuleId`, `Priority`, опциональные `IBattleActionInterceptor` и `ITickPhaseHook`).
   - `RuleBusBuilder`: декларативная сборка набора правил для конкретной сессии боя (поддержка произвольных комбинаций правил без изменения ядра).
   - **Решение `HS-9`:** строго синхронное последовательное исполнение плагинов в детерминированном порядке `(Priority ASC, RuleId ASC)` без несинхронизированного параллелизма и с короткозамкнутой остановкой при блокировке команды (`short-circuit`).
+  - **Расширения по курсу ООАиП (задел под защиту):** поддержка транзакционности макрокоманд через локальный журнал транзакций (2PC in-memory, `PRAC04`), остановка длительной команды за `O(1)` через `BridgeCommand` + `NullBattleCommand` (`PRAC03`, `PRAC06`), а также иерархические скоупы IoC (`ThreadLocal` + обёртка смены скоупа + Copy-on-Write скоуп-посредник для горячего обновления, `PRAC04`).
   - Read Model: `RuleBusExecutionLog` (журнал подключённых модификаторов и срабатываний интерцепторов на тактах).
   - Удаление шаблонного `src/SpaceBattle.Rules/Class1.cs` и unit-тесты порядка исполнения и короткого замыкания.
 - **Принципы и паттерны:** **Chain of Responsibility**, **Composite**, **Builder**, **Registry**, **OCP**, **DIP**.
@@ -493,8 +505,12 @@
     - `SoftStopState` – корректная остановка после доработки очереди;
     - `HardStopState` – немедленная остановка рабочего потока.
   - **Active Object / Deadlock-Free Proxy (`BattleSessionExecutionProxy : IBattleSessionRunner`):**
-    - все операции (`StepTickAsync`, `SubmitCommandAsync`, `GetSnapshotAsync`, `MigrateToAsync(targetWorker)`) ставятся в очередь текущего потока-владельца (принцип *Thread Confinement* – никаких вложенных `lock` внутри `BattleCore`/`Rules`, дедлок невозможен);
-    - `MigrateToAsync(targetWorker)` помещает в очередь `WorkerA` барьерную команду переноса → `WorkerA` дорабатывает текущий такт, атомарно передаёт владение на `WorkerB` (с гарантией happens-before через потокобезопасную очередь), перекладывает отложенные задачи и фиксирует событие `BattleSessionMigratedEvent(SessionId, FromThreadId, ToThreadId, AtTick)`.
+    - все операции (`StepTickAsync`, `SubmitCommandAsync`, `GetSnapshotAsync`, `MigrateToAsync(targetWorker)`) ставятся в очередь текущего потока-владельца (принцип *Thread Confinement* – внутренние очереди игр обычные, НЕ потокобезопасные, никаких вложенных `lock` внутри `BattleCore`/`Rules`, дедлок и livelock исключены);
+    - `MigrateToAsync(targetWorker)` помещает в очередь `WorkerA` барьерную команду переноса → `WorkerA` дорабатывает текущий такт, атомарно передаёт владение на `WorkerB` (с гарантией happens-before через потокобезопасную очередь), оставляет временный `GameProxy` для пересылки долетающих сообщений с проверкой серверного номера тика/поколения и фиксирует событие `BattleSessionMigratedEvent(SessionId, FromThreadId, ToThreadId, AtTick)`.
+  - **Требования акторного сервера из курса ООАиП (`LEC04`, `LEC05`, `PRAC03`, `PRAC05`, `PRAC06`):**
+    - справедливый кооперативный планировщик (`Scheduler`: разделение активных и ожидающих игр, пачечная вычитка входной очереди, таймаут закрытия сиротливых игр);
+    - сериализация/десериализация состояния сервера и игр в **JSON-снимок** (включая очереди) для восстановления после перезапуска и холодной/горячей межпроцессной миграции;
+    - нагрузочный тест (1 поток vs несколько потоков с активной миграцией и прокси).
   - Автоматические многопоточные тесты:
     - доказанная смена `ManagedThreadId` до и после миграции;
     - **100% детерминизм после переноса:** финал и история тиков боя с переносом на середине полностью совпадают с эталонным боем на одном потоке при том же `seed`;
@@ -522,7 +538,8 @@
 - **Покрытие Event Storming:** сквозная интеграция Контекстов `3 + 4 + 5`, перенос потока на лету, демонстрационные адаптеры границ `1, 2, 6` (без `Moq`).
 - **Проекты:** `Directory.Packages.props`, `SpaceBattle.App`, `tests/SpaceBattle.Architecture.Tests` (интеграционная проверка), `docs/adr/`.
 - **Что реализуется:**
-  - Подключение `Microsoft.Extensions.DependencyInjection` в `SpaceBattle.App` (единый **Composition Root** – без классического GoF Singleton).
+  - Подключение `Microsoft.Extensions.DependencyInjection` и/или собственного IoC со скоупами и адаптерами (`PRAC02`, `PRAC04`) в `SpaceBattle.App` (единый **Composition Root** – без классического GoF Singleton).
+  - **Endpoint и интеграционная проверка по курсу (`LEC05`, `PRAC03`, `PRAC06`):** O(1)-роутинг входящих сообщений по `SessionId` + Rate Limiting + синтетический нагрузочный тест Endpoint; сквозной интеграционный тест всей игры через детерминированных Proxy-агентов; поддержание актуальности `AGENTS.md` и `docs/adr/`.
   - Реализация `InMemoryIntegrationEventBus` в `App` – связывает `BattleSessionCompletedEvent` из `BattleCore` с `BattleSessionCompletedHandler` в `Tournament` без прямых зависимостей между модулями.
   - Живые демонстрационные адаптеры (без `Moq`):
     - Встроенные ИИ-стратегии (`HunterBot`, `KiterBot`, `SniperBot` – реализации `IBotCommandSource`) и опциональный `KeyboardBotCommandSource` (управление кораблём с клавиатуры – демонстрация **LSP + Adapter**).

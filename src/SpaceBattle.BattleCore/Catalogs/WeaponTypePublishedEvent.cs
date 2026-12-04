@@ -1,0 +1,37 @@
+using SpaceBattle.Contracts.Events;
+
+namespace SpaceBattle.BattleCore.Catalogs;
+
+/// <summary>
+/// Domain event recorded when a registered weapon type is published for battle use (Flow 3.8).
+/// </summary>
+public sealed record WeaponTypePublishedEvent : IDomainEvent
+{
+    public WeaponTypePublishedEvent(Guid eventId, DateTimeOffset occurredAtUtc, WeaponTypeId weaponTypeId, string name)
+    {
+        if (eventId == Guid.Empty)
+        {
+            throw new ArgumentException("EventId cannot be empty.", nameof(eventId));
+        }
+
+        if (weaponTypeId.IsEmpty)
+        {
+            throw new ArgumentException("WeaponTypeId cannot be empty.", nameof(weaponTypeId));
+        }
+
+        ArgumentException.ThrowIfNullOrWhiteSpace(name);
+
+        EventId = eventId;
+        OccurredAtUtc = occurredAtUtc.ToUniversalTime();
+        WeaponTypeId = weaponTypeId;
+        Name = name.Trim();
+    }
+
+    public Guid EventId { get; }
+
+    public DateTimeOffset OccurredAtUtc { get; }
+
+    public WeaponTypeId WeaponTypeId { get; }
+
+    public string Name { get; }
+}

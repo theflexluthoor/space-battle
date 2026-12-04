@@ -56,7 +56,7 @@
 |---:|:---:|---|---|---|---|
 | **01** | `[x]` | Фундамент | Контракты обмена и базовые примитивы | Связь `3 → 5` | Strongly Typed ID, Result Pattern, Pub-Sub |
 | **02** | `[x]` | Фундамент | Архитектурные фитнес-тесты границ | Все границы | Fitness Functions, Dependency Rule |
-| **03** | `[ ]` | Контекст 3 | Математика, каталоги кораблей и оружия | `3.7`, `3.8` | Value Object, Factory Method, Catalog |
+| **03** | `[x]` | Контекст 3 | Математика, каталоги кораблей и оружия | `3.7`, `3.8` | Value Object, Factory Method, Catalog |
 | **04** | `[ ]` | Контекст 3 | Корабль, ракета, флотилия и команды | `3.2`–`3.4`, `3.10` | Aggregate Root, Builder, Command, Port |
 | **05** | `[ ]` | Контекст 3 | CCD-коллизии, урон, сенсоры, победа | `3.5`, `3.9`, `3.11`, `3.12`, `HS-7` | Domain Service, Strategy, Policy |
 | **06** | `[ ]` | Контекст 3 | Порты интерцепторов и цикл `BattleSession` | `3.1`, `3.6`, `HS-6` | Pipeline, Interceptor, Domain Events, DIP/OCP |
@@ -162,7 +162,7 @@
 ### Фаза 1. Контекст 3 – Ядро симуляции и космическая физика (`SpaceBattle.BattleCore`)
 
 #### Шаг 3. Математическое ядро, каталоги классов кораблей и оружия (`SpaceBattle.BattleCore`)
-- **Статус:** `[ ] Не начат`
+- **Статус:** `[x] Выполнен`
 - **Покрытие Event Storming:** Потоки `3.7` (Регистрация класса корабля), `3.8` (Регистрация типа оружия); инвариант дискретных углов курса.
 - **Проекты:** `SpaceBattle.BattleCore`, `tests/SpaceBattle.BattleCore.Tests`.
 - **Что реализуется:**
@@ -185,10 +185,23 @@
 <details>
 <summary><strong>Отчёт по реализации (для защиты) – Шаг 3</strong></summary>
 
-- **Созданные/изменённые файлы:** _(заполняется после реализации)_
-- **Применённые паттерны и принципы SOLID:** _(заполняется после реализации)_
-- **Закрытые инварианты / риски:** _(заполняется после реализации)_
-- **Тезисы для защиты:** _(заполняется после реализации)_
+- **Созданные/изменённые файлы:**
+  - `src/SpaceBattle.BattleCore/Primitives/`: `Vector2D.cs`, `RotationDirection.cs`, `DiscreteAngle.cs`, `SectorBounds.cs`, `HitPoints.cs`, `DamageAbsorptionResult.cs` (удалён шаблонный `Class1.cs`).
+  - `src/SpaceBattle.BattleCore/Randomness/`: `IRandomSource.cs`, `SeededRandomSource.cs`.
+  - `src/SpaceBattle.BattleCore/Catalogs/`: `PublicationStatus.cs`, `ShipClassId.cs`, `WeaponTypeId.cs`, `ShipClass.cs`, `WeaponType.cs`, `ShipClassRegisteredEvent.cs`, `ShipClassPublishedEvent.cs`, `WeaponTypeRegisteredEvent.cs`, `WeaponTypePublishedEvent.cs`, `ShipClassCatalog.cs`, `WeaponCatalog.cs`.
+  - `tests/SpaceBattle.BattleCore.Tests/`: `FixedTimeProvider.cs`, `PrimitivesTests.cs`, `SeededRandomSourceTests.cs`, `CatalogsTests.cs` (удалён шаблонный `UnitTest1.cs`).
+- **Применённые паттерны и принципы SOLID:**
+  - **Value Object (`readonly record struct`):** `Vector2D`, `DiscreteAngle`, `SectorBounds`, `HitPoints`, `DamageAbsorptionResult`, `ShipClassId`, `WeaponTypeId` – полностью неизменяемы, легко сериализуются в JSON и защищают свои инварианты на границе создания.
+  - **Static Factory Method + Result Pattern:** фабрики `Create` возвращают `DomainResult<T>`, отделяя ожидаемые бизнес-отказы (невалидные ТТХ, неинициализированный угол, дубликат в каталоге) от исключений.
+  - **Catalog / Repository (`ShipClassCatalog`, `WeaponCatalog`):** инкапсулируют жизненный цикл спецификаций (`Draft → Published`), политику автопубликации `RegisterAndPublish` (Потоки `3.7` и `3.8`), каноническую сортировку по ID и запись доменных событий (`*Event`) через внедрённый `TimeProvider` (DIP).
+  - **DIP + Детерминизм (`IRandomSource` / `SeededRandomSource`, `TimeProvider`):** в домене полностью исключены `Random.Shared` и `DateTime.Now`.
+- **Закрытые инварианты / риски:**
+  - **Нулевое накопление ошибки округления (`LEC02`, `LEC03`, `PRAC02`):** `DiscreteAngle` хранит угол как рациональную дробь `Direction / DirectionsNumber` в кольце вычетов `Z_N` (изоморфизм) и заново вычисляет вектор скорости `ToVelocityVector(speed)` из угла и скалярной скорости; проверено тестом на `10 000` последовательных поворотов.
+  - Запрет создания `ShipClass`/`WeaponType` с некорректными ТТХ (неположительный корпус/урон/скорость/радиус, отрицательные щиты/топливо/БК/перезарядка, `NaN`/`Infinity`) и повторной публикации/регистрации.
+  - **100% Line, Branch & Method Coverage** по `SpaceBattle.BattleCore`, 0 предупреждений в `Release` и зелёные архитектурные тесты `SpaceBattle.Architecture.Tests`.
+- **Тезисы для защиты:**
+  - *Почему угол хранится как `Direction / DirectionsNumber`, а не `float` и не поворачиваемый вектор скорости?* Отображение `R → float` не является морфизмом, из-за чего за тысячи поворотов копится погрешность; поворот целочисленного вектора скорости разрушает модуль скорости за 2 шага (`(2,0) → (1,1) → (0,1)`). Кольцо вычетов `Z_N` даёт изоморфизм без дрейфа и постоянную погрешность `O(1)` при пересчёте вектора из угла и модуля скорости.
+  - *Почему `ShipClassId` и `WeaponTypeId` размещены в `BattleCore`, а не в `Contracts`?* Чтобы не засорять межконтекстный контракт `BattleCore → Tournament` внутренними сущностями каталогов Контекста 3 (сохранение границ Bounded Contexts).
 
 </details>
 

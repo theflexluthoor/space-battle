@@ -57,7 +57,7 @@
 | **01** | `[x]` | Фундамент | Контракты обмена и базовые примитивы | Связь `3 → 5` | Strongly Typed ID, Result Pattern, Pub-Sub |
 | **02** | `[x]` | Фундамент | Архитектурные фитнес-тесты границ | Все границы | Fitness Functions, Dependency Rule |
 | **03** | `[x]` | Контекст 3 | Математика, каталоги кораблей и оружия | `3.7`, `3.8` | Value Object, Factory Method, Catalog |
-| **04** | `[ ]` | Контекст 3 | Корабль, ракета, флотилия и команды | `3.2`–`3.4`, `3.10` | Aggregate Root, Builder, Command, Port |
+| **04** | `[x]` | Контекст 3 | Корабль, ракета, флотилия и команды | `3.2`–`3.4`, `3.10` | Aggregate Root, Builder, Command, Port |
 | **05** | `[ ]` | Контекст 3 | CCD-коллизии, урон, сенсоры, победа | `3.5`, `3.9`, `3.11`, `3.12`, `HS-7` | Domain Service, Strategy, Policy |
 | **06** | `[ ]` | Контекст 3 | Порты интерцепторов и цикл `BattleSession` | `3.1`, `3.6`, `HS-6` | Pipeline, Interceptor, Domain Events, DIP/OCP |
 | **07** | `[ ]` | Контекст 3 | Комплексные тесты ядра и детерминизма | `3.1`–`3.12`, `HS-6`, `HS-7` | Test Data Builder, Deterministic Replay |
@@ -208,7 +208,7 @@
 ---
 
 #### Шаг 4. Агрегаты корабля, ракеты, флотилии, расстановка и команды (`SpaceBattle.BattleCore`)
-- **Статус:** `[ ] Не начат`
+- **Статус:** `[x] Выполнен`
 - **Покрытие Event Storming:** Потоки `3.2` (Перемещение корабля), `3.3` (Поворот корабля CW/CCW), `3.4` (Пуск и движение ракеты), `3.10` (Компоновка и расстановка флотилии), задел под `3.6` (`FleetAggregate` / `FleetDestroyedEvent`).
 - **Проекты:** `SpaceBattle.BattleCore`, `tests/SpaceBattle.BattleCore.Tests`.
 - **Что реализуется:**
@@ -227,10 +227,28 @@
 <details>
 <summary><strong>Отчёт по реализации (для защиты) – Шаг 4</strong></summary>
 
-- **Созданные/изменённые файлы:** _(заполняется после реализации)_
-- **Применённые паттерны и принципы SOLID:** _(заполняется после реализации)_
-- **Закрытые инварианты / риски:** _(заполняется после реализации)_
-- **Тезисы для защиты:** _(заполняется после реализации)_
+- **Созданные/изменённые файлы:**
+  - `src/SpaceBattle.BattleCore/Abstractions/`: `IMovable.cs`, `IRotatable.cs`, `IBattleCommandContext.cs`, `IBattleCommand.cs`, `ShipTelemetry.cs`, `MissileTelemetry.cs`, `BotDecisionContext.cs`, `IBotCommandSource.cs`.
+  - `src/SpaceBattle.BattleCore/Entities/`: `ShipStatus.cs`, `MissileDeactivationReason.cs`, `ShipMovedEvent.cs`, `ShipRotatedEvent.cs`, `ShipDamagedEvent.cs`, `ShipDestroyedEvent.cs`, `MissileLaunchedEvent.cs`, `MissileMovedEvent.cs`, `MissileDeactivatedEvent.cs`, `FleetDestroyedEvent.cs`, `MissileEntity.cs`, `SpaceShip.cs`, `FleetAggregate.cs`, `ShipPlacement.cs`, `IFleetCompositionBuilder.cs`, `FleetComposition.cs`, `FleetCompositionBuilder.cs`.
+  - `src/SpaceBattle.BattleCore/Commands/`: `MoveShipCommand.cs`, `RotateShipCommand.cs`, `LaunchMissileCommand.cs`, `NullBattleCommand.cs`, `MacroBattleCommand.cs`.
+  - `tests/SpaceBattle.BattleCore.Tests/`: `SpaceShipAndMissileTests.cs`, `FleetAndCompositionTests.cs`, `CommandsAndBotSourceTests.cs`.
+  - *Контроль OCP по Git-диффу:* ни один продакшен-файл шага 3 не редактировался – вся новая функциональность добавлена новыми файлами.
+- **Применённые паттерны и принципы SOLID:**
+  - **ISP и строгий LSP (`IMovable`, `IRotatable`):** поведенческие интерфейсы разделены и не наследуют друг от друга; `SpaceShip` реализует оба, а `MissileEntity` – только `IMovable` (ракета летит прямолинейно и не вращается; проверено статически и тестом).
+  - **Aggregate Root и Encapsulation (`SpaceShip`, `MissileEntity`, `FleetAggregate`):** состояние защищено закрытыми сеттерами и валидацией; `SpaceShip` хранит `DiscreteAngle` и скалярную `Speed`, заново вычисляя `Velocity` без накопления погрешности (`LEC03`, `PRAC02`), и не использует паттерн `Composite` (`LEC07`).
+  - **Builder (`IFleetCompositionBuilder` + `FleetCompositionBuilder`):** пошаговая сборка `FleetComposition` с проверкой всех инвариантов Потока `3.10`; в интерфейсе `IFleetCompositionBuilder` намеренно отсутствует `Build()`/`GetResult()`, что сохраняет полиморфизм и возможность композиции билдеров (`PRAC05`, `LEC07`).
+  - **Command + Null Object + Composite Command (`IBattleCommand` / `IBattleCommandContext`):** команды `MoveShipCommand`, `RotateShipCommand`, `LaunchMissileCommand`, `NullBattleCommand` и `MacroBattleCommand` исполняются полиморфно через `Execute(context)` без единого `switch` по типам команд (`LEC07`, `PRAC01`, `PRAC03`); содержат только сериализуемые данные.
+  - **Ports & Adapters (`IBotCommandSource`, `BotDecisionContext`):** граница с Контекстом 1 передаёт ботам неизменяемые проекции `ShipTelemetry` / `MissileTelemetry`, исключая мутацию доменных агрегатов извне.
+- **Закрытые инварианты / риски:**
+  - Уничтоженный `SpaceShip` не может двигаться, поворачиваться, запускать ракеты и принимать повторный урон; координаты и курс не меняются.
+  - `MissileEntity` автоматически деактивируется при выходе за `SectorBounds` (`OutOfBounds`) или попадании (`HitTarget`) и не может двигаться в неактивном состоянии.
+  - `FleetAggregate` канонически сортирует корабли по `ShipId` и генерирует `FleetDestroyedEvent` ровно один раз при потере последнего живого корабля.
+  - `FleetCompositionBuilder` и `FleetComposition.ValidateArenaReadiness` гарантируют: `>= 1` корабль, только опубликованные `ShipClass`, уникальные `ShipId`, хитбоксы полностью в пределах `SectorBounds` и отсутствие перекрытий внутри флотилии и между флотилиями.
+  - **100% Line (`1649/1649`), Branch (`350/350`) & Method (`330/330`) Coverage** по `SpaceBattle.BattleCore`, 0 предупреждений в `Release`, все 11 архитектурных тестов зелёные.
+- **Тезисы для защиты:**
+  - *Почему `IBattleCommand` принимает `IBattleCommandContext`, а не разбирается через `switch` в `BattleSession`?* Ручной `switch` нарушает OCP при добавлении новых команд и проигрывает виртуальному вызову (`vtable`); полиморфный `Execute(context)` позволяет добавлять команды и композиции (`MacroBattleCommand`, `NullBattleCommand`, будущий `BridgeCommand`) без изменения обработчика.
+  - *Почему `IMovable` и `IRotatable` не связаны наследованием?* По критерию замкнутости подкатегорий (LSP): ракета умеет двигаться, но не вращается, значит множества не вложены друг в друга.
+  - *Почему `Build()` вынесен из `IFleetCompositionBuilder` в конкретный класс?* По правилу паттерна Builder типы результатов разных строителей несовместимы, а исключение `Build()` из интерфейса позволяет комбинировать несколько строителей в один проход по аналогии с `MacroCommand`.
 
 </details>
 

@@ -58,7 +58,7 @@
 | **02** | `[x]` | Фундамент | Архитектурные фитнес-тесты границ | Все границы | Fitness Functions, Dependency Rule |
 | **03** | `[x]` | Контекст 3 | Математика, каталоги кораблей и оружия | `3.7`, `3.8` | Value Object, Factory Method, Catalog |
 | **04** | `[x]` | Контекст 3 | Корабль, ракета, флотилия и команды | `3.2`–`3.4`, `3.10` | Aggregate Root, Builder, Command, Port |
-| **05** | `[ ]` | Контекст 3 | CCD-коллизии, урон, сенсоры, победа | `3.5`, `3.9`, `3.11`, `3.12`, `HS-7` | Domain Service, Strategy, Policy |
+| **05** | `[x]` | Контекст 3 | CCD-коллизии, урон, сенсоры, победа | `3.5`, `3.9`, `3.11`, `3.12`, `HS-7` | Domain Service, Strategy, Policy |
 | **06** | `[ ]` | Контекст 3 | Порты интерцепторов и цикл `BattleSession` | `3.1`, `3.6`, `HS-6` | Pipeline, Interceptor, Domain Events, DIP/OCP |
 | **07** | `[ ]` | Контекст 3 | Комплексные тесты ядра и детерминизма | `3.1`–`3.12`, `HS-6`, `HS-7` | Test Data Builder, Deterministic Replay |
 | **08** | `[ ]` | Контекст 4 | Шина правил `RuleBus` и порядок плагинов | `4.7`, `HS-9` | Chain of Responsibility, Registry, Builder |
@@ -255,7 +255,7 @@
 ---
 
 #### Шаг 5. CCD-коллизии, модель урона, сенсоры и условия победы (`SpaceBattle.BattleCore`)
-- **Статус:** `[ ] Не начат`
+- **Статус:** `[x] Выполнен`
 - **Покрытие Event Storming:** Потоки `3.5` (Коллизии и попадание), `3.9` (Модель урона), `3.11` (Условия победы и ничья), `3.12` (Сенсоры и обзор); **Hot Spot `HS-7`** (туннелирование скоростных ракет).
 - **Проекты:** `SpaceBattle.BattleCore`, `tests/SpaceBattle.BattleCore.Tests`.
 - **Что реализуется:**
@@ -271,10 +271,26 @@
 <details>
 <summary><strong>Отчёт по реализации (для защиты) – Шаг 5</strong></summary>
 
-- **Созданные/изменённые файлы:** _(заполняется после реализации)_
-- **Применённые паттерны и принципы SOLID:** _(заполняется после реализации)_
-- **Закрытые инварианты / риски:** _(заполняется после реализации)_
-- **Тезисы для защиты:** _(заполняется после реализации)_
+- **Созданные/изменённые файлы:**
+  - `src/SpaceBattle.BattleCore/Physics/`: `SweptCircle.cs`, `CollisionResult.cs`, `ICollisionDetector.cs`, `ContinuousCollisionDetector.cs`, `CollisionEvents.cs` (`CollisionDetectedEvent`, `DirectHitRecordedEvent`).
+  - `src/SpaceBattle.BattleCore/Damage/`: `DamageModelConfig.cs`, `DamageBreakdown.cs`, `DamageModelConfiguredEvent.cs`, `IDamageModel.cs`, `ShieldFirstDamageModel.cs`.
+  - `src/SpaceBattle.BattleCore/Policies/`: `VictoryEvaluationStatus.cs`, `VictoryDrawReason.cs`, `BattleOutcomeEvaluation.cs`, `BattleOutcomeEvaluatedEvent.cs`, `IVictoryConditionsPolicy.cs`, `StandardVictoryConditionsPolicy.cs`, `SensorProfile.cs`, `SensorProfileConfiguredEvent.cs`, `FleetVisibilitySnapshot.cs`, `ISensorVisibilityPolicy.cs`, `PeriodicSensorPolicy.cs`.
+  - `tests/SpaceBattle.BattleCore.Tests/`: `CollisionDetectorTests.cs`, `DamageModelTests.cs`, `VictoryConditionsTests.cs`, `SensorVisibilityTests.cs`.
+  - *Контроль OCP по Git-диффу:* ни один продакшен-файл шагов 3 и 4 не редактировался – вся функциональность добавлена строго новыми файлами.
+- **Применённые паттерны и принципы SOLID:**
+  - **Strategy / Policy Object (`ICollisionDetector`, `IDamageModel`, `IVictoryConditionsPolicy`, `ISensorVisibilityPolicy`):** все четыре вычисления выделены за узкие интерфейсы (**ISP**, **DIP**, **OCP**) и могут подменяться альтернативными стратегиями (например, бронебойная модель урона, захват точек для победы, альтернативный радар) без правки `BattleSession` и без `switch`-лесенок по типам.
+  - **Domain Service (`ShieldFirstDamageModel`):** инкапсулирует бизнес-логику распределения урона между щитом и корпусом с настраиваемыми множителями и коэффициентом пробития (`DamageModelConfig`), состыкованную с готовым `SpaceShip.ApplyDamage(shieldDamage, hullDamage)` (Поток `3.9`).
+  - **Value Object & Static Factory Method (`SweptCircle`, `CollisionResult`, `DamageModelConfig`, `DamageBreakdown`, `SensorProfile`, `BattleOutcomeEvaluation`):** JSON-сериализуемые неизменяемые типы, гарантирующие валидность инвариантов на границе создания и исключающие нелегальные комбинации состояний (например, `Victory` без `WinnerFleetId` или `Draw` с победителем).
+  - **LSP и композиция без наследования (`SweptCircle`):** CCD-детектор работает с абстрактной геометрией `SweptCircle`, а не с `SpaceShip` напрямую – благодаря этому на Шаге 10 метеоритный кластер (`SpaceBattle.Rules`) переиспользует `ICollisionDetector` без наследования `Meteorite` от `SpaceShip`.
+- **Закрытые инварианты / риски:**
+  - **Hot Spot `HS-7` (туннелирование скоростных ракет):** `ContinuousCollisionDetector` аналитически решает квадратное уравнение сближения двух окружностей в относительной системе координат `|p0 + v*t|^2 <= (R1 + R2)^2` на `t ∈ [0, 1]`. Проверено тестом с `V = 1000 >> 2R = 5`: попадание фиксируется на точном `t ≈ 0.4975` без суб-шагов и без накопления погрешности.
+  - **Поток `3.11` (Ничья при взаимном уничтожении):** `StandardVictoryConditionsPolicy` при `aliveFleetCount == 0` всегда возвращает `Draw(MutualDestruction)`, а при достижении `currentTick >= maxTicks` – `Draw(TickLimitReached)`.
+  - **Поток `3.12` (Детерминированный периодический обзор):** `PeriodicSensorPolicy` проверяет интервал `tickNumber % RefreshIntervalTicks == 0`, фильтрует уничтоженные корабли и неактивные ракеты по квадрату дистанции (без лишних `Sqrt`) и канонически сортирует проекции по `ShipId` / `MissileId`.
+  - **100% Line (`2121/2121`), Branch (`484/484`) & Method (`423/423`) Coverage** по `SpaceBattle.BattleCore` (73 теста), 0 предупреждений в `Release`, все 11 архитектурных фитнес-тестов зелёные.
+- **Тезисы для защиты:**
+  - *Как закрыт риск туннелирования скоростных ракет (`HS-7`)?* Аналитическим CCD (`ContinuousCollisionDetector`) в относительном пространстве скоростей на отрезке такта `[0, 1]`, а не дискретной проверкой конечных точек и не дроблением тика на суб-шаги (которые копят ошибку округления).
+  - *Почему `ICollisionDetector` принимает `SweptCircle`, а не `(MissileEntity, SpaceShip)`?* Чтобы сохранить **SRP**, **ISP** и **LSP**: физика коллизий не зависит от доменных сущностей и без изменений переиспользуется в Контексте 4 для столкновений метеоритов с кораблями и ракетами.
+  - *Как у вас предотвращается преимущество первого при одновременной гибели флотилий?* На уровне политики `StandardVictoryConditionsPolicy` (Поток `3.11`) при 0 живых флотилий возвращается `Draw(MutualDestruction)`, а на Шаге 6 `BattleSession` будет применять урон всех попаданий такта единым пакетом (`HS-6`).
 
 </details>
 

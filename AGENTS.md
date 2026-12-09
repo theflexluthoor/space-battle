@@ -1,4 +1,4 @@
-# AGENTS.md — Space Battle Architectural & Engineering Guidelines
+# AGENTS.md – Space Battle Architectural & Engineering Guidelines
 
 Этот файл задаёт обязательные архитектурные, доменные и инженерные правила проекта **Space Battle** (.NET 10 / C#), выработанные на основе доски `docs/domain/event-storming.pdf`, пошагового плана `docs/implementation-plan.md` и требований курса ООАиП (доц. Е. А. Тюменцев).
 
@@ -6,11 +6,11 @@
 
 Автоматически проверяются фитнес-тестами в `tests/SpaceBattle.Architecture.Tests`:
 
-- `SpaceBattle.Contracts` — не зависит ни от одного доменного проекта и от `SpaceBattle.App`.
-- `SpaceBattle.BattleCore` (Контекст 3) — зависит **только** от `SpaceBattle.Contracts` (запрещены `Rules`, `Tournament`, `App`).
-- `SpaceBattle.Rules` (Контекст 4) — зависит от `SpaceBattle.Contracts` и абстракций `SpaceBattle.BattleCore` (запрещены `Tournament`, `App`).
-- `SpaceBattle.Tournament` (Контекст 5) — зависит **только** от `SpaceBattle.Contracts` (полная изоляция от `BattleCore`, `Rules`, `App`).
-- `SpaceBattle.App` — Composition Root, адаптеры границ `1, 2, 6` и демонстрация.
+- `SpaceBattle.Contracts` – не зависит ни от одного доменного проекта и от `SpaceBattle.App`.
+- `SpaceBattle.BattleCore` (Контекст 3) – зависит **только** от `SpaceBattle.Contracts` (запрещены `Rules`, `Tournament`, `App`).
+- `SpaceBattle.Rules` (Контекст 4) – зависит от `SpaceBattle.Contracts` и абстракций `SpaceBattle.BattleCore` (запрещены `Tournament`, `App`).
+- `SpaceBattle.Tournament` (Контекст 5) – зависит **только** от `SpaceBattle.Contracts` (полная изоляция от `BattleCore`, `Rules`, `App`).
+- `SpaceBattle.App` – Composition Root, адаптеры границ `1, 2, 6` и демонстрация.
 - Во всех доменных проектах и `Contracts` запрещена зависимость от `System.Console`.
 
 ## 2. Принципы SOLID, DDD и правила курса ООАиП
@@ -32,7 +32,7 @@
 6. **Конвенции событий и ошибок:**
    - Все классы `IDomainEvent` и `IIntegrationEvent` обязаны быть `sealed`, оканчиваться на суффикс `Event` и не иметь публичных мутабельных сеттеров (`get;` / `init;`).
    - Ожидаемые бизнес-отказы возвращаются через `DomainResult` / `DomainResult<T>`, а не через исключения.
-   - В домене запрещены `DateTime.Now` и `Random.Shared` — используются `TimeProvider` и `IRandomSource`.
+   - В домене запрещены `DateTime.Now` и `Random.Shared` – используются `TimeProvider` и `IRandomSource`.
 7. **JSON-сериализуемость и однопоточность домена:**
    - Value Objects, агрегаты и команды не содержат несериализуемых инфраструктурных ссылок.
    - Агрегаты и внутренние очереди игр остаются однопоточными (Thread Confinement); многопоточность и перенос между потоками инкапсулируются в Deadlock-Free Proxy и воркерах.

@@ -59,7 +59,7 @@
 | **03** | `[x]` | Контекст 3 | Математика, каталоги кораблей и оружия | `3.7`, `3.8` | Value Object, Factory Method, Catalog |
 | **04** | `[x]` | Контекст 3 | Корабль, ракета, флотилия и команды | `3.2`–`3.4`, `3.10` | Aggregate Root, Builder, Command, Port |
 | **05** | `[x]` | Контекст 3 | CCD-коллизии, урон, сенсоры, победа | `3.5`, `3.9`, `3.11`, `3.12`, `HS-7` | Domain Service, Strategy, Policy |
-| **06** | `[ ]` | Контекст 3 | Порты интерцепторов и цикл `BattleSession` | `3.1`, `3.6`, `HS-6` | Pipeline, Interceptor, Domain Events, DIP/OCP |
+| **06** | `[x]` | Контекст 3 | Порты интерцепторов и цикл `BattleSession` | `3.1`, `3.6`, `HS-6` | Pipeline, Interceptor, Domain Events, DIP/OCP |
 | **07** | `[ ]` | Контекст 3 | Комплексные тесты ядра и детерминизма | `3.1`–`3.12`, `HS-6`, `HS-7` | Test Data Builder, Deterministic Replay |
 | **08** | `[ ]` | Контекст 4 | Шина правил `RuleBus` и порядок плагинов | `4.7`, `HS-9` | Chain of Responsibility, Registry, Builder |
 | **09** | `[ ]` | Контекст 4 | Интерцепторы топлива и боекомплекта | `4.1`, `4.2`, `4.3` | Interceptor, Guard, Null Object |
@@ -297,7 +297,7 @@
 ---
 
 #### Шаг 6. Точки расширения ядра и детерминированный цикл `BattleSession` (`SpaceBattle.BattleCore`)
-- **Статус:** `[ ] Не начат`
+- **Статус:** `[x] Выполнен`
 - **Покрытие Event Storming:** Потоки `3.1` (Инициализация сессии и боевые такты), `3.6` (Статус флотилий и завершение сессии); **Hot Spot `HS-6`** (Tick Phase Race – недетерминированный порядок урона).
 - **Проекты:** `SpaceBattle.BattleCore`, `tests/SpaceBattle.BattleCore.Tests`.
 - **Что реализуется:**
@@ -321,10 +321,27 @@
 <details>
 <summary><strong>Отчёт по реализации (для защиты) – Шаг 6</strong></summary>
 
-- **Созданные/изменённые файлы:** _(заполняется после реализации)_
-- **Применённые паттерны и принципы SOLID:** _(заполняется после реализации)_
-- **Закрытые инварианты / риски:** _(заполняется после реализации)_
-- **Тезисы для защиты:** _(заполняется после реализации)_
+- **Созданные/изменённые файлы:**
+  - `src/SpaceBattle.BattleCore/Extensions/`: `ActionInterceptionDecision.cs`, `BattleActionContext.cs`, `IBattleActionInterceptor.cs`, `TickPhase.cs`, `ShipTickTrajectory.cs`, `MissileTickTrajectory.cs`, `ITickPhaseContext.cs`, `ITickPhaseHook.cs`, `IRuleExecutionPipeline.cs`, `NoOpRuleExecutionPipeline.cs`.
+  - `src/SpaceBattle.BattleCore/Session/`: `BattleSessionStatus.cs`, `BattleSessionConfig.cs`, `BattleFleetParticipant.cs`, `BattleSessionPolicies.cs`, `BattleSessionEvents.cs` (`BattleSessionInitializedEvent`, `BattleSessionCancelledEvent`, `BattleTickIncrementedEvent`, `BattleCommandBlockedEvent`, `BattleCommandRejectedEvent`, `BattleSessionFinishedEvent`), `FleetTelemetrySnapshot.cs`, `SectorRadarSnapshot.cs`, `TickExecutionReport.cs`, `BattleSession.cs`.
+  - `tests/SpaceBattle.BattleCore.Tests/`: `ExtensionPortsTests.cs`, `BattleSessionTests.cs`.
+  - *Контроль OCP по Git-диффу:* ни один продакшен-файл шагов 1–5 не редактировался – вся функциональность добавлена строго новыми файлами.
+- **Применённые паттерны и принципы SOLID:**
+  - **Deterministic Tick Pipeline / Template Method (`BattleSession.StepTick`):** жёстко фиксирует 6 последовательных фаз такта: `1)` инкремент тика, `TickStart` и периодическое обновление сенсоров; `2)` сбор команд всех ботов в каноническом порядке `FleetId ASC` до любых мутаций; `3)` полиморфное исполнение команд в каноническом порядке `ShipId ASC` через `IBattleCommand.Execute` без `switch`-лесенок по типам; `4)` движение активных ракет и хук `EnvironmentMovement`; `5)` единая фаза CCD-коллизий + хук `CollisionResolution` + пакетное одновременное применение урона; `6)` оценка статуса флотилий, `IVictoryConditionsPolicy`, генерация `BattleSessionCompletedEvent` и хук `TickEnd`.
+  - **Two-Phase Interceptor (`IBattleActionInterceptor`):** разделяет проверку `BeforeAction` (read-only до мутации состояния корабля) и фиксацию расхода `AfterActionCommitted` (строго после подтверждения всеми интерцепторами и ядром). Исключает утечку ресурсов и побочные эффекты при блокировке команды любым правилом или при отказе ядра (выход за границы сектора, перезарядка оружия).
+  - **Null Object (`NoOpRuleExecutionPipeline`) + DIP/ISP (`IRuleExecutionPipeline : IBattleActionInterceptor, ITickPhaseHook`):** `BattleSession` полностью автономен без Контекста 4 и не использует GoF Singleton; будущие ресурсные плагины реализуют только `IBattleActionInterceptor`, средовые плагины (метеориты, заправщик) – только `ITickPhaseHook`, а `RuleBus` объединит их через `IRuleExecutionPipeline`.
+  - **Controlled Extension Context (`ITickPhaseContext`):** даёт внешним плагинам (Контекст 4) безопасный доступ к `SweptCircle`-траекториям кораблей/ракет (`ShipTickTrajectory`, `MissileTickTrajectory`), `ICollisionDetector`, `IRandomSource`, `QueueShipDamage` (в тот же пакет одновременного урона, что и ракеты!) и `DeactivateMissile` строго в фазе `CollisionResolution` без утечки внутренних мутабельных коллекций агрегата.
+  - **CQRS Read Models (`SectorRadarSnapshot`, `FleetTelemetrySnapshot`, `TickExecutionReport`):** неизменяемые кадры состояния арены для наблюдателей (граница Контекста 6 и будущей 2D-консоли).
+- **Закрытые инварианты / риски:**
+  - **Hot Spot `HS-6` (Tick Phase Race):** флотилии канонически упорядочиваются по `FleetId` при инициализации (независимо от порядка регистрации), боты опрашиваются до мутаций фазы 3, а все попадания такта (как от ракет, так и от будущих метеоритов) накапливаются в `pendingDamageByShip` и применяются единым пакетом в фазе 5 – взаимное уничтожение на одном такте гарантированно даёт `Draw (MutualDestruction)`.
+  - **Усиление защиты `HS-7` на границе сектора:** ракеты проверяются на CCD-столкновения *до* деактивации по `OutOfBounds`, поэтому скоростная ракета (`V = 500`), пролетающая сквозь врага и вылетающая за стену за один такт, корректно регистрирует `HitTarget`.
+  - **Поток `3.10` (отмена сессии):** нарушение инвариантов готовности арены или несовпадение `SectorBounds` переводит сессию в статус `Cancelled` с записью `BattleSessionCancelledEvent` и запретом дальнейшего запуска тиков.
+  - **Детерминированные `MissileId`:** генерируются из `(Seed, CurrentTick, _missileSequence)` через `BinaryPrimitives` без `Guid.NewGuid()` и без смещения потока `IRandomSource`, обеспечивая идентичные ID и порядок ракет при воспроизведении боя.
+  - **100% Line (`3174/3174`), Branch (`676/676`) & Method (`603/603`) Coverage** по `SpaceBattle.BattleCore` (88 тестов), **100%** по `SpaceBattle.Contracts` (24 теста), 0 предупреждений в `Release`, все 11 архитектурных фитнес-тестов зелёные.
+- **Тезисы для защиты:**
+  - *Как в `BattleSession` решена проблема преимущества первого игрока (`HS-6`)?* Тремя инвариантами: канонической сортировкой флотилий и кораблей по ID, полным разделением фазы опроса ботов (фаза 2) и фазы мутаций (фаза 3), а также накоплением всех попаданий такта с единым пакетным применением урона в фазе 5 (поэтому одновременная гибель всегда даёт `Draw`).
+  - *Почему у `IBattleActionInterceptor` два метода (`BeforeAction` и `AfterActionCommitted`), а не один?* Чтобы гарантировать атомарность в цепочке плагинов: если первый интерцептор разрешил манёвр, а второй заблокировал (или ядро отклонило манёвр из-за границы сектора), списание топлива/БК в первом интерцепторе не произойдёт.
+  - *Почему `BattleSession` хранит `IIntegrationEventPublisher` не как поле, а принимает в `PublishCompletionAsync`?* Чтобы доменный агрегат оставался однопоточным и свободным от несериализуемых инфраструктурных ссылок (требование JSON-сериализуемости и миграции потоков на Шаге 14).
 
 </details>
 

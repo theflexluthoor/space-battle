@@ -1,0 +1,1030 @@
+using SpaceBattle.BattleCore.Abstractions;
+using SpaceBattle.BattleCore.Catalogs;
+using SpaceBattle.BattleCore.Commands;
+using SpaceBattle.BattleCore.Damage;
+using SpaceBattle.BattleCore.Entities;
+using SpaceBattle.BattleCore.Extensions;
+using SpaceBattle.BattleCore.Physics;
+using SpaceBattle.BattleCore.Policies;
+using SpaceBattle.BattleCore.Primitives;
+using SpaceBattle.BattleCore.Randomness;
+using SpaceBattle.BattleCore.Session;
+using SpaceBattle.Contracts.Events;
+using SpaceBattle.Contracts.Identifiers;
+using SpaceBattle.Contracts.Results;
+
+namespace SpaceBattle.BattleCore.Tests;
+
+public sealed class BattleSessionTests
+{
+    private static readonly DateTimeOffset BaseTimestamp = new(2026, 12, 9, 10, 0, 0, TimeSpan.Zero);
+    private static readonly SectorBounds StandardArena = SectorBounds.CreateFromSize(200.0, 200.0).Value;
+    private static readonly WeaponTypeId LaserWeaponId = WeaponTypeId.Create("laser");
+    private static readonly WeaponTypeId FastTorpedoWeaponId = WeaponTypeId.Create("fast-torpedo");
+    private static readonly WeaponTypeId DraftWeaponId = WeaponTypeId.Create("draft-weapon");
+
+    [Fact]
+    public void BattleSessionConfig_Create_ShouldValidateAllInvariants()
+    {
+        SessionId sessionId = SessionId.New();
+        SeasonId seasonId = SeasonId.Create("2026-s1");
+
+        Assert.Equal("BattleSessionConfig.EmptySessionId",
+            BattleSessionConfig.Create(default, seasonId, StandardArena, 10, 42).Error!.Code);
+        Assert.Equal("BattleSessionConfig.EmptySeasonId",
+            BattleSessionConfig.Create(sessionId, default, StandardArena, 10, 42).Error!.Code);
+        Assert.Equal("BattleSessionConfig.InvalidSectorBounds",
+            BattleSessionConfig.Create(sessionId, seasonId, default, 10, 42).Error!.Code);
+        Assert.Equal("BattleSessionConfig.InvalidMaxTicks",
+            BattleSessionConfig.Create(sessionId, seasonId, StandardArena, 0, 42).Error!.Code);
+        Assert.Equal("BattleSessionConfig.InvalidMaxTicks",
+            BattleSessionConfig.Create(sessionId, seasonId, StandardArena, -3, 42).Error!.Code);
+
+        DomainResult<BattleSessionConfig> created = BattleSessionConfig.Create(
+            sessionId, seasonId, StandardArena, maxTicks: 25, seed: 777, isRated: false);
+
+        Assert.True(created.IsSuccess);
+        BattleSessionConfig config = created.Value;
+        Assert.Equal(sessionId, config.SessionId);
+        Assert.Equal(seasonId, config.SeasonId);
+        Assert.Equal(StandardArena, config.SectorBounds);
+        Assert.Equal(25, config.MaxTicks);
+        Assert.Equal(777, config.Seed);
+        Assert.False(config.IsRated);
+    }
+
+    [Fact]
+    public void BattleFleetParticipantAndSessionCreate_ShouldValidateNullArguments()
+    {
+        FixedTimeProvider clock = new(BaseTimestamp);
+        WeaponCatalog weapons = CreateWeaponCatalog(clock);
+        ShipClass corvette = CreateShipClass();
+        FleetComposition compA = BuildSingleShipFleet(
+            FleetId.Parse("00000000-0000-0000-0000-000000000001"),
+            PlayerId.Parse("00000000-0000-0000-0000-000000000011"),
+            ShipId.Parse("00000000-0000-0000-0000-000000000101"),
+            corvette,
+            Vector2D.Create(20.0, 100.0).Value,
+            DiscreteAngle.Create(0, 8).Value);
+        FleetComposition compB = BuildSingleShipFleet(
+            FleetId.Parse("00000000-0000-0000-0000-000000000002"),
+            PlayerId.Parse("00000000-0000-0000-0000-000000000012"),
+            ShipId.Parse("00000000-0000-0000-0000-000000000102"),
+            corvette,
+            Vector2D.Create(180.0, 100.0).Value,
+            DiscreteAngle.Create(4, 8).Value);
+
+        DelegateBotCommandSource idleBot = new(_ => Array.Empty<IBattleCommand>());
+        BattleFleetParticipant partA = new(compA, idleBot);
+        BattleFleetParticipant partB = new(compB, idleBot);
+        BattleSessionConfig config = CreateConfig();
+        DomainError reason = new("Readiness.Failed", "Invalid fleet.");
+
+        Assert.Throws<ArgumentNullException>(() => new BattleFleetParticipant(null!, idleBot));
+        Assert.Throws<ArgumentNullException>(() => new BattleFleetParticipant(compA, null!));
+
+        Assert.Throws<ArgumentNullException>(() => BattleSession.Create(null!, partA, partB, weapons, clock));
+        Assert.Throws<ArgumentNullException>(() => BattleSession.Create(config, null!, partB, weapons, clock));
+        Assert.Throws<ArgumentNullException>(() => BattleSession.Create(config, partA, null!, weapons, clock));
+        Assert.Throws<ArgumentNullException>(() => BattleSession.Create(config, partA, partB, null!, clock));
+        Assert.Throws<ArgumentNullException>(() => BattleSession.Create(config, partA, partB, weapons, null!));
+
+        Assert.Throws<ArgumentNullException>(() => BattleSession.CreateCancelled(null!, reason, clock));
+        Assert.Throws<ArgumentNullException>(() => BattleSession.CreateCancelled(config, null!, clock));
+        Assert.Throws<ArgumentNullException>(() => BattleSession.CreateCancelled(config, reason, null!));
+    }
+
+    [Fact]
+    public async Task BattleSession_ReadinessViolations_ShouldCancelSessionAndRejectExecution()
+    {
+        FixedTimeProvider clock = new(BaseTimestamp);
+        WeaponCatalog weapons = CreateWeaponCatalog(clock);
+        ShipClass corvette = CreateShipClass();
+        DelegateBotCommandSource idleBot = new(_ => Array.Empty<IBattleCommand>());
+        BattleSessionConfig config = CreateConfig();
+
+        SectorBounds smallerArena = SectorBounds.CreateFromSize(100.0, 100.0).Value;
+        FleetComposition smallBoundsA = BuildSingleShipFleet(
+            FleetId.New(), PlayerId.New(), ShipId.New(), corvette,
+            Vector2D.Create(20.0, 20.0).Value, DiscreteAngle.Create(0, 8).Value, smallerArena);
+        FleetComposition standardB = BuildSingleShipFleet(
+            FleetId.New(), PlayerId.New(), ShipId.New(), corvette,
+            Vector2D.Create(80.0, 80.0).Value, DiscreteAngle.Create(4, 8).Value, StandardArena);
+        FleetComposition standardA = BuildSingleShipFleet(
+            FleetId.New(), PlayerId.New(), ShipId.New(), corvette,
+            Vector2D.Create(20.0, 20.0).Value, DiscreteAngle.Create(0, 8).Value, StandardArena);
+
+        // 1. First fleet bounds mismatch
+        BattleSession mismatchFirst = BattleSession.Create(
+            config, new BattleFleetParticipant(smallBoundsA, idleBot), new BattleFleetParticipant(standardB, idleBot), weapons, clock);
+        Assert.Equal(BattleSessionStatus.Cancelled, mismatchFirst.Status);
+        Assert.Equal("BattleSession.SectorBoundsMismatch", mismatchFirst.CancellationReason!.Code);
+        Assert.Single(mismatchFirst.DomainEvents);
+        Assert.IsType<BattleSessionCancelledEvent>(mismatchFirst.DomainEvents[0]);
+
+        // 2. Second fleet bounds mismatch
+        BattleSession mismatchSecond = BattleSession.Create(
+            config, new BattleFleetParticipant(standardA, idleBot), new BattleFleetParticipant(smallBoundsA, idleBot), weapons, clock);
+        Assert.Equal(BattleSessionStatus.Cancelled, mismatchSecond.Status);
+        Assert.Equal("BattleSession.SectorBoundsMismatch", mismatchSecond.CancellationReason!.Code);
+
+        // 3. Cross-fleet overlap readiness violation (Flow 3.10)
+        FleetComposition overlappingB = BuildSingleShipFleet(
+            FleetId.New(), PlayerId.New(), ShipId.New(), corvette,
+            Vector2D.Create(21.0, 20.0).Value, DiscreteAngle.Create(4, 8).Value, StandardArena);
+        BattleSession overlapping = BattleSession.Create(
+            config, new BattleFleetParticipant(standardA, idleBot), new BattleFleetParticipant(overlappingB, idleBot), weapons, clock);
+        Assert.Equal(BattleSessionStatus.Cancelled, overlapping.Status);
+        Assert.Equal("FleetComposition.OverlappingShipsAcrossFleets", overlapping.CancellationReason!.Code);
+
+        // Cancelled session rejects stepping, running, and publishing, and still captures snapshot cleanly
+        Assert.Equal("BattleSession.NotRunning", overlapping.StepTick().Error!.Code);
+        Assert.Equal("BattleSession.NotRunning", overlapping.RunToCompletion().Error!.Code);
+
+        RecordingPublisher publisher = new();
+        await Assert.ThrowsAsync<ArgumentNullException>(() => overlapping.PublishCompletionAsync(null!));
+        Assert.Equal("BattleSession.NotCompleted", (await overlapping.PublishCompletionAsync(publisher)).Error!.Code);
+        Assert.Empty(publisher.PublishedEvents);
+
+        SectorRadarSnapshot snapshot = overlapping.CaptureRadarSnapshot();
+        Assert.Equal(BattleSessionStatus.Cancelled, snapshot.Status);
+        Assert.Equal(0, snapshot.TickNumber);
+        Assert.Empty(snapshot.Fleets);
+        Assert.Empty(snapshot.ActiveMissiles);
+    }
+
+    [Fact]
+    public void BattleSession_Create_ShouldCanonicalizeFleetOrderRegardlessOfRegistrationOrder()
+    {
+        FixedTimeProvider clock = new(BaseTimestamp);
+        WeaponCatalog weapons = CreateWeaponCatalog(clock);
+        ShipClass corvette = CreateShipClass();
+        DelegateBotCommandSource idleBot = new(_ => Array.Empty<IBattleCommand>());
+
+        FleetId lowFleetId = FleetId.Parse("00000000-0000-0000-0000-000000000001");
+        FleetId highFleetId = FleetId.Parse("00000000-0000-0000-0000-000000000002");
+
+        FleetComposition lowFleet = BuildSingleShipFleet(
+            lowFleetId, PlayerId.Parse("00000000-0000-0000-0000-000000000011"),
+            ShipId.New(), corvette, Vector2D.Create(20.0, 100.0).Value, DiscreteAngle.Create(0, 8).Value);
+        FleetComposition highFleet = BuildSingleShipFleet(
+            highFleetId, PlayerId.Parse("00000000-0000-0000-0000-000000000012"),
+            ShipId.New(), corvette, Vector2D.Create(180.0, 100.0).Value, DiscreteAngle.Create(4, 8).Value);
+
+        BattleSessionConfig config = CreateConfig();
+
+        BattleSession normalOrder = BattleSession.Create(
+            config, new BattleFleetParticipant(lowFleet, idleBot), new BattleFleetParticipant(highFleet, idleBot), weapons, clock);
+        BattleSession swappedOrder = BattleSession.Create(
+            config, new BattleFleetParticipant(highFleet, idleBot), new BattleFleetParticipant(lowFleet, idleBot), weapons, clock);
+
+        Assert.Equal(lowFleetId, normalOrder.Fleets[0].Id);
+        Assert.Equal(highFleetId, normalOrder.Fleets[1].Id);
+        Assert.Equal(lowFleetId, swappedOrder.Fleets[0].Id);
+        Assert.Equal(highFleetId, swappedOrder.Fleets[1].Id);
+
+        BattleSessionInitializedEvent initEvent = Assert.IsType<BattleSessionInitializedEvent>(swappedOrder.DomainEvents[0]);
+        Assert.Equal(lowFleetId, initEvent.FirstFleetId);
+        Assert.Equal(highFleetId, initEvent.SecondFleetId);
+
+        swappedOrder.ClearDomainEvents();
+        Assert.Empty(swappedOrder.DomainEvents);
+    }
+
+    [Fact]
+    public void StepTick_PeriodicSensorsNullCommandsAndCanonicalShipOrdering_ShouldWorkDeterministically()
+    {
+        FixedTimeProvider clock = new(BaseTimestamp);
+        WeaponCatalog weapons = CreateWeaponCatalog(clock);
+        ShipClass corvette = CreateShipClass(speed: 10.0);
+
+        FleetId fleetAId = FleetId.Parse("00000000-0000-0000-0000-000000000001");
+        FleetId fleetBId = FleetId.Parse("00000000-0000-0000-0000-000000000002");
+        ShipId shipA1 = ShipId.Parse("00000000-0000-0000-0000-000000000101");
+        ShipId shipA2 = ShipId.Parse("00000000-0000-0000-0000-000000000102");
+        ShipId shipB1 = ShipId.Parse("00000000-0000-0000-0000-000000000201");
+
+        FleetCompositionBuilder builderA = new();
+        builderA
+            .ForFleet(fleetAId, PlayerId.New())
+            .WithinBounds(StandardArena)
+            .AddShip(shipA2, corvette, Vector2D.Create(30.0, 120.0).Value, DiscreteAngle.Create(0, 8).Value)
+            .AddShip(shipA1, corvette, Vector2D.Create(30.0, 80.0).Value, DiscreteAngle.Create(0, 8).Value);
+        FleetComposition compA = builderA.Build().Value;
+
+        FleetComposition compB = BuildSingleShipFleet(
+            fleetBId, PlayerId.New(), shipB1, corvette,
+            Vector2D.Create(150.0, 100.0).Value, DiscreteAngle.Create(4, 8).Value);
+
+        List<ShipId> executedOrder = [];
+        List<int> seenSensorTicks = [];
+
+        DelegateBotCommandSource botA = new(ctx =>
+        {
+            seenSensorTicks.Add(ctx.TickNumber);
+            // Deliberately supply commands in reverse ShipId order + a null entry
+            return new IBattleCommand[]
+            {
+                null!,
+                MoveShipCommand.Create(shipA2).Value,
+                MoveShipCommand.Create(shipA1).Value,
+            };
+        });
+
+        // Bot B returns null list to verify defensive handling
+        DelegateBotCommandSource botB = new(_ => null!);
+
+        PeriodicSensorPolicy sensorPolicy = PeriodicSensorPolicy
+            .Create(SensorProfile.Create(visionRadius: 500.0, refreshIntervalTicks: 2).Value, clock)
+            .Value;
+
+        RecordingRulePipeline pipeline = new(onBefore: ctx =>
+        {
+            executedOrder.Add(ctx.ShipId);
+            return ActionInterceptionDecision.Allow();
+        });
+
+        BattleSession session = BattleSession.Create(
+            CreateConfig(maxTicks: 5),
+            new BattleFleetParticipant(compA, botA),
+            new BattleFleetParticipant(compB, botB),
+            weapons,
+            clock,
+            new BattleSessionPolicies
+            {
+                SensorPolicy = sensorPolicy,
+                RulePipeline = pipeline,
+                CollisionDetector = new ContinuousCollisionDetector(),
+                DamageModel = new ShieldFirstDamageModel(clock),
+                VictoryPolicy = new StandardVictoryConditionsPolicy(),
+                RandomSource = new SeededRandomSource(99),
+            });
+
+        // Tick 1: sensor interval is 2 -> keeps cached tick-0 visibility
+        TickExecutionReport tick1 = session.StepTick().Value;
+        Assert.Equal(1, tick1.TickNumber);
+        Assert.Equal(0, tick1.RadarSnapshot.Fleets[0].Visibility.ComputedAtTick);
+        Assert.Equal([shipA1, shipA2], executedOrder);
+
+        // Tick 2: sensor interval is 2 -> refreshes visibility on tick 2
+        TickExecutionReport tick2 = session.StepTick().Value;
+        Assert.Equal(2, tick2.TickNumber);
+        Assert.Equal(2, tick2.RadarSnapshot.Fleets[0].Visibility.ComputedAtTick);
+        Assert.Equal([1, 2], seenSensorTicks);
+    }
+
+    [Fact]
+    public void StepTick_CommandExecutionRejectionsAndInterceptions_ShouldEnforcePreconditionsWithoutMutation()
+    {
+        FixedTimeProvider clock = new(BaseTimestamp);
+        WeaponCatalog weapons = CreateWeaponCatalog(clock);
+        ShipClass corvette = CreateShipClass(speed: 10.0, hitboxRadius: 2.0);
+
+        FleetId fleetAId = FleetId.Parse("00000000-0000-0000-0000-000000000001");
+        FleetId fleetBId = FleetId.Parse("00000000-0000-0000-0000-000000000002");
+        ShipId shipEdge = ShipId.Parse("00000000-0000-0000-0000-000000000101");
+        ShipId shipMain = ShipId.Parse("00000000-0000-0000-0000-000000000102");
+        ShipId shipEnemy = ShipId.Parse("00000000-0000-0000-0000-000000000201");
+
+        FleetCompositionBuilder builderA = new();
+        builderA
+            .ForFleet(fleetAId, PlayerId.New())
+            .WithinBounds(StandardArena)
+            .AddShip(shipEdge, corvette, Vector2D.Create(196.0, 50.0).Value, DiscreteAngle.Create(0, 8).Value)
+            .AddShip(shipMain, corvette, Vector2D.Create(50.0, 100.0).Value, DiscreteAngle.Create(0, 8).Value);
+        FleetComposition compA = builderA.Build().Value;
+
+        FleetComposition compB = BuildSingleShipFleet(
+            fleetBId, PlayerId.New(), shipEnemy, corvette,
+            Vector2D.Create(150.0, 150.0).Value, DiscreteAngle.Create(4, 8).Value);
+
+        bool blockAllActions = false;
+        int committedActions = 0;
+        RuleId guardRuleId = RuleId.Create("guard-rule");
+
+        RecordingRulePipeline pipeline = new(
+            onBefore: ctx => blockAllActions
+                ? ActionInterceptionDecision.Block(new DomainError("Rule.Blocked", "Action blocked by rule."), guardRuleId)
+                : ActionInterceptionDecision.Allow(),
+            onAfter: _ => committedActions++);
+
+        DelegateBotCommandSource botA = new(ctx => ctx.TickNumber switch
+        {
+            1 =>
+            [
+                // 1. Out-of-bounds move for shipEdge
+                MoveShipCommand.Create(shipEdge).Value,
+                // 2. Unauthorized command targeting enemy ship directly
+                MoveShipCommand.Create(shipEnemy).Value,
+                // 3. Rogue custom command claiming shipMain but targeting enemy ship inside Execute
+                new RogueEnemyTargetCommand(shipMain, shipEnemy),
+                // 4. Invalid rotation steps via custom command
+                new InvalidRotateCommand(shipMain),
+                // 5. Unknown weapon & draft weapon
+                LaunchMissileCommand.Create(shipMain, WeaponTypeId.Create("unknown")).Value,
+                LaunchMissileCommand.Create(shipMain, DraftWeaponId).Value,
+                // 6. Valid MacroBattleCommand: Rotate + Launch + Null + Launch (second launch hits cooldown!)
+                MacroBattleCommand.Create(shipMain,
+                [
+                    RotateShipCommand.Create(shipMain, RotationDirection.CounterClockwise, 1).Value,
+                    LaunchMissileCommand.Create(shipMain, LaserWeaponId).Value,
+                    NullBattleCommand.Create(shipMain).Value,
+                    LaunchMissileCommand.Create(shipMain, LaserWeaponId).Value,
+                ]).Value,
+            ],
+            2 =>
+            [
+                // Cooldown of LaserWeapon is 1 -> tick 1 fired => nextReadyTick = 1 + 1 + 1 = 3 => tick 2 blocked by cooldown
+                LaunchMissileCommand.Create(shipMain, LaserWeaponId).Value,
+            ],
+            3 =>
+            [
+                // All actions blocked by interceptor -> no position/heading/missile changes and zero commits
+                MoveShipCommand.Create(shipMain).Value,
+                RotateShipCommand.Create(shipMain, RotationDirection.Clockwise, 1).Value,
+                LaunchMissileCommand.Create(shipMain, LaserWeaponId).Value,
+            ],
+            _ =>
+            [
+                // Cooldown expired & interceptor allows -> missile launches cleanly
+                LaunchMissileCommand.Create(shipMain, LaserWeaponId).Value,
+            ],
+        });
+
+        DelegateBotCommandSource botB = new(_ => Array.Empty<IBattleCommand>());
+
+        BattleSession session = BattleSession.Create(
+            CreateConfig(maxTicks: 10),
+            new BattleFleetParticipant(compA, botA),
+            new BattleFleetParticipant(compB, botB),
+            weapons,
+            clock,
+            new BattleSessionPolicies { RulePipeline = pipeline });
+
+        // Tick 1
+        TickExecutionReport tick1 = session.StepTick().Value;
+        Assert.Equal(2, committedActions); // Only Rotate + first LaunchMissile committed
+        Assert.Contains(tick1.TickEvents.OfType<BattleCommandRejectedEvent>(), e => e.ErrorCode == "BattleSession.ShipOutOfBounds");
+        Assert.Contains(tick1.TickEvents.OfType<BattleCommandRejectedEvent>(), e => e.ErrorCode == "BattleSession.UnauthorizedShipCommand" && e.ShipId == shipEnemy);
+        Assert.Contains(tick1.TickEvents.OfType<BattleCommandRejectedEvent>(), e => e.ErrorCode == "DiscreteAngle.InvalidSteps");
+        Assert.Contains(tick1.TickEvents.OfType<BattleCommandRejectedEvent>(), e => e.ErrorCode == "BattleSession.WeaponNotAvailable");
+        Assert.Contains(tick1.TickEvents.OfType<BattleCommandRejectedEvent>(), e => e.ErrorCode == "BattleSession.WeaponOnCooldown");
+        Assert.Single(session.ActiveMissiles);
+
+        // Tick 2: cooldown still active
+        TickExecutionReport tick2 = session.StepTick().Value;
+        Assert.Equal(2, committedActions);
+        Assert.Contains(tick2.TickEvents.OfType<BattleCommandRejectedEvent>(), e => e.ErrorCode == "BattleSession.WeaponOnCooldown");
+
+        // Tick 3: interceptor blocks Move, Rotate, Launch before state mutation
+        SpaceShip mainShip = session.Fleets[0].Ships[1];
+        Vector2D posBeforeBlock = mainShip.Position;
+        DiscreteAngle headingBeforeBlock = mainShip.Heading;
+        blockAllActions = true;
+
+        TickExecutionReport tick3 = session.StepTick().Value;
+        Assert.Equal(posBeforeBlock, mainShip.Position);
+        Assert.Equal(headingBeforeBlock, mainShip.Heading);
+        Assert.Equal(2, committedActions);
+        BattleCommandBlockedEvent[] blockedEvents = tick3.TickEvents.OfType<BattleCommandBlockedEvent>().ToArray();
+        Assert.Equal(3, blockedEvents.Length);
+        Assert.All(blockedEvents, e => Assert.Equal(guardRuleId, e.BlockedByRuleId));
+
+        // Tick 4: interceptor allows -> Launch succeeds after cooldown
+        blockAllActions = false;
+        TickExecutionReport tick4 = session.StepTick().Value;
+        Assert.Equal(3, committedActions);
+        Assert.Contains(tick4.TickEvents, static e => e is MissileLaunchedEvent);
+    }
+
+    [Fact]
+    public async Task StepTick_SymmetricMutualDestruction_ShouldAlwaysYieldDrawRegardlessOfRegistrationOrder_HS6()
+    {
+        FixedTimeProvider clock1 = new(BaseTimestamp);
+        FixedTimeProvider clock2 = new(BaseTimestamp);
+        WeaponCatalog weapons1 = CreateWeaponCatalog(clock1);
+        WeaponCatalog weapons2 = CreateWeaponCatalog(clock2);
+
+        // 1-shot lethal ships (hull=30, shield=10, laser damage=50)
+        ShipClass glassCannon = CreateShipClass(maxHull: 30, maxShield: 10, speed: 5.0, hitboxRadius: 2.0);
+
+        FleetId fleetAId = FleetId.Parse("00000000-0000-0000-0000-000000000001");
+        FleetId fleetBId = FleetId.Parse("00000000-0000-0000-0000-000000000002");
+        ShipId shipAId = ShipId.Parse("00000000-0000-0000-0000-000000000101");
+        ShipId shipBId = ShipId.Parse("00000000-0000-0000-0000-000000000201");
+
+        FleetComposition compA = BuildSingleShipFleet(
+            fleetAId, PlayerId.Parse("00000000-0000-0000-0000-000000000011"), shipAId, glassCannon,
+            Vector2D.Create(50.0, 100.0).Value, DiscreteAngle.Create(0, 8).Value);
+        FleetComposition compB = BuildSingleShipFleet(
+            fleetBId, PlayerId.Parse("00000000-0000-0000-0000-000000000012"), shipBId, glassCannon,
+            Vector2D.Create(80.0, 100.0).Value, DiscreteAngle.Create(4, 8).Value);
+
+        // Both ships launch lethal missiles at distance 30 with missile speed 40 -> simultaneous impact on tick 1
+        DelegateBotCommandSource botA = new(_ => [LaunchMissileCommand.Create(shipAId, LaserWeaponId).Value]);
+        DelegateBotCommandSource botB = new(_ => [LaunchMissileCommand.Create(shipBId, LaserWeaponId).Value]);
+
+        BattleSession sessionAB = BattleSession.Create(
+            CreateConfig(seed: 123), new BattleFleetParticipant(compA, botA), new BattleFleetParticipant(compB, botB), weapons1, clock1);
+        BattleSession sessionBA = BattleSession.Create(
+            CreateConfig(seed: 123), new BattleFleetParticipant(compB, botB), new BattleFleetParticipant(compA, botA), weapons2, clock2);
+
+        TickExecutionReport reportAB = sessionAB.StepTick().Value;
+        TickExecutionReport reportBA = sessionBA.StepTick().Value;
+
+        Assert.Equal(BattleSessionStatus.Completed, reportAB.Status);
+        Assert.Equal(BattleSessionStatus.Completed, reportBA.Status);
+        Assert.Equal(VictoryEvaluationStatus.Draw, reportAB.Outcome.Status);
+        Assert.Equal(VictoryDrawReason.MutualDestruction, reportAB.Outcome.DrawReason);
+        Assert.Equal(reportAB.Outcome, reportBA.Outcome);
+
+        Assert.NotNull(reportAB.CompletedEvent);
+        Assert.Equal(BattleOutcome.Draw, reportAB.CompletedEvent.Outcome);
+        Assert.Null(reportAB.CompletedEvent.WinnerId);
+        Assert.Equal(2, reportAB.TickEvents.OfType<FleetDestroyedEvent>().Count());
+        Assert.Single(reportAB.TickEvents.OfType<BattleSessionFinishedEvent>());
+
+        // Subsequent StepTick / RunToCompletion fail cleanly
+        Assert.Equal("BattleSession.NotRunning", sessionAB.StepTick().Error!.Code);
+        Assert.Equal("BattleSession.NotRunning", sessionAB.RunToCompletion().Error!.Code);
+
+        // Publish integration event
+        RecordingPublisher publisher = new();
+        DomainResult publishResult = await sessionAB.PublishCompletionAsync(publisher);
+        Assert.True(publishResult.IsSuccess);
+        BattleSessionCompletedEvent published = Assert.IsType<BattleSessionCompletedEvent>(Assert.Single(publisher.PublishedEvents));
+        Assert.Equal(BattleOutcome.Draw, published.Outcome);
+    }
+
+    [Fact]
+    public void StepTick_HighSpeedMissileHittingNearerEnemyBeforeExitingBoundsAndCombinedDamage_ShouldResolveCorrectly_HS7()
+    {
+        FixedTimeProvider clock = new(BaseTimestamp);
+        WeaponCatalog weapons = CreateWeaponCatalog(clock);
+        ShipClass cruiser = CreateShipClass(maxHull: 100, maxShield: 20, speed: 5.0, hitboxRadius: 2.0);
+
+        FleetId fleetAId = FleetId.Parse("00000000-0000-0000-0000-000000000001");
+        FleetId fleetBId = FleetId.Parse("00000000-0000-0000-0000-000000000002");
+
+        ShipId shooter1 = ShipId.Parse("00000000-0000-0000-0000-000000000101");
+        ShipId shooter2 = ShipId.Parse("00000000-0000-0000-0000-000000000102");
+        ShipId farEnemyLowerId = ShipId.Parse("00000000-0000-0000-0000-000000000201");
+        ShipId nearEnemyHigherId = ShipId.Parse("00000000-0000-0000-0000-000000000202");
+        ShipId offAxisEnemy = ShipId.Parse("00000000-0000-0000-0000-000000000203");
+
+        // Both shooters fire FastTorpedo (speed 500, damage 60) along y=100;
+        // missile endpoints are at x > 500 (OUTSIDE arena width 200), yet CCD catches the nearer ship first!
+        // Note: farEnemyLowerId is at x=180 (smaller ShipId, hits later) and nearEnemyHigherId is at x=120 (larger ShipId, hits earlier!)
+        FleetCompositionBuilder builderA = new();
+        builderA
+            .ForFleet(fleetAId, PlayerId.New())
+            .WithinBounds(StandardArena)
+            .AddShip(shooter1, cruiser, Vector2D.Create(10.0, 100.0).Value, DiscreteAngle.Create(0, 8).Value)
+            .AddShip(shooter2, cruiser, Vector2D.Create(25.0, 100.0).Value, DiscreteAngle.Create(0, 8).Value);
+        FleetComposition compA = builderA.Build().Value;
+
+        FleetCompositionBuilder builderB = new();
+        builderB
+            .ForFleet(fleetBId, PlayerId.New())
+            .WithinBounds(StandardArena)
+            .AddShip(farEnemyLowerId, cruiser, Vector2D.Create(180.0, 100.0).Value, DiscreteAngle.Create(4, 8).Value)
+            .AddShip(nearEnemyHigherId, cruiser, Vector2D.Create(120.0, 100.0).Value, DiscreteAngle.Create(4, 8).Value)
+            .AddShip(offAxisEnemy, cruiser, Vector2D.Create(120.0, 180.0).Value, DiscreteAngle.Create(4, 8).Value);
+        FleetComposition compB = builderB.Build().Value;
+
+        DelegateBotCommandSource botA = new(ctx => ctx.TickNumber switch
+        {
+            1 =>
+            [
+                LaunchMissileCommand.Create(shooter1, FastTorpedoWeaponId).Value,
+                LaunchMissileCommand.Create(shooter2, FastTorpedoWeaponId).Value,
+            ],
+            // Tick 2: shooter1 fires north out of bounds (misses everyone)
+            2 => [RotateShipCommand.Create(shooter1, RotationDirection.CounterClockwise, 2).Value],
+            3 => [LaunchMissileCommand.Create(shooter1, FastTorpedoWeaponId).Value],
+            _ => [],
+        });
+
+        DelegateBotCommandSource botB = new(ctx => ctx.TickNumber == 2
+            // Try issuing move, rotate and launch commands to nearEnemyHigherId which was destroyed on tick 1
+            ?
+            [
+                MoveShipCommand.Create(nearEnemyHigherId).Value,
+                RotateShipCommand.Create(nearEnemyHigherId, RotationDirection.Clockwise, 1).Value,
+                LaunchMissileCommand.Create(nearEnemyHigherId, LaserWeaponId).Value,
+            ]
+            : []);
+
+        BattleSession session = BattleSession.Create(
+            CreateConfig(maxTicks: 10),
+            new BattleFleetParticipant(compA, botA),
+            new BattleFleetParticipant(compB, botB),
+            weapons,
+            clock);
+
+        // Tick 1: Both missiles hit nearEnemyHigherId (60 + 60 = 120 raw dmg => destroys 20 shield + 100 hull!)
+        TickExecutionReport tick1 = session.StepTick().Value;
+        Assert.Equal(BattleSessionStatus.Running, tick1.Status);
+        Assert.Empty(session.ActiveMissiles);
+
+        SpaceShip nearShip = session.Fleets[1].Ships.Single(s => s.Id == nearEnemyHigherId);
+        SpaceShip farShip = session.Fleets[1].Ships.Single(s => s.Id == farEnemyLowerId);
+        Assert.False(nearShip.IsAlive);
+        Assert.True(farShip.IsAlive);
+        Assert.Equal(100, farShip.Hull.Current);
+        Assert.Equal(2, tick1.TickEvents.OfType<DirectHitRecordedEvent>().Count());
+        Assert.All(tick1.TickEvents.OfType<MissileDeactivatedEvent>(),
+            e => Assert.Equal(MissileDeactivationReason.HitTarget, e.Reason));
+
+        // Tick 2: destroyed ship cannot move, rotate, or launch (also checks dead ship skipped in CCD and trajectories)
+        TickExecutionReport tick2 = session.StepTick().Value;
+        Assert.Equal(3, tick2.TickEvents.OfType<BattleCommandRejectedEvent>()
+            .Count(e => e.ShipId == nearEnemyHigherId && e.ErrorCode == "SpaceShip.Destroyed"));
+
+        // Tick 3: fast missile misses everyone (including dead ship) and exits bounds -> OutOfBounds deactivation
+        TickExecutionReport tick3 = session.StepTick().Value;
+        Assert.Empty(session.ActiveMissiles);
+        MissileDeactivatedEvent oobEvent = Assert.Single(tick3.TickEvents.OfType<MissileDeactivatedEvent>());
+        Assert.Equal(MissileDeactivationReason.OutOfBounds, oobEvent.Reason);
+    }
+
+    [Fact]
+    public async Task RunToCompletion_VictoryAndTickLimitDraw_ShouldGenerateCompletedEvents()
+    {
+        FixedTimeProvider clock = new(BaseTimestamp);
+        WeaponCatalog weapons = CreateWeaponCatalog(clock);
+        ShipClass fragile = CreateShipClass(maxHull: 40, maxShield: 0, speed: 5.0, hitboxRadius: 2.0);
+
+        FleetId fleetAId = FleetId.Parse("00000000-0000-0000-0000-000000000001");
+        FleetId fleetBId = FleetId.Parse("00000000-0000-0000-0000-000000000002");
+        PlayerId playerA = PlayerId.Parse("00000000-0000-0000-0000-000000000011");
+        PlayerId playerB = PlayerId.Parse("00000000-0000-0000-0000-000000000012");
+        ShipId shipA = ShipId.New();
+        ShipId shipB = ShipId.New();
+
+        FleetComposition compA = BuildSingleShipFleet(
+            fleetAId, playerA, shipA, fragile, Vector2D.Create(20.0, 100.0).Value, DiscreteAngle.Create(0, 8).Value);
+        FleetComposition compB = BuildSingleShipFleet(
+            fleetBId, playerB, shipB, fragile, Vector2D.Create(100.0, 100.0).Value, DiscreteAngle.Create(4, 8).Value);
+
+        // Scenario 1: Victory on tick 2 (laser speed 40 -> tick 1 at x=60, tick 2 hits x=100)
+        BattleSession victorySession = BattleSession.Create(
+            CreateConfig(maxTicks: 10),
+            new BattleFleetParticipant(compA, new DelegateBotCommandSource(ctx =>
+                ctx.TickNumber == 1 ? [LaunchMissileCommand.Create(shipA, LaserWeaponId).Value] : [])),
+            new BattleFleetParticipant(compB, new DelegateBotCommandSource(_ => [])),
+            weapons,
+            clock);
+
+        IReadOnlyList<TickExecutionReport> victoryReports = victorySession.RunToCompletion().Value;
+        Assert.Equal(2, victoryReports.Count);
+        Assert.Single(victoryReports[0].RadarSnapshot.ActiveMissiles); // In-flight missile on tick 1
+        Assert.Equal(BattleSessionStatus.Completed, victorySession.Status);
+        Assert.Equal(VictoryEvaluationStatus.Victory, victorySession.Outcome.Status);
+        Assert.Equal(playerA, victorySession.CompletedEvent!.WinnerId);
+        Assert.Equal(BattleOutcome.Victory, victorySession.CompletedEvent.Outcome);
+
+        RecordingPublisher publisher = new();
+        Assert.True((await victorySession.PublishCompletionAsync(publisher)).IsSuccess);
+        Assert.Single(publisher.PublishedEvents);
+
+        // Scenario 2: Draw by TickLimitReached
+        BattleSession drawSession = BattleSession.Create(
+            CreateConfig(maxTicks: 3),
+            new BattleFleetParticipant(compA, new DelegateBotCommandSource(_ => [])),
+            new BattleFleetParticipant(compB, new DelegateBotCommandSource(_ => [])),
+            weapons,
+            clock);
+
+        IReadOnlyList<TickExecutionReport> drawReports = drawSession.RunToCompletion().Value;
+        Assert.Equal(3, drawReports.Count);
+        Assert.Equal(VictoryEvaluationStatus.Draw, drawSession.Outcome.Status);
+        Assert.Equal(VictoryDrawReason.TickLimitReached, drawSession.Outcome.DrawReason);
+        Assert.Equal(BattleOutcome.Draw, drawSession.CompletedEvent!.Outcome);
+    }
+
+    [Fact]
+    public void TickPhaseContext_HooksForDamageMissileInterceptionAndEvents_ShouldEnforcePhaseGuards()
+    {
+        FixedTimeProvider clock = new(BaseTimestamp);
+        WeaponCatalog weapons = CreateWeaponCatalog(clock);
+        ShipClass corvette = CreateShipClass(maxHull: 50, maxShield: 0, speed: 5.0, hitboxRadius: 2.0);
+
+        FleetId fleetAId = FleetId.Parse("00000000-0000-0000-0000-000000000001");
+        FleetId fleetBId = FleetId.Parse("00000000-0000-0000-0000-000000000002");
+        ShipId shipA1 = ShipId.Parse("00000000-0000-0000-0000-000000000101");
+        ShipId shipA2 = ShipId.Parse("00000000-0000-0000-0000-000000000102");
+        ShipId shipB1 = ShipId.Parse("00000000-0000-0000-0000-000000000201");
+
+        FleetCompositionBuilder builderA = new();
+        builderA
+            .ForFleet(fleetAId, PlayerId.New())
+            .WithinBounds(StandardArena)
+            .AddShip(shipA1, corvette, Vector2D.Create(20.0, 50.0).Value, DiscreteAngle.Create(0, 8).Value)
+            .AddShip(shipA2, corvette, Vector2D.Create(20.0, 150.0).Value, DiscreteAngle.Create(0, 8).Value);
+        FleetComposition compA = builderA.Build().Value;
+
+        FleetComposition compB = BuildSingleShipFleet(
+            fleetBId, PlayerId.New(), shipB1, corvette,
+            Vector2D.Create(180.0, 50.0).Value, DiscreteAngle.Create(4, 8).Value);
+
+        List<TickPhase> observedPhases = [];
+        List<string> phaseErrors = [];
+
+        RecordingRulePipeline pipeline = new(onPhase: ctx =>
+        {
+            observedPhases.Add(ctx.Phase);
+            Assert.NotEqual(default, ctx.SessionId);
+            Assert.True(ctx.TickNumber >= 1);
+            Assert.Equal(StandardArena, ctx.SectorBounds);
+            Assert.Equal(BaseTimestamp, ctx.OccurredAtUtc);
+            Assert.NotNull(ctx.RandomSource);
+            Assert.NotNull(ctx.CollisionDetector);
+            Assert.Equal(2, ctx.Fleets.Count);
+
+            if (ctx.Phase == TickPhase.TickStart)
+            {
+                phaseErrors.Add(ctx.QueueShipDamage(shipA1, 10).Error!.Code);
+                phaseErrors.Add(ctx.DeactivateMissile(MissileId.New(), MissileDeactivationReason.HitTarget).Error!.Code);
+                Assert.Throws<ArgumentNullException>(() => ctx.RecordDomainEvent(null!));
+                ctx.RecordDomainEvent(new TestHookEvent(Guid.NewGuid(), ctx.OccurredAtUtc, ctx.TickNumber, ctx.Phase));
+            }
+            else if (ctx.Phase == TickPhase.CollisionResolution)
+            {
+                if (ctx.TickNumber == 1)
+                {
+                    Assert.Equal(3, ctx.ShipTrajectories.Count);
+                    Assert.Single(ctx.MissileTrajectories);
+
+                    // Invalid damage & ship errors
+                    phaseErrors.Add(ctx.QueueShipDamage(shipA1, 0).Error!.Code);
+                    phaseErrors.Add(ctx.QueueShipDamage(ShipId.New(), 10).Error!.Code);
+
+                    // Destroy shipA2 via plugin damage (tests batched damage from plugin)
+                    Assert.True(ctx.QueueShipDamage(shipA2, 50).IsSuccess);
+
+                    // Intercept active missile (like meteorite hitting missile!)
+                    MissileId activeMissileId = ctx.MissileTrajectories[0].MissileId;
+                    phaseErrors.Add(ctx.DeactivateMissile(MissileId.New(), MissileDeactivationReason.HitTarget).Error!.Code);
+                    phaseErrors.Add(ctx.DeactivateMissile(activeMissileId, (MissileDeactivationReason)999).Error!.Code);
+                    Assert.True(ctx.DeactivateMissile(activeMissileId, MissileDeactivationReason.HitTarget).IsSuccess);
+                    // Second deactivation fails because missile is already inactive
+                    phaseErrors.Add(ctx.DeactivateMissile(activeMissileId, MissileDeactivationReason.HitTarget).Error!.Code);
+                }
+                else if (ctx.TickNumber == 2)
+                {
+                    // ShipA2 was destroyed on tick 1 -> QueueShipDamage rejects destroyed ship
+                    phaseErrors.Add(ctx.QueueShipDamage(shipA2, 10).Error!.Code);
+                }
+            }
+        });
+
+        BattleSession session = BattleSession.Create(
+            CreateConfig(maxTicks: 5),
+            new BattleFleetParticipant(compA, new DelegateBotCommandSource(ctx =>
+                ctx.TickNumber == 1 ? [LaunchMissileCommand.Create(shipA1, LaserWeaponId).Value] : [])),
+            new BattleFleetParticipant(compB, new DelegateBotCommandSource(_ => [])),
+            weapons,
+            clock,
+            new BattleSessionPolicies { RulePipeline = pipeline });
+
+        TickExecutionReport tick1 = session.StepTick().Value;
+        Assert.Equal([TickPhase.TickStart, TickPhase.EnvironmentMovement, TickPhase.CollisionResolution, TickPhase.TickEnd], observedPhases);
+        Assert.Empty(session.ActiveMissiles); // Intercepted by plugin hook
+        Assert.False(session.Fleets[0].Ships.Single(s => s.Id == shipA2).IsAlive);
+        Assert.Contains(tick1.TickEvents, static e => e is TestHookEvent);
+
+        _ = session.StepTick().Value;
+
+        Assert.Contains("TickPhase.DamageNotAllowedInPhase", phaseErrors);
+        Assert.Contains("TickPhase.MissileDeactivationNotAllowedInPhase", phaseErrors);
+        Assert.Contains("TickPhase.InvalidDamage", phaseErrors);
+        Assert.Contains("TickPhase.ShipNotAvailable", phaseErrors);
+        Assert.Contains("TickPhase.MissileNotAvailable", phaseErrors);
+        Assert.Contains("Missile.InvalidDeactivationReason", phaseErrors);
+    }
+
+    [Fact]
+    public void StepTick_MissileAlreadyDetonatedOnShip_ShouldBeExcludedFromCollisionResolutionTrajectories()
+    {
+        FixedTimeProvider clock = new(BaseTimestamp);
+        WeaponCatalog weapons = CreateWeaponCatalog(clock);
+        ShipClass corvette = CreateShipClass(maxHull: 100, maxShield: 50, speed: 5.0, hitboxRadius: 2.0);
+
+        FleetId fleetAId = FleetId.Parse("00000000-0000-0000-0000-000000000001");
+        FleetId fleetBId = FleetId.Parse("00000000-0000-0000-0000-000000000002");
+        ShipId shipA = ShipId.New();
+        ShipId shipB = ShipId.New();
+
+        FleetComposition compA = BuildSingleShipFleet(
+            fleetAId, PlayerId.New(), shipA, corvette, Vector2D.Create(50.0, 100.0).Value, DiscreteAngle.Create(0, 8).Value);
+        FleetComposition compB = BuildSingleShipFleet(
+            fleetBId, PlayerId.New(), shipB, corvette, Vector2D.Create(70.0, 100.0).Value, DiscreteAngle.Create(4, 8).Value);
+
+        int envMovementMissiles = -1;
+        int collisionResolutionMissiles = -1;
+
+        RecordingRulePipeline pipeline = new(onPhase: ctx =>
+        {
+            if (ctx.Phase == TickPhase.EnvironmentMovement)
+            {
+                envMovementMissiles = ctx.MissileTrajectories.Count;
+            }
+            else if (ctx.Phase == TickPhase.CollisionResolution)
+            {
+                collisionResolutionMissiles = ctx.MissileTrajectories.Count;
+            }
+        });
+
+        BattleSession session = BattleSession.Create(
+            CreateConfig(maxTicks: 5),
+            new BattleFleetParticipant(compA, new DelegateBotCommandSource(_ =>
+                [LaunchMissileCommand.Create(shipA, LaserWeaponId).Value])),
+            new BattleFleetParticipant(compB, new DelegateBotCommandSource(_ => [])),
+            weapons,
+            clock,
+            new BattleSessionPolicies { RulePipeline = pipeline });
+
+        _ = session.StepTick().Value;
+
+        Assert.Equal(1, envMovementMissiles);
+        Assert.Equal(0, collisionResolutionMissiles);
+    }
+
+    [Fact]
+    public void SessionDomainEventsAndReadModels_ShouldExposeCompleteMetadata()
+    {
+        FixedTimeProvider clock = new(BaseTimestamp);
+        WeaponCatalog weapons = CreateWeaponCatalog(clock);
+        ShipClass fragile = CreateShipClass(maxHull: 40, maxShield: 0, speed: 5.0, hitboxRadius: 2.0);
+
+        FleetId fleetAId = FleetId.Parse("00000000-0000-0000-0000-000000000001");
+        FleetId fleetBId = FleetId.Parse("00000000-0000-0000-0000-000000000002");
+        PlayerId playerA = PlayerId.Parse("00000000-0000-0000-0000-000000000011");
+        PlayerId playerB = PlayerId.Parse("00000000-0000-0000-0000-000000000012");
+        ShipId shipA = ShipId.New();
+        ShipId shipB = ShipId.New();
+
+        FleetComposition compA = BuildSingleShipFleet(
+            fleetAId, playerA, shipA, fragile, Vector2D.Create(50.0, 100.0).Value, DiscreteAngle.Create(0, 8).Value);
+        FleetComposition compB = BuildSingleShipFleet(
+            fleetBId, playerB, shipB, fragile, Vector2D.Create(70.0, 100.0).Value, DiscreteAngle.Create(4, 8).Value);
+
+        BattleSessionConfig config = CreateConfig(maxTicks: 5, seed: 314);
+        RuleId blockRuleId = RuleId.Create("move-block");
+
+        RecordingRulePipeline pipeline = new(onBefore: ctx =>
+            ctx.ActionType == MoveShipCommand.CanonicalType
+                ? ActionInterceptionDecision.Block(new DomainError("Fuel.Empty", "No fuel."), blockRuleId)
+                : ActionInterceptionDecision.Allow());
+
+        BattleSession session = BattleSession.Create(
+            config,
+            new BattleFleetParticipant(compA, new DelegateBotCommandSource(_ =>
+            [
+                MoveShipCommand.Create(shipA).Value,
+                LaunchMissileCommand.Create(shipA, DraftWeaponId).Value,
+                LaunchMissileCommand.Create(shipA, LaserWeaponId).Value,
+            ])),
+            new BattleFleetParticipant(compB, new DelegateBotCommandSource(_ => [])),
+            weapons,
+            clock,
+            new BattleSessionPolicies { RulePipeline = pipeline });
+
+        BattleSessionInitializedEvent initEvent = Assert.IsType<BattleSessionInitializedEvent>(session.DomainEvents[0]);
+        Assert.NotEqual(Guid.Empty, initEvent.EventId);
+        Assert.Equal(BaseTimestamp, initEvent.OccurredAtUtc);
+        Assert.Equal(config.SessionId, initEvent.SessionId);
+        Assert.Equal(config.SeasonId, initEvent.SeasonId);
+        Assert.Equal(playerA, initEvent.FirstPlayerId);
+        Assert.Equal(playerB, initEvent.SecondPlayerId);
+        Assert.Equal(5, initEvent.MaxTicks);
+        Assert.Equal(314, initEvent.Seed);
+        Assert.True(initEvent.IsRated);
+
+        TickExecutionReport report = session.StepTick().Value;
+        Assert.Equal(config.SessionId, report.SessionId);
+        Assert.Equal(config.SessionId, report.RadarSnapshot.SessionId);
+        Assert.Equal(StandardArena, report.RadarSnapshot.SectorBounds);
+
+        FleetTelemetrySnapshot fleetSnapA = report.RadarSnapshot.Fleets[0];
+        Assert.Equal(fleetAId, fleetSnapA.FleetId);
+        Assert.Equal(playerA, fleetSnapA.PlayerId);
+        Assert.Equal(1, fleetSnapA.AliveShipCount);
+        Assert.Equal(1, fleetSnapA.TotalShipCount);
+        Assert.False(fleetSnapA.IsDestroyed);
+        Assert.Single(fleetSnapA.Ships);
+
+        BattleTickIncrementedEvent tickEvent = Assert.Single(report.TickEvents.OfType<BattleTickIncrementedEvent>());
+        Assert.NotEqual(Guid.Empty, tickEvent.EventId);
+        Assert.Equal(BaseTimestamp, tickEvent.OccurredAtUtc);
+        Assert.Equal(config.SessionId, tickEvent.SessionId);
+        Assert.Equal(1, tickEvent.TickNumber);
+
+        BattleCommandBlockedEvent blockedEvent = Assert.Single(report.TickEvents.OfType<BattleCommandBlockedEvent>());
+        Assert.NotEqual(Guid.Empty, blockedEvent.EventId);
+        Assert.Equal(BaseTimestamp, blockedEvent.OccurredAtUtc);
+        Assert.Equal(config.SessionId, blockedEvent.SessionId);
+        Assert.Equal(1, blockedEvent.TickNumber);
+        Assert.Equal(fleetAId, blockedEvent.FleetId);
+        Assert.Equal(shipA, blockedEvent.ShipId);
+        Assert.Equal(MoveShipCommand.CanonicalType, blockedEvent.ActionType);
+        Assert.Equal(blockRuleId, blockedEvent.BlockedByRuleId);
+        Assert.Equal("Fuel.Empty", blockedEvent.ErrorCode);
+        Assert.Equal("No fuel.", blockedEvent.Reason);
+
+        BattleCommandRejectedEvent rejectedEvent = Assert.Single(report.TickEvents.OfType<BattleCommandRejectedEvent>());
+        Assert.NotEqual(Guid.Empty, rejectedEvent.EventId);
+        Assert.Equal(BaseTimestamp, rejectedEvent.OccurredAtUtc);
+        Assert.Equal(config.SessionId, rejectedEvent.SessionId);
+        Assert.Equal(1, rejectedEvent.TickNumber);
+        Assert.Equal(fleetAId, rejectedEvent.FleetId);
+        Assert.Equal(shipA, rejectedEvent.ShipId);
+        Assert.Equal(LaunchMissileCommand.CanonicalType, rejectedEvent.ActionType);
+        Assert.Equal("BattleSession.WeaponNotAvailable", rejectedEvent.ErrorCode);
+        Assert.NotEmpty(rejectedEvent.Reason);
+
+        BattleSessionFinishedEvent finishedEvent = Assert.Single(report.TickEvents.OfType<BattleSessionFinishedEvent>());
+        Assert.NotEqual(Guid.Empty, finishedEvent.EventId);
+        Assert.Equal(BaseTimestamp, finishedEvent.OccurredAtUtc);
+        Assert.Equal(config.SessionId, finishedEvent.SessionId);
+        Assert.Equal(1, finishedEvent.TotalTicks);
+        Assert.Equal(VictoryEvaluationStatus.Victory, finishedEvent.Outcome.Status);
+
+        BattleSession cancelled = BattleSession.CreateCancelled(
+            config, new DomainError("Readiness.Error", "Bad setup."), clock);
+        BattleSessionCancelledEvent cancelledEvent = Assert.IsType<BattleSessionCancelledEvent>(cancelled.DomainEvents[0]);
+        Assert.NotEqual(Guid.Empty, cancelledEvent.EventId);
+        Assert.Equal(BaseTimestamp, cancelledEvent.OccurredAtUtc);
+        Assert.Equal(config.SessionId, cancelledEvent.SessionId);
+        Assert.Equal("Readiness.Error", cancelledEvent.ErrorCode);
+        Assert.Equal("Bad setup.", cancelledEvent.Reason);
+    }
+
+    private static BattleSessionConfig CreateConfig(int maxTicks = 20, int seed = 42)
+    {
+        return BattleSessionConfig.Create(
+            SessionId.New(),
+            SeasonId.Create("season-2026"),
+            StandardArena,
+            maxTicks,
+            seed).Value;
+    }
+
+    private static ShipClass CreateShipClass(
+        int maxHull = 100,
+        int maxShield = 50,
+        double speed = 5.0,
+        double hitboxRadius = 2.0)
+    {
+        ShipClass shipClass = ShipClass.Create(
+            ShipClassId.Create("corvette"),
+            "Corvette",
+            maxHull,
+            maxShield,
+            speed,
+            hitboxRadius,
+            baseFuelCapacity: 100,
+            baseAmmoCapacity: 10).Value;
+        _ = shipClass.Publish();
+        return shipClass;
+    }
+
+    private static WeaponCatalog CreateWeaponCatalog(TimeProvider clock)
+    {
+        WeaponCatalog catalog = new(clock);
+
+        WeaponType laser = WeaponType.Create(
+            LaserWeaponId, "Laser", damage: 50, missileSpeed: 40.0, blastRadius: 1.5, cooldownTicks: 1).Value;
+        _ = catalog.RegisterAndPublish(laser);
+
+        WeaponType fastTorpedo = WeaponType.Create(
+            FastTorpedoWeaponId, "Fast Torpedo", damage: 60, missileSpeed: 500.0, blastRadius: 1.5, cooldownTicks: 0).Value;
+        _ = catalog.RegisterAndPublish(fastTorpedo);
+
+        WeaponType draft = WeaponType.Create(
+            DraftWeaponId, "Draft", damage: 10, missileSpeed: 20.0, blastRadius: 1.0, cooldownTicks: 0).Value;
+        _ = catalog.Register(draft);
+
+        return catalog;
+    }
+
+    private static FleetComposition BuildSingleShipFleet(
+        FleetId fleetId,
+        PlayerId playerId,
+        ShipId shipId,
+        ShipClass shipClass,
+        Vector2D position,
+        DiscreteAngle heading,
+        SectorBounds? bounds = null)
+    {
+        FleetCompositionBuilder builder = new();
+        builder
+            .ForFleet(fleetId, playerId)
+            .WithinBounds(bounds ?? StandardArena)
+            .AddShip(shipId, shipClass, position, heading);
+        return builder.Build().Value;
+    }
+
+    private sealed class DelegateBotCommandSource : IBotCommandSource
+    {
+        private readonly Func<BotDecisionContext, IReadOnlyList<IBattleCommand>> _selector;
+
+        public DelegateBotCommandSource(Func<BotDecisionContext, IReadOnlyList<IBattleCommand>> selector)
+        {
+            _selector = selector;
+        }
+
+        public IReadOnlyList<IBattleCommand> GetCommands(BotDecisionContext context)
+        {
+            return _selector(context);
+        }
+    }
+
+    private sealed class RecordingRulePipeline : IRuleExecutionPipeline
+    {
+        private readonly Func<BattleActionContext, ActionInterceptionDecision>? _onBefore;
+        private readonly Action<BattleActionContext>? _onAfter;
+        private readonly Action<ITickPhaseContext>? _onPhase;
+
+        public RecordingRulePipeline(
+            Func<BattleActionContext, ActionInterceptionDecision>? onBefore = null,
+            Action<BattleActionContext>? onAfter = null,
+            Action<ITickPhaseContext>? onPhase = null)
+        {
+            _onBefore = onBefore;
+            _onAfter = onAfter;
+            _onPhase = onPhase;
+        }
+
+        public ActionInterceptionDecision BeforeAction(BattleActionContext context)
+        {
+            return _onBefore is null ? ActionInterceptionDecision.Allow() : _onBefore(context);
+        }
+
+        public void AfterActionCommitted(BattleActionContext context)
+        {
+            _onAfter?.Invoke(context);
+        }
+
+        public void OnTickPhase(ITickPhaseContext context)
+        {
+            _onPhase?.Invoke(context);
+        }
+    }
+
+    private sealed class RecordingPublisher : IIntegrationEventPublisher
+    {
+        public List<IIntegrationEvent> PublishedEvents { get; } = [];
+
+        public Task PublishAsync<TEvent>(TEvent integrationEvent, CancellationToken cancellationToken = default)
+            where TEvent : class, IIntegrationEvent
+        {
+            PublishedEvents.Add(integrationEvent);
+            return Task.CompletedTask;
+        }
+    }
+
+    private sealed class RogueEnemyTargetCommand : IBattleCommand
+    {
+        private readonly ShipId _enemyShipId;
+
+        public RogueEnemyTargetCommand(ShipId declaredShipId, ShipId enemyShipId)
+        {
+            ShipId = declaredShipId;
+            _enemyShipId = enemyShipId;
+        }
+
+        public ShipId ShipId { get; }
+
+        public string CommandType => "Test.Rogue";
+
+        public DomainResult Execute(IBattleCommandContext context)
+        {
+            return context.MoveShip(_enemyShipId);
+        }
+    }
+
+    private sealed class InvalidRotateCommand : IBattleCommand
+    {
+        public InvalidRotateCommand(ShipId shipId)
+        {
+            ShipId = shipId;
+        }
+
+        public ShipId ShipId { get; }
+
+        public string CommandType => "Test.InvalidRotate";
+
+        public DomainResult Execute(IBattleCommandContext context)
+        {
+            return context.RotateShip(ShipId, RotationDirection.Clockwise, steps: 0);
+        }
+    }
+
+    private sealed record TestHookEvent(
+        Guid EventId,
+        DateTimeOffset OccurredAtUtc,
+        int TickNumber,
+        TickPhase Phase) : IDomainEvent;
+}

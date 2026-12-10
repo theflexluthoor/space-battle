@@ -61,7 +61,7 @@
 | **05** | `[x]` | Контекст 3 | CCD-коллизии, урон, сенсоры, победа | `3.5`, `3.9`, `3.11`, `3.12`, `HS-7` | Domain Service, Strategy, Policy |
 | **06** | `[x]` | Контекст 3 | Порты интерцепторов и цикл `BattleSession` | `3.1`, `3.6`, `HS-6` | Pipeline, Interceptor, Domain Events, DIP/OCP |
 | **07** | `[x]` | Контекст 3 | Комплексные тесты ядра и детерминизма | `3.1`–`3.12`, `HS-6`, `HS-7` | Test Data Builder, Deterministic Replay |
-| **08** | `[ ]` | Контекст 4 | Шина правил `RuleBus` и порядок плагинов | `4.7`, `HS-9` | Chain of Responsibility, Registry, Builder |
+| **08** | `[x]` | Контекст 4 | Шина правил `RuleBus` и порядок плагинов | `4.7`, `HS-9` | Chain of Responsibility, Registry, Builder |
 | **09** | `[ ]` | Контекст 4 | Интерцепторы топлива и боекомплекта | `4.1`, `4.2`, `4.3` | Interceptor, Guard, Null Object |
 | **10** | `[ ]` | Контекст 4 | Среда боя: метеоритный кластер | `4.4`, `4.5` | Plugin/Hook, Factory, Strategy |
 | **11** | `[ ]` | Контекст 4 | Корабль-заправщик и защита от Deadlock | `4.6`, `HS-8` | State (FSM), Strategy, Mediator |
@@ -390,7 +390,7 @@
 ### Фаза 2. Контекст 4 – Модуль правил, ресурсов и среды (`SpaceBattle.Rules`)
 
 #### Шаг 8. Шина динамических правил `RuleBus` и детерминированный пайплайн (`SpaceBattle.Rules`)
-- **Статус:** `[ ] Не начат`
+- **Статус:** `[x] Выполнен`
 - **Покрытие Event Storming:** Поток `4.7` (Подключение модификаторов правил и исполнение цепочки); **Hot Spot `HS-9`** (нарушение детерминизма параллельными плагинами).
 - **Проекты:** `SpaceBattle.Rules`, `tests/SpaceBattle.Rules.Tests`.
 - **Что реализуется:**
@@ -407,10 +407,28 @@
 <details>
 <summary><strong>Отчёт по реализации (для защиты) – Шаг 8</strong></summary>
 
-- **Созданные/изменённые файлы:** _(заполняется после реализации)_
-- **Применённые паттерны и принципы SOLID:** _(заполняется после реализации)_
-- **Закрытые инварианты / риски:** _(заполняется после реализации)_
-- **Тезисы для защиты:** _(заполняется после реализации)_
+- **Созданные/изменённые файлы:**
+  - `src/SpaceBattle.Rules/Bus/`: `IRulePlugin.cs`, `RulePlugin.cs`, `RulePluginDescriptor.cs`, `RuleExecutionStage.cs`, `RuleExecutionOutcome.cs`, `RuleExecutionLogEntry.cs`, `RuleBusExecutionLog.cs`, `RuleBusEvents.cs` (`RulePluginAttachedEvent`, `RuleInterceptorsAppliedEvent`), `IRuleBusBuilder.cs`, `RuleBusBuilder.cs`, `RuleBus.cs` (удалён шаблонный `Class1.cs`).
+  - `src/SpaceBattle.Rules/Commands/`: `BridgeBattleCommand.cs` (`Bridge` + `O(1)` остановка через `NullBattleCommand`).
+  - `src/SpaceBattle.Rules/Transactions/`: `TransactionStatus.cs`, `RuleStateKey.cs`, `TransactionalStateStore.cs` (локальный 2PC-журнал транзакций в памяти).
+  - `src/SpaceBattle.Rules/Scoping/`: `IRuleScope.cs`, `DictionaryRuleScope.cs`, `ConcurrentRuleScope.cs`, `HotSwapProxyRuleScope.cs`, `ScopedRuleContainer.cs`, `ScopedBattleCommand.cs`.
+  - `tests/SpaceBattle.Rules.Tests/`: `FixedTimeProvider.cs`, `RuleBusTests.cs`, `BridgeAndTransactionsTests.cs`, `ScopedRuleContainerTests.cs` (удалён шаблонный `UnitTest1.cs`).
+  - *Контроль OCP по Git-диффу:* ни один продакшен-файл в `SpaceBattle.Contracts` и `SpaceBattle.BattleCore` не изменялся; в `SpaceBattle.Rules` 0 `switch`-выражений.
+- **Применённые паттерны и принципы SOLID:**
+  - **Chain of Responsibility / Composite (`RuleBus : IRuleExecutionPipeline`):** объединяет произвольный набор `IRulePlugin` в единый синхронный конвейер для `BattleSession` (DIP/OCP) с короткозамкнутой остановкой (`short-circuit`) в `BeforeAction` и гарантией заполнения `BlockedByRuleId`.
+  - **Builder без `Build()` в интерфейсе (`IRuleBusBuilder` + `RuleBusBuilder`):** соблюдает правило LSP из `PRAC05`/`LEC07`, валидирует уникальность `RuleId` и непустое поведение плагинов и канонически сортирует их по `(Priority ASC, RuleId ASC)`.
+  - **ISP (`IRulePlugin`):** разделяет опциональные `IBattleActionInterceptor` (ресурсные правила шага 9) и `ITickPhaseHook` (среда шагов 10–11), позволяя плагинам реализовывать только нужную роль.
+  - **Bridge + Null Object (`BridgeBattleCommand`):** прозрачно подменяет внутреннюю `IBattleCommand` или мгновенно останавливает её за `O(1)` через `NullBattleCommand` без линейного поиска по очередям (`PRAC03`, `PRAC06`).
+  - **In-Memory 2PC Transaction Journal (`TransactionalStateStore<TValue>`):** скрывает двухфазный журнал транзакций за `TryGetValue`/`SetValue` (`PRAC04`): при отказе или исключении в `ExecuteAtomic` изменения отбрасываются без компенсирующих действий, а при следующей записи поверх закоммиченной транзакции выполняется перенос в основную таблицу.
+  - **Hierarchical IoC Scopes + Proxy + Decorator (`ScopedRuleContainer`, `ConcurrentRuleScope`, `DictionaryRuleScope`, `HotSwapProxyRuleScope`, `ScopedBattleCommand`):** реализует 4-уровневую иерархию `GameScope → HotSwapProxyRuleScope → SharedGameRulesScope → ConcurrentRootScope` с экземплярным `ThreadLocal<IRuleScope?>` (без статического состояния и без GoF Singleton!), атомарным Copy-on-Write горячим обновлением через `Volatile.Write` и прозрачной сменой/восстановлением скоупа в `finally` (`PRAC04`).
+- **Закрытые инварианты / риски:**
+  - **Hot Spot `HS-9`:** строго последовательное синхронное исполнение плагинов в каноническом порядке `(Priority ASC, RuleId ASC)` независимо от порядка их добавления в `RuleBusBuilder`; проверено тестом и живой интеграцией в `BattleSession` (блокировка на 2-м тике оставляет корабль на месте и не вызывает `AfterActionCommitted`).
+  - **Поток `4.7`:** фиксируются события `RulePluginAttachedEvent`, `RuleInterceptorsAppliedEvent` и Read Model `RuleBusExecutionLog` с полной хронологией вызовов.
+  - **100% Line (`575/575`), Branch (`114/114`) & Method (`108/108`) Coverage** по `SpaceBattle.Rules` (12 тестов), сохранено 100% по `BattleCore` (`3174/3174`, 95 тестов) и `Contracts` (`438/438`, 24 теста), 0 предупреждений в `Release`, все 11 архитектурных тестов зелёные.
+- **Тезисы для защиты:**
+  - *Как в `RuleBus` закрыт `HS-9`?* Плагины сортируются канонически по `(Priority ASC, RuleId ASC)` и выполняются строго синхронно без параллельной мутации состояния; первая же блокировка в `BeforeAction` прерывает цепочку (`short-circuit`), не допуская побочных эффектов в последующих интерцепторах и в `BattleSession`.
+  - *Зачем нужен `HotSwapProxyRuleScope` между скоупами игр и общим игровым скоупом (`PRAC04`)?* Чтобы без остановки игр и без блокировок переключить сразу все игровые скоупы на новую Copy-on-Write копию общих правил одной атомарной подменой ссылки `Volatile.Write`.
+  - *Почему `ScopedRuleContainer` не нарушает запрет на GoF Singleton и статические поля?* `ThreadLocal<IRuleScope?>` является экземплярным полем `ScopedRuleContainer : IDisposable`, передаваемого через DI/конструкторы (`ScopedBattleCommand`), поэтому в сборке нет ни одного статического мутабельного поля (подтверждено `DomainConventionsTests`).
 
 </details>
 

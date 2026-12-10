@@ -1,0 +1,219 @@
+using SpaceBattle.BattleCore.Abstractions;
+using SpaceBattle.BattleCore.Catalogs;
+using SpaceBattle.BattleCore.Commands;
+using SpaceBattle.BattleCore.Primitives;
+using SpaceBattle.Contracts.Identifiers;
+using SpaceBattle.Contracts.Results;
+using SpaceBattle.Rules.Scoping;
+
+namespace SpaceBattle.Rules.Tests;
+
+public sealed class ScopedRuleContainerTests
+{
+    [Fact]
+    public void FourLevelScopeHierarchy_WithHotSwapProxy_ShouldPerformCopyOnWriteHotReload_PRAC04()
+    {
+        // Level 4: Thread-safe system root scope
+        ConcurrentRuleScope root = new(" system-root ");
+        root.Register("System.Version", static _ => "1.0.0");
+        Assert.Equal("system-root", root.Name);
+        Assert.Null(root.Parent);
+
+        // Level 3: Shared game rules v1 (non-thread-safe Dictionary, read-only during gameplay)
+        DictionaryRuleScope sharedV1 = new("shared-v1", parent: root);
+        sharedV1.Register("Rule.MoveCost", static _ => 1);
+        sharedV1.Register("Rule.Label", static args => $"v1:{args[0]}");
+        Assert.Equal("shared-v1", sharedV1.Name);
+        Assert.Same(root, sharedV1.Parent);
+
+        // Level 2: Lock-free intermediary proxy scope
+        HotSwapProxyRuleScope proxy = new(" shared-proxy ", sharedV1);
+        Assert.Equal("shared-proxy", proxy.Name);
+        Assert.Same(sharedV1, proxy.Parent);
+        Assert.False(proxy.TryGetFactory("Rule.MoveCost", out _));
+
+        // Level 1: Per-game scopes pointing to the proxy
+        DictionaryRuleScope game1Scope = new("game-1", parent: proxy);
+        game1Scope.Register("Rule.MoveCost", static _ => 5); // game-1 overrides move cost
+
+        DictionaryRuleScope game2Scope = new("game-2", parent: proxy); // game-2 inherits shared rules
+
+        using ScopedRuleContainer container = new(root);
+        Assert.Same(root, container.RootScope);
+        Assert.Same(root, container.CurrentScope);
+
+        // Verify game-1 sees its override + root, while game-2 sees sharedV1 + root
+        _ = container.SetCurrentScope(game1Scope);
+        Assert.Equal(5, container.Resolve<int>("Rule.MoveCost").Value);
+        Assert.Equal("v1:ok", container.Resolve<string>("Rule.Label", "ok").Value);
+        Assert.Equal("1.0.0", container.Resolve<string>("System.Version").Value);
+
+        _ = container.SetCurrentScope(game2Scope);
+        Assert.Equal(1, container.Resolve<int>("Rule.MoveCost").Value);
+        Assert.Equal("v1:ok", container.Resolve<string>("Rule.Label", "ok").Value);
+
+        // Copy-on-Write hot reload: prepare sharedV2 offline, then atomically swap proxy target
+        DictionaryRuleScope sharedV2 = sharedV1.CloneWith("shared-v2", static next =>
+        {
+            next.Register("Rule.MoveCost", static _ => 3);
+            next.Register("Rule.Label", static args => $"v2:{args[0]}");
+        });
+        proxy.SwapTarget(sharedV2);
+
+        // game-2 immediately observes v2; game-1 keeps its local override (5) but gets v2 label!
+        Assert.Equal(3, container.Resolve<int>("Rule.MoveCost").Value);
+        Assert.Equal("v2:hot", container.Resolve<string>("Rule.Label", "hot").Value);
+
+        _ = container.SetCurrentScope(game1Scope);
+        Assert.Equal(5, container.Resolve<int>("Rule.MoveCost").Value);
+        Assert.Equal("v2:hot", container.Resolve<string>("Rule.Label", "hot").Value);
+    }
+
+    [Fact]
+    public async Task ScopedBattleCommand_ShouldSwitchScopeTransparentlyRestoreOnFaultAndIsolateThreads()
+    {
+        ConcurrentRuleScope root = new("root");
+        root.Register("Mode", static _ => "root");
+
+        DictionaryRuleScope scopeA = new("game-a", root);
+        scopeA.Register("Mode", static _ => "game-a");
+
+        DictionaryRuleScope scopeB = new("game-b", root);
+        scopeB.Register("Mode", static _ => "game-b");
+
+        using ScopedRuleContainer container = new(root);
+        ShipId shipId = ShipId.New();
+
+        string? observedInsideA = null;
+        IBattleCommand captureA = new DelegateCommand(shipId, "Test.Capture", _ =>
+        {
+            observedInsideA = container.Resolve<string>("Mode").Value;
+            return DomainResult.Success();
+        });
+
+        ScopedBattleCommand wrappedA = new(captureA, container, scopeA);
+        Assert.Equal(shipId, wrappedA.ShipId);
+        Assert.Equal("Test.Capture", wrappedA.CommandType);
+        Assert.Throws<ArgumentNullException>(() => wrappedA.Execute(null!));
+
+        DummyCommandContext dummyContext = new();
+        Assert.True(wrappedA.Execute(dummyContext).IsSuccess);
+        Assert.Equal("game-a", observedInsideA);
+        Assert.Same(root, container.CurrentScope);
+
+        // Scope must still be restored if the wrapped command throws
+        IBattleCommand throwingInner = new DelegateCommand(shipId, "Test.Throw", _ =>
+            throw new InvalidOperationException("Boom"));
+        ScopedBattleCommand wrappedThrow = new(throwingInner, container, scopeA);
+        Assert.Throws<InvalidOperationException>(() => wrappedThrow.Execute(dummyContext));
+        Assert.Same(root, container.CurrentScope);
+
+        // Verify ThreadLocal isolation across two concurrent threads
+        Task<string> taskA = Task.Run(() =>
+        {
+            string observed = string.Empty;
+            ScopedBattleCommand cmd = new(
+                new DelegateCommand(shipId, "Test.A", _ =>
+                {
+                    observed = container.Resolve<string>("Mode").Value;
+                    return DomainResult.Success();
+                }),
+                container,
+                scopeA);
+            _ = cmd.Execute(dummyContext);
+            return observed;
+        });
+
+        Task<string> taskB = Task.Run(() =>
+        {
+            string observed = string.Empty;
+            ScopedBattleCommand cmd = new(
+                new DelegateCommand(shipId, "Test.B", _ =>
+                {
+                    observed = container.Resolve<string>("Mode").Value;
+                    return DomainResult.Success();
+                }),
+                container,
+                scopeB);
+            _ = cmd.Execute(dummyContext);
+            return observed;
+        });
+
+        string[] results = await Task.WhenAll(taskA, taskB);
+        Assert.Equal(["game-a", "game-b"], results);
+    }
+
+    [Fact]
+    public void ScopesAndContainer_ShouldValidateAllErrorAndGuardBranches()
+    {
+        Assert.Throws<ArgumentException>(() => new DictionaryRuleScope(" "));
+        Assert.Throws<ArgumentException>(() => new ConcurrentRuleScope(" "));
+
+        DictionaryRuleScope dict = new("dict");
+        Assert.Throws<ArgumentException>(() => dict.Register(" ", static _ => 1));
+        Assert.Throws<ArgumentNullException>(() => dict.Register("k", null!));
+        Assert.Throws<ArgumentNullException>(() => dict.CloneWith("c", null!));
+
+        ConcurrentRuleScope concurrent = new("root");
+        Assert.Throws<ArgumentException>(() => concurrent.Register(" ", static _ => 1));
+        Assert.Throws<ArgumentNullException>(() => concurrent.Register("k", null!));
+
+        Assert.Throws<ArgumentException>(() => new HotSwapProxyRuleScope(" ", dict));
+        Assert.Throws<ArgumentNullException>(() => new HotSwapProxyRuleScope("proxy", null!));
+
+        HotSwapProxyRuleScope proxy = new("proxy", dict);
+        Assert.Throws<ArgumentNullException>(() => proxy.SwapTarget(null!));
+        Assert.Throws<ArgumentException>(() => proxy.SwapTarget(proxy));
+
+        Assert.Throws<ArgumentNullException>(() => new ScopedRuleContainer(null!));
+
+        using ScopedRuleContainer container = new(concurrent);
+        Assert.Throws<ArgumentNullException>(() => container.SetCurrentScope(null!));
+
+        concurrent.Register("IntKey", static _ => 42);
+        concurrent.Register("NullKey", static _ => null!);
+
+        Assert.Equal("RuleScope.EmptyKey", container.Resolve<int>("   ").Error!.Code);
+        Assert.Equal("RuleScope.DependencyNotFound", container.Resolve<int>("Missing").Error!.Code);
+        Assert.Equal("RuleScope.TypeMismatch", container.Resolve<string>("IntKey").Error!.Code);
+        Assert.Equal("RuleScope.TypeMismatch", container.Resolve<string>("NullKey").Error!.Code);
+
+        MoveShipCommand move = MoveShipCommand.Create(ShipId.New()).Value;
+        Assert.Throws<ArgumentNullException>(() => new ScopedBattleCommand(null!, container, dict));
+        Assert.Throws<ArgumentNullException>(() => new ScopedBattleCommand(move, null!, dict));
+        Assert.Throws<ArgumentNullException>(() => new ScopedBattleCommand(move, container, null!));
+    }
+
+    private sealed class DelegateCommand(
+        ShipId shipId,
+        string commandType,
+        Func<IBattleCommandContext, DomainResult> action) : IBattleCommand
+    {
+        public ShipId ShipId { get; } = shipId;
+
+        public string CommandType { get; } = commandType;
+
+        public DomainResult Execute(IBattleCommandContext context)
+        {
+            return action(context);
+        }
+    }
+
+    private sealed class DummyCommandContext : IBattleCommandContext
+    {
+        public DomainResult MoveShip(ShipId shipId)
+        {
+            return DomainResult.Success();
+        }
+
+        public DomainResult RotateShip(ShipId shipId, RotationDirection direction, int steps)
+        {
+            return DomainResult.Success();
+        }
+
+        public DomainResult LaunchMissile(ShipId shipId, WeaponTypeId weaponTypeId)
+        {
+            return DomainResult.Success();
+        }
+    }
+}

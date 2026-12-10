@@ -1,0 +1,77 @@
+using SpaceBattle.BattleCore.Abstractions;
+using SpaceBattle.BattleCore.Commands;
+using SpaceBattle.Contracts.Identifiers;
+using SpaceBattle.Contracts.Results;
+
+namespace SpaceBattle.Rules.Commands;
+
+/// <summary>
+/// Bridge pattern wrapper over <see cref="IBattleCommand"/> allowing transparent O(1) replacement
+/// or cancellation via <see cref="NullBattleCommand"/> without scanning command queues (PRAC03, PRAC06).
+/// </summary>
+public sealed class BridgeBattleCommand : IBattleCommand
+{
+    private IBattleCommand _innerCommand;
+
+    private BridgeBattleCommand(IBattleCommand initialCommand)
+    {
+        ShipId = initialCommand.ShipId;
+        _innerCommand = initialCommand;
+    }
+
+    public ShipId ShipId { get; }
+
+    public string CommandType => _innerCommand.CommandType;
+
+    public bool IsStopped => _innerCommand is NullBattleCommand;
+
+    public static DomainResult<BridgeBattleCommand> Create(IBattleCommand initialCommand)
+    {
+        if (initialCommand is null)
+        {
+            return DomainResult.Failure<BridgeBattleCommand>(
+                "BridgeCommand.NullCommand",
+                "Initial inner command cannot be null.");
+        }
+
+        if (initialCommand.ShipId.IsEmpty)
+        {
+            return DomainResult.Failure<BridgeBattleCommand>(
+                "BridgeCommand.EmptyShipId",
+                "Initial inner command must target a non-empty ShipId.");
+        }
+
+        return DomainResult.Success(new BridgeBattleCommand(initialCommand));
+    }
+
+    public DomainResult ReplaceWith(IBattleCommand nextCommand)
+    {
+        if (nextCommand is null)
+        {
+            return DomainResult.Failure(
+                "BridgeCommand.NullCommand",
+                "Replacement command cannot be null.");
+        }
+
+        if (nextCommand.ShipId != ShipId)
+        {
+            return DomainResult.Failure(
+                "BridgeCommand.MismatchedShipId",
+                $"Replacement command targets ship '{nextCommand.ShipId}', expected '{ShipId}'.");
+        }
+
+        _innerCommand = nextCommand;
+        return DomainResult.Success();
+    }
+
+    public void Stop()
+    {
+        _innerCommand = NullBattleCommand.Create(ShipId).Value;
+    }
+
+    public DomainResult Execute(IBattleCommandContext context)
+    {
+        ArgumentNullException.ThrowIfNull(context);
+        return _innerCommand.Execute(context);
+    }
+}

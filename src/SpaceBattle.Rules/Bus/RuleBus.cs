@@ -41,6 +41,8 @@ public sealed class RuleBus : IRuleExecutionPipeline
 
     public IReadOnlyList<IDomainEvent> DomainEvents => _domainEvents;
 
+    public int ExecutionLogCount => _entries.Count;
+
     public ActionInterceptionDecision BeforeAction(BattleActionContext context)
     {
         ArgumentNullException.ThrowIfNull(context);
@@ -142,6 +144,11 @@ public sealed class RuleBus : IRuleExecutionPipeline
     public RuleBusExecutionLog CaptureExecutionLog()
     {
         return new RuleBusExecutionLog(_descriptors, [.. _entries]);
+    }
+
+    public void ClearExecutionLog()
+    {
+        _entries.Clear();
     }
 
     public void ClearDomainEvents()

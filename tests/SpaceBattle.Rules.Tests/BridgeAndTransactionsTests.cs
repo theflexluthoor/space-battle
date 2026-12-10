@@ -177,9 +177,30 @@ public sealed class BridgeAndTransactionsTests
 
         // Nested ExecuteAtomic while a transaction is active returns failure without corrupting outer tx
         Guid outer = store.BeginTransaction().Value;
+        Assert.Equal("Transaction.CannotCompactWhileActive", store.Compact().Error!.Code);
         DomainResult nestedResult = store.ExecuteAtomic(() => DomainResult.Success());
         Assert.Equal("Transaction.AlreadyActive", nestedResult.Error!.Code);
         Assert.True(store.RollbackTransaction(outer).IsSuccess);
+
+        // Compact ("vacuum" from PRAC04) flushes committed journal entries into main table,
+        // discards rolled-back entries, and clears completed transaction metadata.
+        RuleStateKey tempKey = RuleStateKey.Create(shipId, "Temp").Value;
+        _ = store.ExecuteAtomic(() =>
+        {
+            _ = store.SetValue(tempKey, 999);
+            return DomainResult.Failure("Temp.Abort", "Abort temp write.");
+        });
+        Assert.True(store.JournalCount > 0);
+        Assert.True(store.TrackedTransactionCount > 0);
+
+        Assert.True(store.Compact().IsSuccess);
+        Assert.Equal(0, store.JournalCount);
+        Assert.Equal(0, store.TrackedTransactionCount);
+        Assert.True(store.TryGetValue(fuelKey, out int postCompactFuel));
+        Assert.Equal(55, postCompactFuel);
+        Assert.True(store.TryGetValue(ammoKey, out int postCompactAmmo));
+        Assert.Equal(5, postCompactAmmo);
+        Assert.False(store.TryGetValue(tempKey, out _));
     }
 
     private sealed class EmptyShipIdCommand : IBattleCommand

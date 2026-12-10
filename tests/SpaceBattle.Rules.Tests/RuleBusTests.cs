@@ -163,6 +163,7 @@ public sealed class RuleBusTests
         Assert.True(log.AttachedPlugins[0].HasActionInterceptor);
         Assert.True(log.AttachedPlugins[0].HasTickPhaseHook);
 
+        Assert.Equal(12, bus.ExecutionLogCount);
         Assert.Equal(12, log.Entries.Count);
         Assert.Equal(1, log.Entries[0].SequenceNumber);
         Assert.Equal(1, log.Entries[0].TickNumber);
@@ -176,6 +177,12 @@ public sealed class RuleBusTests
         Assert.Equal(RuleExecutionOutcome.Committed, log.Entries[4].Outcome);
         Assert.Equal(RuleExecutionStage.TickPhase, log.Entries[8].Stage);
         Assert.Equal(RuleExecutionOutcome.Executed, log.Entries[8].Outcome);
+
+        bus.ClearExecutionLog();
+        Assert.Equal(0, bus.ExecutionLogCount);
+        RuleBusExecutionLog clearedLog = bus.CaptureExecutionLog();
+        Assert.Equal(4, clearedLog.AttachedPlugins.Count);
+        Assert.Empty(clearedLog.Entries);
 
         bus.ClearDomainEvents();
         Assert.Empty(bus.DomainEvents);

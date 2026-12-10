@@ -21,6 +21,10 @@ public sealed class TransactionalStateStore<TValue>
 
     public Guid? ActiveTransactionId => _activeTransactionId;
 
+    public int JournalCount => _journal.Count;
+
+    public int TrackedTransactionCount => _transactions.Count;
+
     public DomainResult<Guid> BeginTransaction()
     {
         if (_activeTransactionId.HasValue)
@@ -108,6 +112,28 @@ public sealed class TransactionalStateStore<TValue>
 
         _ = _journal.Remove(key);
         _mainTable[key] = value;
+        return DomainResult.Success();
+    }
+
+    public DomainResult Compact()
+    {
+        if (_activeTransactionId.HasValue)
+        {
+            return DomainResult.Failure(
+                "Transaction.CannotCompactWhileActive",
+                "Cannot compact the transaction journal while a transaction is in progress.");
+        }
+
+        foreach (KeyValuePair<RuleStateKey, JournalEntry> pair in _journal)
+        {
+            if (_transactions[pair.Value.TransactionId] == TransactionStatus.Committed)
+            {
+                _mainTable[pair.Key] = pair.Value.Value;
+            }
+        }
+
+        _journal.Clear();
+        _transactions.Clear();
         return DomainResult.Success();
     }
 

@@ -62,7 +62,7 @@
 | **06** | `[x]` | Контекст 3 | Порты интерцепторов и цикл `BattleSession` | `3.1`, `3.6`, `HS-6` | Pipeline, Interceptor, Domain Events, DIP/OCP |
 | **07** | `[x]` | Контекст 3 | Комплексные тесты ядра и детерминизма | `3.1`–`3.12`, `HS-6`, `HS-7` | Test Data Builder, Deterministic Replay |
 | **08** | `[x]` | Контекст 4 | Шина правил `RuleBus` и порядок плагинов | `4.7`, `HS-9` | Chain of Responsibility, Registry, Builder |
-| **09** | `[ ]` | Контекст 4 | Интерцепторы топлива и боекомплекта | `4.1`, `4.2`, `4.3` | Interceptor, Guard, Null Object |
+| **09** | `[x]` | Контекст 4 | Интерцепторы топлива и боекомплекта | `4.1`, `4.2`, `4.3` | Interceptor, Guard, Null Object |
 | **10** | `[ ]` | Контекст 4 | Среда боя: метеоритный кластер | `4.4`, `4.5` | Plugin/Hook, Factory, Strategy |
 | **11** | `[ ]` | Контекст 4 | Корабль-заправщик и защита от Deadlock | `4.6`, `HS-8` | State (FSM), Strategy, Mediator |
 | **12** | `[ ]` | Контекст 5 | Профиль, рейтинг, идемпотентность, AB-BA Proxy | `5.1`, `5.3`, `HS-10` | Strategy, Idempotent Receiver, Synchronization Proxy |
@@ -435,7 +435,7 @@
 ---
 
 #### Шаг 9. Интерцепторы ресурсов: Топливный бак и Боекомплект (`SpaceBattle.Rules`)
-- **Статус:** `[ ] Не начат`
+- **Статус:** `[x] Выполнен`
 - **Покрытие Event Storming:** Потоки `4.1` (Топливо за перемещение), `4.2` (Топливо за поворот), `4.3` (Боекомплект ракет); инварианты `F >= 0`, блокировка маневра *до* изменения координат.
 - **Проекты:** `SpaceBattle.Rules`, `tests/SpaceBattle.Rules.Tests`.
 - **Что реализуется:**
@@ -453,10 +453,24 @@
 <details>
 <summary><strong>Отчёт по реализации (для защиты) – Шаг 9</strong></summary>
 
-- **Созданные/изменённые файлы:** _(заполняется после реализации)_
-- **Применённые паттерны и принципы SOLID:** _(заполняется после реализации)_
-- **Закрытые инварианты / риски:** _(заполняется после реализации)_
-- **Тезисы для защиты:** _(заполняется после реализации)_
+- **Созданные/изменённые файлы:**
+  - `src/SpaceBattle.Rules/Resources/`: `ResourceEvents.cs` (`FuelConsumedEvent`, `FuelRefilledEvent`, `MoveBlockedByFuelEvent`, `RotateBlockedByFuelEvent`, `AmmoConsumedEvent`, `MissileLaunchBlockedByEmptyAmmoEvent`), `ShipFuelTank.cs`, `ShipAmmoBay.cs`, `IShipFuelRegistry.cs`, `ShipFuelRegistry.cs`, `IShipAmmoRegistry.cs`, `ShipAmmoRegistry.cs`, `FuelConsumptionConfig.cs`, `FuelActionCostPolicies.cs` (`IFuelActionCostPolicy`, `MoveFuelActionPolicy`, `RotateFuelActionPolicy`), `FuelConsumptionInterceptor.cs`, `FuelRulePlugin.cs`, `AmmoConsumptionInterceptor.cs`, `AmmoRulePlugin.cs`, `ShipResourceEntry.cs`, `ShipResourcesSummary.cs`.
+  - `tests/SpaceBattle.Rules.Tests/`: `ResourceInterceptorsTests.cs`.
+  - *Контроль OCP по Git-диффу:* ни один продакшен-файл в `SpaceBattle.Contracts`, `SpaceBattle.BattleCore` и модулях шага 8 (`SpaceBattle.Rules/Bus`, `Commands`, `Scoping`, `Transactions`) не редактировался – вся логика ресурсов добавлена строго новыми файлами; в коде `0` `switch`-выражений по типам команд.
+- **Применённые паттерны и принципы SOLID:**
+  - **Aggregate Root + Result Pattern (`ShipFuelTank`, `ShipAmmoBay`):** инкапсулируют строгие ресурсные инварианты `0 <= Balance <= Capacity` и `0 <= Count <= Capacity`; все бизнес-отказы (`FuelTank.NegativeConsumption`, `FuelTank.InsufficientFuel`, `FuelTank.CapacityExceeded`, `AmmoBay.Empty`) возвращаются через `DomainResult`, а не через исключения.
+  - **Two-Phase Interceptor & Guard (`FuelConsumptionInterceptor`, `AmmoConsumptionInterceptor`):** фаза `BeforeAction` проверяет наличие ресурса *до* изменения координат/курса корабля или создания ракеты и при нехватке блокирует действие без побочных эффектов; фаза `AfterActionCommitted` списывает топливо/ракету строго после подтверждения ядром (если `BattleSession` отклоняет ход, например из-за выхода за `SectorBounds` или перезарядки, ресурсы не теряются).
+  - **Strategy / Polymorphic Dispatch (`IFuelActionCostPolicy` + `MoveFuelActionPolicy` / `RotateFuelActionPolicy`):** вместо `switch`/`if`-лесенки по типам действий `FuelConsumptionInterceptor` диспетчеризует расчёт стоимости и создание доменного события через словарь `Dictionary<string, IFuelActionCostPolicy>`, позволяя добавлять новые топливоёмкие команды без правки интерцептора (**OCP**).
+  - **ISP & Registry (`FuelRulePlugin`, `AmmoRulePlugin`, `IShipFuelRegistry`, `IShipAmmoRegistry`):** плагины реализуют `IRulePlugin` только с `ActionInterceptor` (`TickPhaseHook == null`), а выделение `IShipFuelRegistry` заранее готовит чистую точку координации (Mediator) для автопилота корабля-заправщика на Шаге 11 без связи с `FuelRulePlugin`.
+  - **CQRS Read Model (`ShipResourcesSummary`, `ShipResourceEntry`):** неизменяемая канонически отсортированная по `ShipId` сводка топлива и боекомплекта по кораблям (поддерживает режимы только топливо, только БК и объединённый снимок).
+- **Закрытые инварианты / риски:**
+  - **Потоки `4.1`–`4.3`:** при `Balance < Cost` (`MoveBlockedByFuelEvent` / `RotateBlockedByFuelEvent`) и при `Ammo == 0` (`MissileLaunchBlockedByEmptyAmmoEvent`) координаты, курс и список активных ракет не изменяются, а остатки гарантированно не уходят ниже `0` и не переполняют `Capacity` при дозаправке (`Refill`).
+  - **Доказанный OCP в сквозном тесте с `BattleSession`:** одна и та же сессия с одинаковыми ботами и расстановкой при подключённых `FuelRulePlugin` и `AmmoRulePlugin` останавливает корабль после исчерпания бака/БК, а без плагинов (`NoOpRuleExecutionPipeline`) выполняет все манёвры и пуски без ограничений – при `0` правок в `SpaceBattle.BattleCore`.
+  - **100% Line (`1219/1219`), Branch (`244/244`) & Method (`248/248`) Coverage** по `SpaceBattle.Rules` (19 тестов), сохранено 100% по `BattleCore` (`3174/3174`, 95 тестов) и `Contracts` (`438/438`, 24 теста), `0` предупреждений в `Release`, все `11` архитектурных фитнес-тестов зелёные.
+- **Тезисы для защиты:**
+  - *Как гарантируется, что корабль с нулевым топливом не сдвинется с места и не потеряет топливо при ошибке ядра?* За счёт двухфазного контракта `IBattleActionInterceptor`: `BeforeAction` срабатывает в `BattleSession` *до* `SpaceShip.MoveStraight()`/`Rotate()` и блокирует ход без мутаций, а списание выполняется в `AfterActionCommitted` только после успешного выполнения команды в ядре (проверено тестом на отказ по `BattleSession.ShipOutOfBounds`).
+  - *Почему в `FuelConsumptionInterceptor` нет `switch` между перемещением и поворотом?* Для соблюдения OCP и требований курса по отказу от ручного `switch` по типам: каждое ресурсоёмкое действие описывается стратегией `IFuelActionCostPolicy` (`MoveFuelActionPolicy`, `RotateFuelActionPolicy`), зарегистрированной по каноническому `ActionType`.
+  - *Зачем введены `IShipFuelRegistry` и `IShipAmmoRegistry`, а не словари прямо внутри `FuelRulePlugin`?* Чтобы соблюсти SRP и подготовить Шаг 11 (`RefuelerRulePlugin`): заправщик сможет читать баланс баков и вызывать `ShipFuelTank.Refill(...)` через `IShipFuelRegistry` без правки `FuelRulePlugin` и без жёсткой связности между плагинами.
 
 </details>
 

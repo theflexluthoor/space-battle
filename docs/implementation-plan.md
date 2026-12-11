@@ -63,7 +63,7 @@
 | **07** | `[x]` | Контекст 3 | Комплексные тесты ядра и детерминизма | `3.1`–`3.12`, `HS-6`, `HS-7` | Test Data Builder, Deterministic Replay |
 | **08** | `[x]` | Контекст 4 | Шина правил `RuleBus` и порядок плагинов | `4.7`, `HS-9` | Chain of Responsibility, Registry, Builder |
 | **09** | `[x]` | Контекст 4 | Интерцепторы топлива и боекомплекта | `4.1`, `4.2`, `4.3` | Interceptor, Guard, Null Object |
-| **10** | `[ ]` | Контекст 4 | Среда боя: метеоритный кластер | `4.4`, `4.5` | Plugin/Hook, Factory, Strategy |
+| **10** | `[x]` | Контекст 4 | Среда боя: метеоритный кластер | `4.4`, `4.5` | Plugin/Hook, Factory, Strategy |
 | **11** | `[ ]` | Контекст 4 | Корабль-заправщик и защита от Deadlock | `4.6`, `HS-8` | State (FSM), Strategy, Mediator |
 | **12** | `[ ]` | Контекст 5 | Профиль, рейтинг, идемпотентность, AB-BA Proxy | `5.1`, `5.3`, `HS-10` | Strategy, Idempotent Receiver, Synchronization Proxy |
 | **13** | `[ ]` | Контекст 5 | Лидерборд, Deadlock-Free Proxy, закрытие сезона | `5.2`, `5.4`, `HS-11` | Synchronization Proxy, CQRS Snapshot, Memento |
@@ -477,7 +477,7 @@
 ---
 
 #### Шаг 10. Среда боя: Метеоритный кластер (`SpaceBattle.Rules`)
-- **Статус:** `[ ] Не начат`
+- **Статус:** `[x] Выполнен`
 - **Покрытие Event Storming:** Потоки `4.4` (Периодический спавн и движение метеоритов), `4.5` (Столкновение корабля и ракеты с метеоритом); инвариант `V = const`.
 - **Проекты:** `SpaceBattle.Rules`, `tests/SpaceBattle.Rules.Tests`.
 - **Что реализуется:**
@@ -494,10 +494,26 @@
 <details>
 <summary><strong>Отчёт по реализации (для защиты) – Шаг 10</strong></summary>
 
-- **Созданные/изменённые файлы:** _(заполняется после реализации)_
-- **Применённые паттерны и принципы SOLID:** _(заполняется после реализации)_
-- **Закрытые инварианты / риски:** _(заполняется после реализации)_
-- **Тезисы для защиты:** _(заполняется после реализации)_
+- **Созданные/изменённые файлы:**
+  - `src/SpaceBattle.Rules/Meteorites/`: `MeteoriteId.cs`, `MeteoriteJsonConverters.cs` (`MeteoriteIdJsonConverter`, `MeteoriteSpawnConfigJsonConverter`, `CosmicHazardsRadarJsonConverter`), `MeteoriteDeactivationReason.cs`, `MeteoriteEvents.cs` (`MeteoriteSpawnedEvent`, `MeteoriteMovedEvent`, `MeteoriteDeactivatedEvent`, `MeteoriteShipCollisionEvent`, `MeteoriteMissileCollisionEvent` с полной валидацией инвариантов и нормализацией UTC), `MeteoriteTelemetry.cs`, `MeteoriteTickTrajectory.cs`, `MeteoriteEntity.cs`, `MeteoriteSpawnConfig.cs`, `IMeteoriteSpawner.cs`, `BoundaryMeteoriteSpawner.cs`, `MeteoriteImpactOutcomes.cs`, `IMeteoriteImpactPolicy.cs`, `ThresholdMeteoriteImpactPolicy.cs`, `CosmicHazardsRadar.cs`, `MeteoriteCluster.cs`, `MeteoriteTickPhaseHook.cs`, `MeteoriteRulePlugin.cs`.
+  - `tests/SpaceBattle.Rules.Tests/`: `MeteoriteClusterTests.cs` (`10` тестовых наборов: модульные, JSON round-trip, хронология `TimeOfImpact`, защита от переполнения + сквозные интеграционные сценарии с `BattleSession` и `RuleBus`).
+  - *Контроль OCP по Git-диффу:* ни один продакшен-файл в `SpaceBattle.Contracts`, `SpaceBattle.BattleCore` и ранее завершённых модулях `SpaceBattle.Rules` (`Bus`, `Commands`, `Scoping`, `Transactions`, `Resources`) не редактировался; в исполняемом коде `0` `switch`-выражений.
+- **Применённые паттерны и принципы SOLID:**
+  - **Strict LSP & ISP (`MeteoriteEntity : IMovable`, `MeteoriteRulePlugin : IRulePlugin`):** метеорит реализует только `IMovable` (без `IRotatable`), а свойство `Velocity` доступно только для чтения (`get;`), закрепляя инвариант `V = const` на уровне системы типов; `MeteoriteRulePlugin` реализует только `ITickPhaseHook` (`ActionInterceptor == null`, приоритет по умолчанию `30`, `rules.meteorites`).
+  - **Plugin / Hook + Table-Driven Dispatch (`MeteoriteTickPhaseHook`):** вместо `switch (context.Phase)` используется словарь обработчиков фаз (`TickStart` → спавн, `EnvironmentMovement` → движение и сбор `SweptCircle`-траекторий, `CollisionResolution` → CCD-коллизии и очистка вылетевших за границы); фаза `TickEnd` игнорируется без побочных эффектов.
+  - **Factory + Strategy (`IMeteoriteSpawner`, `BoundaryMeteoriteSpawner`, `MeteoriteSpawnConfig`):** детерминированный спавн на одной из 4 границ `SectorBounds` через таблицу `BoundaryEdge[]` (без `switch` и с гарантированно направленным внутрь сектора вектором скорости) и `IRandomSource` из `ITickPhaseContext`.
+  - **Strategy (`IMeteoriteImpactPolicy`, `ThresholdMeteoriteImpactPolicy`):** разделяет фатальные (`ImpactForce >= FatalImpactForceThreshold` → постановка в очередь летального урона `Shield + Hull`) и нефатальные столкновения с кораблями, а также управляет разрушением метеорита при ударе о корабль или перехвате ракеты.
+  - **Reuse via Composition (CCD & `HS-6`/`HS-7`):** `MeteoriteTickPhaseHook` напрямую переиспользует `context.CollisionDetector` (`ContinuousCollisionDetector`) поверх `SweptCircle` из `BattleCore`, отправляет урон кораблям через `context.QueueShipDamage(...)` в единый одновременный пакет урона такта (`HS-6`), уничтожает перехваченные ракеты через `context.DeactivateMissile(...)` и удаляет вылетевшие за границы метеориты строго *после* `CollisionResolution` (`HS-7`).
+  - **CQRS Read Model & JSON Round-Trip (`CosmicHazardsRadar`, `MeteoriteTelemetry`, `MeteoriteSpawnConfig`, `MeteoriteJsonConverters`):** неизменяемый канонически отсортированный по `MeteoriteId` снимок активных космических угроз на такте с защитными read-only обёртками (`Array.AsReadOnly`) и полной JSON-сериализуемостью всех value objects, телеметрии, событий и Read Model (включая `MeteoriteId` как ключ словаря и `JsonIgnoreCondition.WhenWritingDefault`).
+- **Закрытые инварианты / риски:**
+  - **Поток `4.4` (`V = const` и детерминизм):** постоянство вектора скорости и побитовая воспроизводимость спавна, траекторий, `MeteoriteId` и снимков `CosmicHazardsRadar` при одинаковом `seed` доказаны сквозным тестом с двумя независимыми `BattleSession`.
+  - **Поток `4.5` (фатальный/нефатальный удар и перехват ракеты):** в живой `BattleSession` подтверждены мгновенное уничтожение корабля при фатальной силе удара, частичное снятие щитов при нефатальном ударе и перехват торпеды метеоритом до попадания во вражеский корабль (при `0` правок в `BattleCore` – прямое доказательство OCP).
+  - **Детерминированный хронологический порядок столкновений:** все попадания метеорита по ракетам и кораблям за такт собираются в единый полиморфный список `ICollisionCandidate` и сортируются по `(TimeOfImpact ASC, TieBreakKind ASC, TargetId ASC)` – разрушение метеорита о корабль на более раннем `t` защищает ракету за ним, а при одновременном столкновении с ракетой и кораблём tie-breaker строго детерминирован; повторный перехват уже сбитой ракеты исключён множеством `interceptedMissiles`.
+  - **100% Line (`1899/1899`), Branch (`518/518`) & Method (`443/443`) Coverage** (`Release`) по `SpaceBattle.Rules` (`29` тестов), сохранено `100%` по `BattleCore` (`2845/2845`, `101` тест) и `Contracts` (`373/373`, `31` тест), `0` предупреждений в `Release` (`EnforceCodeStyleInBuild=true`), все `14` архитектурных фитнес-тестов зелёные (`176/176` тестов по решению).
+- **Тезисы для защиты:**
+  - *Как метеориты используют CCD из `BattleCore` без правок в ядре?* `BattleSession` передаёт в `ITickPhaseContext` порт `ICollisionDetector`, `ShipTrajectories`, `MissileTrajectories`, а также контролируемые операции `QueueShipDamage` и `DeactivateMissile`; `MeteoriteEntity.CreateSweptCircle` формирует тот же `SweptCircle`, что позволяет метеоритам работать как внешний плагин в `RuleBus` с `0` строками изменений в `BattleCore`.
+  - *Почему вылет метеорита за `SectorBounds` проверяется в конце `CollisionResolution`, а не сразу в `EnvironmentMovement`?* По той же причине защиты от туннелирования (`HS-7`), что и у ракет в `BattleSession`: быстрый метеорит может пересечь корабль или ракету на участке траектории до выхода за границу сектора, поэтому его отрезок `SweptCircle` обязан сначала пройти CCD.
+  - *Как в `BoundaryMeteoriteSpawner` и `MeteoriteTickPhaseHook` удалось обойтись без `switch`?* Границы сектора описаны таблицей `BoundaryEdge[]` с делегатами расчёта точки и базовым внутренним углом, а фазы такта диспетчеризуются через словарь `Dictionary<TickPhase, Action<ITickPhaseContext>>`.
 
 </details>
 

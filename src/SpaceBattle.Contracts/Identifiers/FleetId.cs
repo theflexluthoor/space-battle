@@ -1,10 +1,12 @@
 using System.Globalization;
+using System.Text.Json.Serialization;
 
 namespace SpaceBattle.Contracts.Identifiers;
 
 /// <summary>
 /// Strongly typed unique identifier for a fleet participating in a battle.
 /// </summary>
+[JsonConverter(typeof(FleetIdJsonConverter))]
 public readonly record struct FleetId : IComparable<FleetId>
 {
     private FleetId(Guid value)
@@ -14,6 +16,7 @@ public readonly record struct FleetId : IComparable<FleetId>
 
     public Guid Value { get; }
 
+    [JsonIgnore]
     public bool IsEmpty => Value == Guid.Empty;
 
     public static FleetId New()

@@ -1,3 +1,4 @@
+using System.Text.Json.Serialization;
 using SpaceBattle.Contracts.Identifiers;
 
 namespace SpaceBattle.Contracts.Events;
@@ -6,6 +7,7 @@ namespace SpaceBattle.Contracts.Events;
 /// Integration event published by BattleCore (Context 3) when a battle finishes
 /// and consumed by Tournament (Context 5) for idempotent rating recalculation.
 /// </summary>
+[JsonConverter(typeof(BattleSessionCompletedEventJsonConverter))]
 public sealed record BattleSessionCompletedEvent : IIntegrationEvent
 {
     private BattleSessionCompletedEvent(
@@ -48,6 +50,7 @@ public sealed record BattleSessionCompletedEvent : IIntegrationEvent
 
     public PlayerId? WinnerId { get; }
 
+    [JsonIgnore]
     public PlayerId? LoserId => WinnerId is { } winner
         ? (winner == FirstPlayerId ? SecondPlayerId : FirstPlayerId)
         : null;
@@ -67,7 +70,7 @@ public sealed record BattleSessionCompletedEvent : IIntegrationEvent
         DateTimeOffset occurredAtUtc,
         Guid? eventId = null)
     {
-        ValidateCommon(sessionId, seasonId, firstPlayerId, secondPlayerId, totalTicks);
+        ValidateCommon(sessionId, seasonId, firstPlayerId, secondPlayerId, totalTicks, occurredAtUtc);
 
         if (winnerId.IsEmpty)
         {
@@ -104,7 +107,7 @@ public sealed record BattleSessionCompletedEvent : IIntegrationEvent
         DateTimeOffset occurredAtUtc,
         Guid? eventId = null)
     {
-        ValidateCommon(sessionId, seasonId, firstPlayerId, secondPlayerId, totalTicks);
+        ValidateCommon(sessionId, seasonId, firstPlayerId, secondPlayerId, totalTicks, occurredAtUtc);
 
         Guid resolvedEventId = ResolveEventId(eventId);
 
@@ -121,12 +124,65 @@ public sealed record BattleSessionCompletedEvent : IIntegrationEvent
             totalTicks);
     }
 
+    internal static BattleSessionCompletedEvent Restore(
+        Guid eventId,
+        DateTimeOffset occurredAtUtc,
+        SessionId sessionId,
+        SeasonId seasonId,
+        PlayerId firstPlayerId,
+        PlayerId secondPlayerId,
+        BattleOutcome outcome,
+        PlayerId? winnerId,
+        bool isRated,
+        int totalTicks)
+    {
+        if (outcome == BattleOutcome.Victory)
+        {
+            if (winnerId is not { } resolvedWinner)
+            {
+                throw new ArgumentException("WinnerId is required for a victory outcome.", nameof(winnerId));
+            }
+
+            return CreateVictory(
+                sessionId,
+                seasonId,
+                firstPlayerId,
+                secondPlayerId,
+                resolvedWinner,
+                isRated,
+                totalTicks,
+                occurredAtUtc,
+                eventId);
+        }
+
+        if (outcome == BattleOutcome.Draw)
+        {
+            if (winnerId is not null)
+            {
+                throw new ArgumentException("WinnerId must be null for a draw outcome.", nameof(winnerId));
+            }
+
+            return CreateDraw(
+                sessionId,
+                seasonId,
+                firstPlayerId,
+                secondPlayerId,
+                isRated,
+                totalTicks,
+                occurredAtUtc,
+                eventId);
+        }
+
+        throw new ArgumentOutOfRangeException(nameof(outcome), outcome, "BattleOutcome must be Victory or Draw.");
+    }
+
     private static void ValidateCommon(
         SessionId sessionId,
         SeasonId seasonId,
         PlayerId firstPlayerId,
         PlayerId secondPlayerId,
-        int totalTicks)
+        int totalTicks,
+        DateTimeOffset occurredAtUtc)
     {
         if (sessionId.IsEmpty)
         {
@@ -156,6 +212,11 @@ public sealed record BattleSessionCompletedEvent : IIntegrationEvent
         if (totalTicks < 0)
         {
             throw new ArgumentOutOfRangeException(nameof(totalTicks), totalTicks, "TotalTicks cannot be negative.");
+        }
+
+        if (occurredAtUtc == default)
+        {
+            throw new ArgumentException("OccurredAtUtc cannot be default.", nameof(occurredAtUtc));
         }
     }
 

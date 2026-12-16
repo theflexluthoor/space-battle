@@ -1,10 +1,12 @@
 using System.Globalization;
+using System.Text.Json.Serialization;
 
 namespace SpaceBattle.Contracts.Identifiers;
 
 /// <summary>
 /// Strongly typed unique identifier for a battle session.
 /// </summary>
+[JsonConverter(typeof(SessionIdJsonConverter))]
 public readonly record struct SessionId : IComparable<SessionId>
 {
     private SessionId(Guid value)
@@ -14,6 +16,7 @@ public readonly record struct SessionId : IComparable<SessionId>
 
     public Guid Value { get; }
 
+    [JsonIgnore]
     public bool IsEmpty => Value == Guid.Empty;
 
     public static SessionId New()

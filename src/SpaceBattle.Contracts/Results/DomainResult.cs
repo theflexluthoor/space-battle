@@ -5,23 +5,20 @@ namespace SpaceBattle.Contracts.Results;
 /// <summary>
 /// Represents the outcome of a domain operation without using exceptions for expected business failures.
 /// </summary>
-public class DomainResult
+public class DomainResult : IEquatable<DomainResult>
 {
-    private static readonly DomainResult CachedSuccess = new(isSuccess: true, error: null);
+    private static readonly DomainResult CachedSuccess = new();
 
-    protected DomainResult(bool isSuccess, DomainError? error)
+    private protected DomainResult()
     {
-        if (isSuccess && error is not null)
-        {
-            throw new ArgumentException("A successful result cannot contain an error.", nameof(error));
-        }
+        IsSuccess = true;
+        Error = null;
+    }
 
-        if (!isSuccess && error is null)
-        {
-            throw new ArgumentException("A failed result must contain an error.", nameof(error));
-        }
-
-        IsSuccess = isSuccess;
+    private protected DomainResult(DomainError error)
+    {
+        ArgumentNullException.ThrowIfNull(error);
+        IsSuccess = false;
         Error = error;
     }
 
@@ -40,8 +37,7 @@ public class DomainResult
 
     public static DomainResult Failure(DomainError error)
     {
-        ArgumentNullException.ThrowIfNull(error);
-        return new DomainResult(isSuccess: false, error: error);
+        return new DomainResult(error);
     }
 
     public static DomainResult Failure(string code, string message)
@@ -56,7 +52,6 @@ public class DomainResult
 
     public static DomainResult<TValue> Failure<TValue>(DomainError error)
     {
-        ArgumentNullException.ThrowIfNull(error);
         return new DomainResult<TValue>(error);
     }
 
@@ -71,5 +66,25 @@ public class DomainResult
         ArgumentNullException.ThrowIfNull(onFailure);
 
         return IsSuccess ? onSuccess() : onFailure(Error);
+    }
+
+    public virtual bool Equals(DomainResult? other)
+    {
+        if (other is null || other.GetType() != GetType())
+        {
+            return false;
+        }
+
+        return IsSuccess == other.IsSuccess && EqualityComparer<DomainError>.Default.Equals(Error, other.Error);
+    }
+
+    public override bool Equals(object? obj)
+    {
+        return Equals(obj as DomainResult);
+    }
+
+    public override int GetHashCode()
+    {
+        return HashCode.Combine(GetType(), IsSuccess, Error);
     }
 }

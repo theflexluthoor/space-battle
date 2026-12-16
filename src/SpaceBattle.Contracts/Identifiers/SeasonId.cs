@@ -1,8 +1,11 @@
+using System.Text.Json.Serialization;
+
 namespace SpaceBattle.Contracts.Identifiers;
 
 /// <summary>
 /// Strongly typed canonical identifier for a tournament season (e.g. "2026-S1").
 /// </summary>
+[JsonConverter(typeof(SeasonIdJsonConverter))]
 public readonly record struct SeasonId : IComparable<SeasonId>
 {
     private readonly string? _value;
@@ -14,6 +17,7 @@ public readonly record struct SeasonId : IComparable<SeasonId>
 
     public string Value => _value ?? string.Empty;
 
+    [JsonIgnore]
     public bool IsEmpty => string.IsNullOrWhiteSpace(_value);
 
     public static SeasonId Create(string value)

@@ -1,4 +1,5 @@
 using System.Reflection;
+using System.Xml.Linq;
 using NetArchTest.Rules;
 
 namespace SpaceBattle.Architecture.Tests;
@@ -8,53 +9,41 @@ public sealed class BoundedContextDependencyTests
     [Fact]
     public void Contracts_ShouldNotDependOnAnyDomainContextOrHost()
     {
-        string[] forbidden =
-        [
-            SolutionAssemblies.BattleCoreName,
-            SolutionAssemblies.RulesName,
-            SolutionAssemblies.TournamentName,
-            SolutionAssemblies.AppName,
-        ];
-
-        AssertAssemblyHasNoForbiddenDependencies(SolutionAssemblies.Contracts, forbidden);
+        AssertAllowedSolutionDependencies(SolutionAssemblies.Contracts, allowedSolutionDependencies: []);
     }
 
     [Fact]
-    public void BattleCore_ShouldNotDependOnRulesTournamentOrHost()
+    public void BattleCore_ShouldOnlyDependOnContracts()
     {
-        string[] forbidden =
-        [
-            SolutionAssemblies.RulesName,
-            SolutionAssemblies.TournamentName,
-            SolutionAssemblies.AppName,
-        ];
-
-        AssertAssemblyHasNoForbiddenDependencies(SolutionAssemblies.BattleCore, forbidden);
+        AssertAllowedSolutionDependencies(
+            SolutionAssemblies.BattleCore,
+            allowedSolutionDependencies: [SolutionAssemblies.ContractsName]);
     }
 
     [Fact]
-    public void Tournament_ShouldNotDependOnBattleCoreRulesOrHost()
+    public void Tournament_ShouldOnlyDependOnContracts()
     {
-        string[] forbidden =
-        [
-            SolutionAssemblies.BattleCoreName,
-            SolutionAssemblies.RulesName,
-            SolutionAssemblies.AppName,
-        ];
-
-        AssertAssemblyHasNoForbiddenDependencies(SolutionAssemblies.Tournament, forbidden);
+        AssertAllowedSolutionDependencies(
+            SolutionAssemblies.Tournament,
+            allowedSolutionDependencies: [SolutionAssemblies.ContractsName]);
     }
 
     [Fact]
-    public void Rules_ShouldNotDependOnTournamentOrHost()
+    public void Rules_ShouldOnlyDependOnContractsAndBattleCoreExtensionBoundary()
     {
-        string[] forbidden =
-        [
-            SolutionAssemblies.TournamentName,
-            SolutionAssemblies.AppName,
-        ];
+        AssertAllowedSolutionDependencies(
+            SolutionAssemblies.Rules,
+            allowedSolutionDependencies: [SolutionAssemblies.ContractsName, SolutionAssemblies.BattleCoreName]);
 
-        AssertAssemblyHasNoForbiddenDependencies(SolutionAssemblies.Rules, forbidden);
+        TestResult sessionDependencyResult = Types.InAssembly(SolutionAssemblies.Rules)
+            .ShouldNot()
+            .HaveDependencyOn($"{SolutionAssemblies.BattleCoreName}.Session")
+            .GetResult();
+
+        Assert.True(
+            sessionDependencyResult.IsSuccessful,
+            $"{SolutionAssemblies.RulesName} must not depend on {SolutionAssemblies.BattleCoreName}.Session. " +
+            $"Failing types: {FormatFailingTypes(sessionDependencyResult)}");
     }
 
     [Fact]
@@ -62,6 +51,16 @@ public sealed class BoundedContextDependencyTests
     {
         foreach (Assembly assembly in SolutionAssemblies.AllDomainAndContractAssemblies)
         {
+            string assemblyName = assembly.GetName().Name ?? assembly.FullName ?? "Unknown";
+
+            bool referencesConsoleAssembly = assembly
+                .GetReferencedAssemblies()
+                .Any(static reference => string.Equals(reference.Name, "System.Console", StringComparison.Ordinal));
+
+            Assert.False(
+                referencesConsoleAssembly,
+                $"{assemblyName} must not reference System.Console assembly (including inside lambdas or async state machines).");
+
             TestResult result = Types.InAssembly(assembly)
                 .ShouldNot()
                 .HaveDependencyOn("System.Console")
@@ -69,38 +68,77 @@ public sealed class BoundedContextDependencyTests
 
             Assert.True(
                 result.IsSuccessful,
-                $"{assembly.GetName().Name} must not depend on System.Console. Failing types: {FormatFailingTypes(result)}");
+                $"{assemblyName} must not depend on System.Console. Failing types: {FormatFailingTypes(result)}");
         }
     }
 
-    private static void AssertAssemblyHasNoForbiddenDependencies(Assembly sourceAssembly, string[] forbiddenAssemblyNames)
+    private static void AssertAllowedSolutionDependencies(
+        Assembly sourceAssembly,
+        string[] allowedSolutionDependencies)
     {
-        string sourceName = sourceAssembly.GetName().Name ?? sourceAssembly.FullName ?? "Unknown";
+        string sourceName = sourceAssembly.GetName().Name
+            ?? throw new InvalidOperationException("Assembly name cannot be null.");
 
-        // 1. Project/assembly reference level check (catches even unused <ProjectReference> links)
-        HashSet<string> referencedNames = sourceAssembly
+        HashSet<string> allowed = allowedSolutionDependencies.ToHashSet(StringComparer.Ordinal);
+
+        // 1. Project file (.csproj) check: catches even unused <ProjectReference> entries removed by the compiler.
+        AssertCsprojProjectReferences(sourceName, allowed);
+
+        // 2. Compiled AssemblyRef metadata check (allowlist over all SpaceBattle.* references).
+        string[] disallowedAssemblyRefs = sourceAssembly
             .GetReferencedAssemblies()
-            .Select(static name => name.Name)
-            .Where(static name => !string.IsNullOrWhiteSpace(name))
+            .Select(static reference => reference.Name)
+            .Where(static name => !string.IsNullOrWhiteSpace(name) && name.StartsWith("SpaceBattle.", StringComparison.Ordinal))
             .Cast<string>()
-            .ToHashSet(StringComparer.Ordinal);
-
-        foreach (string forbidden in forbiddenAssemblyNames)
-        {
-            Assert.False(
-                referencedNames.Contains(forbidden),
-                $"Assembly '{sourceName}' must not reference '{forbidden}'.");
-        }
-
-        // 2. IL type-dependency level check via NetArchTest
-        TestResult result = Types.InAssembly(sourceAssembly)
-            .ShouldNot()
-            .HaveDependencyOnAny(forbiddenAssemblyNames)
-            .GetResult();
+            .Where(name => !allowed.Contains(name))
+            .ToArray();
 
         Assert.True(
-            result.IsSuccessful,
-            $"Assembly '{sourceName}' has forbidden type dependencies: {FormatFailingTypes(result)}");
+            disallowedAssemblyRefs.Length == 0,
+            $"Assembly '{sourceName}' has disallowed SpaceBattle.* assembly references: {string.Join(", ", disallowedAssemblyRefs)}");
+
+        // 3. IL type-dependency check via NetArchTest against all other known solution assemblies.
+        string[] forbiddenKnownAssemblies = SolutionAssemblies.AllSolutionAssemblyNames
+            .Where(name => !string.Equals(name, sourceName, StringComparison.Ordinal) && !allowed.Contains(name))
+            .ToArray();
+
+        if (forbiddenKnownAssemblies.Length > 0)
+        {
+            TestResult result = Types.InAssembly(sourceAssembly)
+                .ShouldNot()
+                .HaveDependencyOnAny(forbiddenKnownAssemblies)
+                .GetResult();
+
+            Assert.True(
+                result.IsSuccessful,
+                $"Assembly '{sourceName}' has forbidden type dependencies: {FormatFailingTypes(result)}");
+        }
+    }
+
+    private static void AssertCsprojProjectReferences(string sourceName, HashSet<string> allowed)
+    {
+        string repoRoot = SolutionAssemblies.FindRepositoryRoot();
+        string csprojPath = Path.Combine(repoRoot, "src", sourceName, $"{sourceName}.csproj");
+
+        Assert.True(File.Exists(csprojPath), $"Expected project file not found: {csprojPath}");
+
+        XDocument document = XDocument.Load(csprojPath);
+        string[] projectReferences = document
+            .Descendants("ProjectReference")
+            .Select(static element => element.Attribute("Include")?.Value)
+            .Where(static include => !string.IsNullOrWhiteSpace(include))
+            .Select(static include => Path.GetFileNameWithoutExtension(include!.Replace('\\', Path.DirectorySeparatorChar)))
+            .Where(static name => !string.IsNullOrWhiteSpace(name))
+            .Cast<string>()
+            .ToArray();
+
+        string[] disallowedProjectRefs = projectReferences
+            .Where(name => !allowed.Contains(name))
+            .ToArray();
+
+        Assert.True(
+            disallowedProjectRefs.Length == 0,
+            $"Project '{sourceName}.csproj' has disallowed <ProjectReference> entries: {string.Join(", ", disallowedProjectRefs)}");
     }
 
     private static string FormatFailingTypes(TestResult result)

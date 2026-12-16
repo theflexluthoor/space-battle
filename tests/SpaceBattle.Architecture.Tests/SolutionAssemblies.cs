@@ -18,6 +18,17 @@ internal static class SolutionAssemblies
 
     public static Assembly Tournament { get; } = Assembly.Load(TournamentName);
 
+    public static Assembly App { get; } = Assembly.Load(AppName);
+
+    public static IReadOnlyList<string> AllSolutionAssemblyNames { get; } =
+    [
+        ContractsName,
+        BattleCoreName,
+        RulesName,
+        TournamentName,
+        AppName,
+    ];
+
     public static IReadOnlyList<Assembly> AllDomainAndContractAssemblies { get; } =
     [
         Contracts,
@@ -25,4 +36,30 @@ internal static class SolutionAssemblies
         Rules,
         Tournament,
     ];
+
+    public static IReadOnlyList<Assembly> AllSolutionAssemblies { get; } =
+    [
+        Contracts,
+        BattleCore,
+        Rules,
+        Tournament,
+        App,
+    ];
+
+    public static string FindRepositoryRoot()
+    {
+        DirectoryInfo? current = new(AppContext.BaseDirectory);
+
+        while (current is not null)
+        {
+            if (File.Exists(Path.Combine(current.FullName, "SpaceBattle.slnx")))
+            {
+                return current.FullName;
+            }
+
+            current = current.Parent;
+        }
+
+        throw new DirectoryNotFoundException("Could not locate repository root containing SpaceBattle.slnx.");
+    }
 }

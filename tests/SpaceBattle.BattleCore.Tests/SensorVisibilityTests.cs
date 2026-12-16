@@ -185,8 +185,7 @@ public sealed class SensorVisibilityTests
             hitboxRadius: 1.5,
             baseFuelCapacity: 20,
             baseAmmoCapacity: 5).Value;
-        Assert.True(shipClass.Publish().IsSuccess);
-        return shipClass;
+        return shipClass.Publish().Value;
     }
 
     private static WeaponType CreatePublishedWeapon()
@@ -198,7 +197,6 @@ public sealed class SensorVisibilityTests
             missileSpeed: 12.0,
             blastRadius: 1.0,
             cooldownTicks: 1).Value;
-        Assert.True(weapon.Publish().IsSuccess);
-        return weapon;
+        return weapon.Publish().Value;
     }
 }

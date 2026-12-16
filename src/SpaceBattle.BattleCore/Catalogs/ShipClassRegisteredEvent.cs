@@ -14,6 +14,11 @@ public sealed record ShipClassRegisteredEvent : IDomainEvent
             throw new ArgumentException("EventId cannot be empty.", nameof(eventId));
         }
 
+        if (occurredAtUtc == default)
+        {
+            throw new ArgumentException("OccurredAtUtc cannot be default.", nameof(occurredAtUtc));
+        }
+
         if (shipClassId.IsEmpty)
         {
             throw new ArgumentException("ShipClassId cannot be empty.", nameof(shipClassId));

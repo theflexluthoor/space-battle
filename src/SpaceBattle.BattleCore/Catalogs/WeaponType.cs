@@ -1,10 +1,13 @@
+using System.Text.Json.Serialization;
+
 using SpaceBattle.Contracts.Results;
 
 namespace SpaceBattle.BattleCore.Catalogs;
 
 /// <summary>
-/// Specification entity defining validated technical characteristics of a weapon type (Flow 3.8).
+/// Immutable specification defining validated technical characteristics of a weapon type (Flow 3.8).
 /// </summary>
+[JsonConverter(typeof(WeaponTypeJsonConverter))]
 public sealed class WeaponType
 {
     private WeaponType(
@@ -13,7 +16,8 @@ public sealed class WeaponType
         int damage,
         double missileSpeed,
         double blastRadius,
-        int cooldownTicks)
+        int cooldownTicks,
+        PublicationStatus status)
     {
         Id = id;
         Name = name;
@@ -21,7 +25,7 @@ public sealed class WeaponType
         MissileSpeed = missileSpeed;
         BlastRadius = blastRadius;
         CooldownTicks = cooldownTicks;
-        Status = PublicationStatus.Draft;
+        Status = status;
     }
 
     public WeaponTypeId Id { get; }
@@ -36,8 +40,9 @@ public sealed class WeaponType
 
     public int CooldownTicks { get; }
 
-    public PublicationStatus Status { get; private set; }
+    public PublicationStatus Status { get; }
 
+    [JsonIgnore]
     public bool IsPublished => Status == PublicationStatus.Published;
 
     public static DomainResult<WeaponType> Create(
@@ -90,17 +95,56 @@ public sealed class WeaponType
             damage,
             missileSpeed,
             blastRadius,
-            cooldownTicks));
+            cooldownTicks,
+            PublicationStatus.Draft));
     }
 
-    public DomainResult Publish()
+    public DomainResult<WeaponType> Publish()
     {
         if (IsPublished)
         {
-            return DomainResult.Failure("WeaponType.AlreadyPublished", $"Weapon type '{Id}' is already published.");
+            return DomainResult.Failure<WeaponType>("WeaponType.AlreadyPublished", $"Weapon type '{Id}' is already published.");
         }
 
-        Status = PublicationStatus.Published;
-        return DomainResult.Success();
+        return DomainResult.Success(new WeaponType(
+            Id,
+            Name,
+            Damage,
+            MissileSpeed,
+            BlastRadius,
+            CooldownTicks,
+            PublicationStatus.Published));
+    }
+
+    internal static DomainResult<WeaponType> Restore(
+        WeaponTypeId id,
+        string name,
+        int damage,
+        double missileSpeed,
+        double blastRadius,
+        int cooldownTicks,
+        PublicationStatus status)
+    {
+        if (!Enum.IsDefined(status))
+        {
+            return DomainResult.Failure<WeaponType>(
+                "WeaponType.InvalidStatus",
+                "PublicationStatus must be Draft or Published.");
+        }
+
+        DomainResult<WeaponType> draft = Create(
+            id,
+            name,
+            damage,
+            missileSpeed,
+            blastRadius,
+            cooldownTicks);
+
+        if (draft.IsFailure)
+        {
+            return draft;
+        }
+
+        return status == PublicationStatus.Published ? draft.Value.Publish() : draft;
     }
 }

@@ -886,8 +886,7 @@ public sealed class BattleSessionTests
             hitboxRadius,
             baseFuelCapacity: 100,
             baseAmmoCapacity: 10).Value;
-        _ = shipClass.Publish();
-        return shipClass;
+        return shipClass.Publish().Value;
     }
 
     private static WeaponCatalog CreateWeaponCatalog(TimeProvider clock)

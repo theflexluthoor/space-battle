@@ -104,8 +104,7 @@ public sealed class VictoryConditionsTests
             speed: 4.0,
             hitboxRadius: 1.5,
             baseFuelCapacity: 10,
-            baseAmmoCapacity: 4).Value;
-        Assert.True(shipClass.Publish().IsSuccess);
+            baseAmmoCapacity: 4).Value.Publish().Value;
 
         FleetId fleetId = FleetId.New();
         ShipId shipId = ShipId.New();

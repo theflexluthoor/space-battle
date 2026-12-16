@@ -540,8 +540,7 @@ public sealed class ResourceInterceptorsTests
             hitboxRadius: 2.0,
             baseFuelCapacity: fuelCapacity,
             baseAmmoCapacity: ammoCapacity).Value;
-        _ = shipClass.Publish();
-        return shipClass;
+        return shipClass.Publish().Value;
     }
 
     private static WeaponCatalog CreateWeaponCatalog(TimeProvider clock)

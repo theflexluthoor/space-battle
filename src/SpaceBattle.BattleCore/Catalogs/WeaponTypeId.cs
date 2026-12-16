@@ -1,8 +1,11 @@
+using System.Text.Json.Serialization;
+
 namespace SpaceBattle.BattleCore.Catalogs;
 
 /// <summary>
 /// Strongly typed canonical identifier for a weapon specification inside BattleCore.
 /// </summary>
+[JsonConverter(typeof(WeaponTypeIdJsonConverter))]
 public readonly record struct WeaponTypeId : IComparable<WeaponTypeId>
 {
     private readonly string? _value;
@@ -14,6 +17,7 @@ public readonly record struct WeaponTypeId : IComparable<WeaponTypeId>
 
     public string Value => _value ?? string.Empty;
 
+    [JsonIgnore]
     public bool IsEmpty => string.IsNullOrWhiteSpace(_value);
 
     public static WeaponTypeId Create(string value)

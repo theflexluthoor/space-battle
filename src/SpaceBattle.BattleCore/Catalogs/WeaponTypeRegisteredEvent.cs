@@ -14,6 +14,11 @@ public sealed record WeaponTypeRegisteredEvent : IDomainEvent
             throw new ArgumentException("EventId cannot be empty.", nameof(eventId));
         }
 
+        if (occurredAtUtc == default)
+        {
+            throw new ArgumentException("OccurredAtUtc cannot be default.", nameof(occurredAtUtc));
+        }
+
         if (weaponTypeId.IsEmpty)
         {
             throw new ArgumentException("WeaponTypeId cannot be empty.", nameof(weaponTypeId));

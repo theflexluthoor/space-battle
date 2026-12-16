@@ -1,8 +1,11 @@
+using System.Text.Json.Serialization;
+
 namespace SpaceBattle.BattleCore.Catalogs;
 
 /// <summary>
 /// Strongly typed canonical identifier for a ship class specification inside BattleCore.
 /// </summary>
+[JsonConverter(typeof(ShipClassIdJsonConverter))]
 public readonly record struct ShipClassId : IComparable<ShipClassId>
 {
     private readonly string? _value;
@@ -14,6 +17,7 @@ public readonly record struct ShipClassId : IComparable<ShipClassId>
 
     public string Value => _value ?? string.Empty;
 
+    [JsonIgnore]
     public bool IsEmpty => string.IsNullOrWhiteSpace(_value);
 
     public static ShipClassId Create(string value)

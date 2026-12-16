@@ -20,7 +20,7 @@ public sealed class ShipClassCatalog
         _timeProvider = timeProvider;
     }
 
-    public IReadOnlyList<IDomainEvent> DomainEvents => _domainEvents;
+    public IReadOnlyList<IDomainEvent> DomainEvents => Array.AsReadOnly(_domainEvents.ToArray());
 
     public DomainResult<ShipClass> Register(ShipClass shipClass)
     {
@@ -58,19 +58,20 @@ public sealed class ShipClassCatalog
                 $"Ship class '{id}' was not found in the catalog.");
         }
 
-        DomainResult publishResult = shipClass.Publish();
+        DomainResult<ShipClass> publishResult = shipClass.Publish();
         if (publishResult.IsFailure)
         {
-            return DomainResult.Failure<ShipClass>(publishResult.Error);
+            return publishResult;
         }
 
+        _items[id] = publishResult.Value;
         _domainEvents.Add(new ShipClassPublishedEvent(
             Guid.NewGuid(),
             _timeProvider.GetUtcNow(),
-            shipClass.Id,
-            shipClass.Name));
+            publishResult.Value.Id,
+            publishResult.Value.Name));
 
-        return DomainResult.Success(shipClass);
+        return publishResult;
     }
 
     public DomainResult<ShipClass> RegisterAndPublish(ShipClass shipClass)
@@ -81,14 +82,7 @@ public sealed class ShipClassCatalog
             return registration;
         }
 
-        _ = shipClass.Publish();
-        _domainEvents.Add(new ShipClassPublishedEvent(
-            Guid.NewGuid(),
-            _timeProvider.GetUtcNow(),
-            shipClass.Id,
-            shipClass.Name));
-
-        return DomainResult.Success(shipClass);
+        return Publish(shipClass.Id);
     }
 
     public bool TryGet(ShipClassId id, [NotNullWhen(true)] out ShipClass? shipClass)
@@ -98,17 +92,17 @@ public sealed class ShipClassCatalog
 
     public IReadOnlyList<ShipClass> GetAll()
     {
-        return _items.Values
+        return Array.AsReadOnly(_items.Values
             .OrderBy(static item => item.Id)
-            .ToArray();
+            .ToArray());
     }
 
     public IReadOnlyList<ShipClass> GetPublished()
     {
-        return _items.Values
+        return Array.AsReadOnly(_items.Values
             .Where(static item => item.IsPublished)
             .OrderBy(static item => item.Id)
-            .ToArray();
+            .ToArray());
     }
 
     public void ClearDomainEvents()

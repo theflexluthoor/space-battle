@@ -20,7 +20,7 @@ public sealed class WeaponCatalog
         _timeProvider = timeProvider;
     }
 
-    public IReadOnlyList<IDomainEvent> DomainEvents => _domainEvents;
+    public IReadOnlyList<IDomainEvent> DomainEvents => Array.AsReadOnly(_domainEvents.ToArray());
 
     public DomainResult<WeaponType> Register(WeaponType weaponType)
     {
@@ -58,19 +58,20 @@ public sealed class WeaponCatalog
                 $"Weapon type '{id}' was not found in the catalog.");
         }
 
-        DomainResult publishResult = weaponType.Publish();
+        DomainResult<WeaponType> publishResult = weaponType.Publish();
         if (publishResult.IsFailure)
         {
-            return DomainResult.Failure<WeaponType>(publishResult.Error);
+            return publishResult;
         }
 
+        _items[id] = publishResult.Value;
         _domainEvents.Add(new WeaponTypePublishedEvent(
             Guid.NewGuid(),
             _timeProvider.GetUtcNow(),
-            weaponType.Id,
-            weaponType.Name));
+            publishResult.Value.Id,
+            publishResult.Value.Name));
 
-        return DomainResult.Success(weaponType);
+        return publishResult;
     }
 
     public DomainResult<WeaponType> RegisterAndPublish(WeaponType weaponType)
@@ -81,14 +82,7 @@ public sealed class WeaponCatalog
             return registration;
         }
 
-        _ = weaponType.Publish();
-        _domainEvents.Add(new WeaponTypePublishedEvent(
-            Guid.NewGuid(),
-            _timeProvider.GetUtcNow(),
-            weaponType.Id,
-            weaponType.Name));
-
-        return DomainResult.Success(weaponType);
+        return Publish(weaponType.Id);
     }
 
     public bool TryGet(WeaponTypeId id, [NotNullWhen(true)] out WeaponType? weaponType)
@@ -98,17 +92,17 @@ public sealed class WeaponCatalog
 
     public IReadOnlyList<WeaponType> GetAll()
     {
-        return _items.Values
+        return Array.AsReadOnly(_items.Values
             .OrderBy(static item => item.Id)
-            .ToArray();
+            .ToArray());
     }
 
     public IReadOnlyList<WeaponType> GetPublished()
     {
-        return _items.Values
+        return Array.AsReadOnly(_items.Values
             .Where(static item => item.IsPublished)
             .OrderBy(static item => item.Id)
-            .ToArray();
+            .ToArray());
     }
 
     public void ClearDomainEvents()

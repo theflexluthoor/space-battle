@@ -119,8 +119,7 @@ public sealed class DamageModelTests
             speed: 5.0,
             hitboxRadius: 2.0,
             baseFuelCapacity: 20,
-            baseAmmoCapacity: 5).Value;
-        Assert.True(shipClass.Publish().IsSuccess);
+            baseAmmoCapacity: 5).Value.Publish().Value;
 
         SpaceShip ship = SpaceShip.Create(
             ShipId.New(),

@@ -22,8 +22,7 @@ public sealed class SpaceShipAndMissileTests
             hitboxRadius: 2.0,
             baseFuelCapacity: 100,
             baseAmmoCapacity: 10).Value;
-        _ = shipClass.Publish();
-        return shipClass;
+        return shipClass.Publish().Value;
     }
 
     private static WeaponType CreatePublishedWeaponType(double missileSpeed = 10.0)
@@ -35,8 +34,7 @@ public sealed class SpaceShipAndMissileTests
             missileSpeed,
             blastRadius: 1.5,
             cooldownTicks: 2).Value;
-        _ = weapon.Publish();
-        return weapon;
+        return weapon.Publish().Value;
     }
 
     [Fact]

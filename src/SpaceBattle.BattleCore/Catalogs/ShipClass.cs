@@ -1,10 +1,13 @@
+using System.Text.Json.Serialization;
+
 using SpaceBattle.Contracts.Results;
 
 namespace SpaceBattle.BattleCore.Catalogs;
 
 /// <summary>
-/// Specification aggregate defining validated technical characteristics of a ship class (Flow 3.7).
+/// Immutable specification defining validated technical characteristics of a ship class (Flow 3.7).
 /// </summary>
+[JsonConverter(typeof(ShipClassJsonConverter))]
 public sealed class ShipClass
 {
     private ShipClass(
@@ -15,7 +18,8 @@ public sealed class ShipClass
         double speed,
         double hitboxRadius,
         int baseFuelCapacity,
-        int baseAmmoCapacity)
+        int baseAmmoCapacity,
+        PublicationStatus status)
     {
         Id = id;
         Name = name;
@@ -25,7 +29,7 @@ public sealed class ShipClass
         HitboxRadius = hitboxRadius;
         BaseFuelCapacity = baseFuelCapacity;
         BaseAmmoCapacity = baseAmmoCapacity;
-        Status = PublicationStatus.Draft;
+        Status = status;
     }
 
     public ShipClassId Id { get; }
@@ -44,8 +48,9 @@ public sealed class ShipClass
 
     public int BaseAmmoCapacity { get; }
 
-    public PublicationStatus Status { get; private set; }
+    public PublicationStatus Status { get; }
 
+    [JsonIgnore]
     public bool IsPublished => Status == PublicationStatus.Published;
 
     public static DomainResult<ShipClass> Create(
@@ -112,17 +117,62 @@ public sealed class ShipClass
             speed,
             hitboxRadius,
             baseFuelCapacity,
-            baseAmmoCapacity));
+            baseAmmoCapacity,
+            PublicationStatus.Draft));
     }
 
-    public DomainResult Publish()
+    public DomainResult<ShipClass> Publish()
     {
         if (IsPublished)
         {
-            return DomainResult.Failure("ShipClass.AlreadyPublished", $"Ship class '{Id}' is already published.");
+            return DomainResult.Failure<ShipClass>("ShipClass.AlreadyPublished", $"Ship class '{Id}' is already published.");
         }
 
-        Status = PublicationStatus.Published;
-        return DomainResult.Success();
+        return DomainResult.Success(new ShipClass(
+            Id,
+            Name,
+            MaxHull,
+            MaxShield,
+            Speed,
+            HitboxRadius,
+            BaseFuelCapacity,
+            BaseAmmoCapacity,
+            PublicationStatus.Published));
+    }
+
+    internal static DomainResult<ShipClass> Restore(
+        ShipClassId id,
+        string name,
+        int maxHull,
+        int maxShield,
+        double speed,
+        double hitboxRadius,
+        int baseFuelCapacity,
+        int baseAmmoCapacity,
+        PublicationStatus status)
+    {
+        if (!Enum.IsDefined(status))
+        {
+            return DomainResult.Failure<ShipClass>(
+                "ShipClass.InvalidStatus",
+                "PublicationStatus must be Draft or Published.");
+        }
+
+        DomainResult<ShipClass> draft = Create(
+            id,
+            name,
+            maxHull,
+            maxShield,
+            speed,
+            hitboxRadius,
+            baseFuelCapacity,
+            baseAmmoCapacity);
+
+        if (draft.IsFailure)
+        {
+            return draft;
+        }
+
+        return status == PublicationStatus.Published ? draft.Value.Publish() : draft;
     }
 }

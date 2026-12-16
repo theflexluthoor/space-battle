@@ -290,8 +290,7 @@ public sealed class RuleBusTests
             speed: 10.0,
             hitboxRadius: 2.0,
             baseFuelCapacity: 10,
-            baseAmmoCapacity: 5).Value;
-        _ = corvette.Publish();
+            baseAmmoCapacity: 5).Value.Publish().Value;
 
         WeaponCatalog weaponCatalog = new(clock);
         FleetId f1 = FleetId.Parse("11111111-0000-0000-0000-000000000001");

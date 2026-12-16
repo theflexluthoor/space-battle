@@ -31,70 +31,12 @@ jobs:
       - name: Restore dependencies
         run: dotnet restore SpaceBattle.slnx
 
-      - name: Build solution (Release, WarningsAsErrors)
+      - name: Build solution (Release, WarningsAsErrors, CodeStyle)
         run: dotnet build SpaceBattle.slnx --no-restore --configuration Release
 
-      - name: Run tests and collect merged coverage
+      - name: Run Release tests, collect merged coverage and enforce 100% gate
+        env:
+          COVERAGE_NO_BUILD: "1"
         run: |
           chmod +x scripts/coverage.sh
           ./scripts/coverage.sh
-
-      - name: Enforce 100% Line & Branch coverage and publish summary
-        run: |
-          python3 - <<'PY'
-          import json
-          import os
-          import sys
-
-          with open("coverage/coverage.json", "r", encoding="utf-8") as f:
-              data = json.load(f)
-
-          rows = []
-          failed = []
-
-          for module_name in sorted(data.keys()):
-              files = data[module_name]
-              total_lines = covered_lines = 0
-              total_branches = covered_branches = 0
-
-              for classes in files.values():
-                  for methods in classes.values():
-                      for method_data in methods.values():
-                          for hits in method_data.get("Lines", {}).values():
-                              total_lines += 1
-                              if hits > 0:
-                                  covered_lines += 1
-                          for branch in method_data.get("Branches", []):
-                              total_branches += 1
-                              if branch.get("Hits", 0) > 0:
-                                  covered_branches += 1
-
-              line_pct = 100.0 if total_lines == 0 else (covered_lines / total_lines) * 100.0
-              branch_pct = 100.0 if total_branches == 0 else (covered_branches / total_branches) * 100.0
-              short_name = module_name.removesuffix(".dll")
-              rows.append((short_name, line_pct, covered_lines, total_lines, branch_pct, covered_branches, total_branches))
-
-              if line_pct < 100.0 or branch_pct < 100.0:
-                  failed.append(f"{short_name} (Line: {line_pct:.1f}%, Branch: {branch_pct:.1f}%)")
-
-          lines_out = [
-              "## Code Coverage Summary",
-              "",
-              "| Module | Line | Branch |",
-              "|---|---:|---:|",
-          ]
-          for name, lp, cl, tl, bp, cb, tb in rows:
-              lines_out.append(f"| `{name}` | {lp:.1f}% ({cl}/{tl}) | {bp:.1f}% ({cb}/{tb}) |")
-
-          report = "\n".join(lines_out)
-          print(report)
-
-          summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
-          if summary_path:
-              with open(summary_path, "a", encoding="utf-8") as sf:
-                  sf.write(report + "\n")
-
-          if failed:
-              print("\n[ERROR] Coverage below 100%:", ", ".join(failed), file=sys.stderr)
-              sys.exit(1)
-          PY

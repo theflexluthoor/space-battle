@@ -1,4 +1,6 @@
+using System.Collections.ObjectModel;
 using System.Diagnostics.CodeAnalysis;
+using System.Text.Json.Serialization;
 
 using SpaceBattle.Contracts.Events;
 using SpaceBattle.Contracts.Identifiers;
@@ -12,7 +14,7 @@ namespace SpaceBattle.BattleCore.Entities;
 public sealed class FleetAggregate
 {
     private readonly Dictionary<ShipId, SpaceShip> _shipsById;
-    private readonly SpaceShip[] _orderedShips;
+    private readonly ReadOnlyCollection<SpaceShip> _orderedShips;
     private readonly List<IDomainEvent> _domainEvents = [];
     private readonly TimeProvider _timeProvider;
     private bool _destroyedEventRecorded;
@@ -26,7 +28,7 @@ public sealed class FleetAggregate
     {
         Id = id;
         PlayerId = playerId;
-        _orderedShips = orderedShips;
+        _orderedShips = Array.AsReadOnly(orderedShips);
         _shipsById = shipsById;
         _timeProvider = timeProvider;
     }
@@ -37,11 +39,14 @@ public sealed class FleetAggregate
 
     public IReadOnlyList<SpaceShip> Ships => _orderedShips;
 
+    [JsonIgnore]
     public int AliveShipCount => _orderedShips.Count(static ship => ship.IsAlive);
 
+    [JsonIgnore]
     public bool IsDestroyed => AliveShipCount == 0;
 
-    public IReadOnlyList<IDomainEvent> DomainEvents => _domainEvents;
+    [JsonIgnore]
+    public IReadOnlyList<IDomainEvent> DomainEvents => Array.AsReadOnly(_domainEvents.ToArray());
 
     public static DomainResult<FleetAggregate> Create(
         FleetId id,
@@ -118,9 +123,9 @@ public sealed class FleetAggregate
 
     public IReadOnlyList<SpaceShip> GetAliveShips()
     {
-        return _orderedShips
+        return Array.AsReadOnly(_orderedShips
             .Where(static ship => ship.IsAlive)
-            .ToArray();
+            .ToArray());
     }
 
     public DomainResult ApplyDamageToShip(ShipId shipId, int rawDamage)

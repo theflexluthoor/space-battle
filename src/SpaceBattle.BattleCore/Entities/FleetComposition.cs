@@ -18,7 +18,7 @@ public sealed class FleetComposition
         FleetId = fleetId;
         PlayerId = playerId;
         SectorBounds = sectorBounds;
-        Placements = orderedPlacements;
+        Placements = Array.AsReadOnly(orderedPlacements);
     }
 
     public FleetId FleetId { get; }
@@ -93,9 +93,7 @@ public sealed class FleetComposition
         {
             foreach (ShipPlacement secondPlacement in second.Placements)
             {
-                double minSeparation = firstPlacement.ShipClass.HitboxRadius + secondPlacement.ShipClass.HitboxRadius;
-                double distanceSquared = firstPlacement.Position.DistanceSquaredTo(secondPlacement.Position);
-                if (distanceSquared < minSeparation * minSeparation)
+                if (AreHitboxesOverlapping(firstPlacement, secondPlacement))
                 {
                     return DomainResult.Failure(
                         "FleetComposition.OverlappingShipsAcrossFleets",
@@ -105,5 +103,14 @@ public sealed class FleetComposition
         }
 
         return DomainResult.Success();
+    }
+
+    internal static bool AreHitboxesOverlapping(ShipPlacement first, ShipPlacement second)
+    {
+        double distance = double.Hypot(
+            first.Position.X - second.Position.X,
+            first.Position.Y - second.Position.Y);
+        double minSeparation = first.ShipClass.HitboxRadius + second.ShipClass.HitboxRadius;
+        return distance < minSeparation;
     }
 }

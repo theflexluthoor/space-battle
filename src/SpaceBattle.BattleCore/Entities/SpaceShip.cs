@@ -1,3 +1,4 @@
+using System.Text.Json.Serialization;
 using SpaceBattle.BattleCore.Abstractions;
 using SpaceBattle.BattleCore.Catalogs;
 using SpaceBattle.BattleCore.Primitives;
@@ -8,7 +9,7 @@ using SpaceBattle.Contracts.Results;
 namespace SpaceBattle.BattleCore.Entities;
 
 /// <summary>
-/// Aggregate root representing a controllable ship in battle (Flows 3.2-3.4).
+/// Aggregate root representing a controllable ship in battle (Flows 3.2–3.4).
 /// Stores discrete heading and scalar speed, recomputing velocity on demand with O(1) rounding error.
 /// </summary>
 public sealed class SpaceShip : IMovable, IRotatable
@@ -45,8 +46,10 @@ public sealed class SpaceShip : IMovable, IRotatable
 
     public DiscreteAngle Heading { get; private set; }
 
+    [JsonIgnore]
     public double Speed => ShipClass.Speed;
 
+    [JsonIgnore]
     public Vector2D Velocity => Heading.ToVelocityVector(Speed).Value;
 
     public HitPoints Shield { get; private set; }
@@ -55,9 +58,11 @@ public sealed class SpaceShip : IMovable, IRotatable
 
     public ShipStatus Status { get; private set; }
 
+    [JsonIgnore]
     public bool IsAlive => Status == ShipStatus.Alive;
 
-    public IReadOnlyList<IDomainEvent> DomainEvents => _domainEvents;
+    [JsonIgnore]
+    public IReadOnlyList<IDomainEvent> DomainEvents => Array.AsReadOnly(_domainEvents.ToArray());
 
     public static DomainResult<SpaceShip> Create(
         ShipId id,
@@ -250,6 +255,11 @@ public sealed class SpaceShip : IMovable, IRotatable
     private void ApplyResolvedDamage(HitPoints remainingShield, int shieldAbsorbed, int incomingHullDamage)
     {
         DamageAbsorptionResult hullAbsorption = Hull.ApplyDamage(incomingHullDamage).Value;
+
+        if (shieldAbsorbed == 0 && hullAbsorption.Absorbed == 0)
+        {
+            return;
+        }
 
         Shield = remainingShield;
         Hull = hullAbsorption.Remaining;

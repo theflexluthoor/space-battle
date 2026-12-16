@@ -1,3 +1,4 @@
+using System.Text.Json.Serialization;
 using SpaceBattle.BattleCore.Abstractions;
 using SpaceBattle.BattleCore.Catalogs;
 using SpaceBattle.BattleCore.Primitives;
@@ -51,7 +52,8 @@ public sealed class MissileEntity : IMovable
 
     public MissileDeactivationReason? DeactivationReason { get; private set; }
 
-    public IReadOnlyList<IDomainEvent> DomainEvents => _domainEvents;
+    [JsonIgnore]
+    public IReadOnlyList<IDomainEvent> DomainEvents => Array.AsReadOnly(_domainEvents.ToArray());
 
     public static DomainResult<MissileEntity> Create(
         MissileId id,
@@ -107,23 +109,7 @@ public sealed class MissileEntity : IMovable
 
     public DomainResult Advance()
     {
-        if (!IsActive)
-        {
-            return DomainResult.Failure("Missile.Inactive", $"Missile '{Id}' is inactive and cannot move.");
-        }
-
-        Vector2D previous = Position;
-        Position = Position.Add(Velocity);
-
-        _domainEvents.Add(new MissileMovedEvent(
-            Guid.NewGuid(),
-            _timeProvider.GetUtcNow(),
-            Id,
-            OwnerFleetId,
-            previous,
-            Position));
-
-        return DomainResult.Success();
+        return AdvanceCore(_timeProvider.GetUtcNow());
     }
 
     public DomainResult Advance(SectorBounds bounds)
@@ -133,7 +119,8 @@ public sealed class MissileEntity : IMovable
             return DomainResult.Failure("Missile.InvalidSectorBounds", "SectorBounds must be initialized.");
         }
 
-        DomainResult advanceResult = Advance();
+        DateTimeOffset timestamp = _timeProvider.GetUtcNow();
+        DomainResult advanceResult = AdvanceCore(timestamp);
         if (advanceResult.IsFailure)
         {
             return advanceResult;
@@ -141,7 +128,7 @@ public sealed class MissileEntity : IMovable
 
         if (!bounds.Contains(Position))
         {
-            _ = Deactivate(MissileDeactivationReason.OutOfBounds);
+            DeactivateCore(MissileDeactivationReason.OutOfBounds, timestamp);
         }
 
         return DomainResult.Success();
@@ -154,22 +141,12 @@ public sealed class MissileEntity : IMovable
             return DomainResult.Failure("Missile.AlreadyInactive", $"Missile '{Id}' is already inactive.");
         }
 
-        if (reason is not (MissileDeactivationReason.HitTarget or MissileDeactivationReason.OutOfBounds))
+        if (!Enum.IsDefined(reason))
         {
             return DomainResult.Failure("Missile.InvalidDeactivationReason", "Unsupported missile deactivation reason.");
         }
 
-        IsActive = false;
-        DeactivationReason = reason;
-
-        _domainEvents.Add(new MissileDeactivatedEvent(
-            Guid.NewGuid(),
-            _timeProvider.GetUtcNow(),
-            Id,
-            OwnerFleetId,
-            reason,
-            Position));
-
+        DeactivateCore(reason, _timeProvider.GetUtcNow());
         return DomainResult.Success();
     }
 
@@ -193,5 +170,40 @@ public sealed class MissileEntity : IMovable
     DomainResult IMovable.Move()
     {
         return Advance();
+    }
+
+    private DomainResult AdvanceCore(DateTimeOffset timestamp)
+    {
+        if (!IsActive)
+        {
+            return DomainResult.Failure("Missile.Inactive", $"Missile '{Id}' is inactive and cannot move.");
+        }
+
+        Vector2D previous = Position;
+        Position = Position.Add(Velocity);
+
+        _domainEvents.Add(new MissileMovedEvent(
+            Guid.NewGuid(),
+            timestamp,
+            Id,
+            OwnerFleetId,
+            previous,
+            Position));
+
+        return DomainResult.Success();
+    }
+
+    private void DeactivateCore(MissileDeactivationReason reason, DateTimeOffset timestamp)
+    {
+        IsActive = false;
+        DeactivationReason = reason;
+
+        _domainEvents.Add(new MissileDeactivatedEvent(
+            Guid.NewGuid(),
+            timestamp,
+            Id,
+            OwnerFleetId,
+            reason,
+            Position));
     }
 }

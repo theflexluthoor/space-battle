@@ -19,6 +19,11 @@ public sealed record FleetDestroyedEvent : IDomainEvent
             throw new ArgumentException("EventId cannot be empty.", nameof(eventId));
         }
 
+        if (occurredAtUtc == default)
+        {
+            throw new ArgumentException("OccurredAtUtc cannot be default.", nameof(occurredAtUtc));
+        }
+
         EventId = eventId;
         OccurredAtUtc = occurredAtUtc.ToUniversalTime();
         FleetId = fleetId;

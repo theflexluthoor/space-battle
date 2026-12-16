@@ -1,6 +1,8 @@
+using System.Text.Json;
 using SpaceBattle.BattleCore.Catalogs;
 using SpaceBattle.BattleCore.Entities;
 using SpaceBattle.BattleCore.Primitives;
+using SpaceBattle.Contracts.Events;
 using SpaceBattle.Contracts.Identifiers;
 using SpaceBattle.Contracts.Results;
 
@@ -51,7 +53,7 @@ public sealed class FleetAndCompositionTests
     }
 
     [Fact]
-    public void FleetAggregate_DamageTrackingAndDestructionEvent_ShouldEmitOnceWhenAllShipsDestroyed()
+    public void FleetAggregate_DamageTrackingImmutabilityAndDestructionEvent_ShouldEmitOnce()
     {
         FixedTimeProvider clock = new(BaseTimestamp);
         FleetId fleetId = FleetId.New();
@@ -70,11 +72,17 @@ public sealed class FleetAndCompositionTests
         Assert.Equal(fleetId, fleet.Id);
         Assert.Equal(playerId, fleet.PlayerId);
         Assert.Equal([idLow, idHigh], fleet.Ships.Select(static s => s.Id).ToArray());
+        Assert.Throws<NotSupportedException>(() => ((IList<SpaceShip>)fleet.Ships)[0] = shipHigh);
         Assert.Equal(2, fleet.AliveShipCount);
         Assert.False(fleet.IsDestroyed);
         Assert.True(fleet.TryGetShip(idLow, out SpaceShip? found));
         Assert.Same(shipLow, found);
         Assert.False(fleet.TryGetShip(ShipId.New(), out _));
+
+        string fleetJson = JsonSerializer.Serialize(fleet);
+        Assert.DoesNotContain("DomainEvents", fleetJson, StringComparison.Ordinal);
+        Assert.DoesNotContain("AliveShipCount", fleetJson, StringComparison.Ordinal);
+        Assert.DoesNotContain("IsDestroyed", fleetJson, StringComparison.Ordinal);
 
         Assert.Equal("Fleet.ShipNotFound", fleet.ApplyDamageToShip(ShipId.New(), 10).Error!.Code);
         Assert.Equal("Fleet.ShipNotFound", fleet.ApplyDamageToShip(ShipId.New(), 5, 5).Error!.Code);
@@ -93,20 +101,30 @@ public sealed class FleetAndCompositionTests
         Assert.Equal(0, fleet.AliveShipCount);
         Assert.True(fleet.IsDestroyed);
         Assert.Empty(fleet.GetAliveShips());
-        FleetDestroyedEvent destroyedEvent = Assert.Single(fleet.DomainEvents.OfType<FleetDestroyedEvent>());
+
+        IReadOnlyList<IDomainEvent> snapshot = fleet.DomainEvents;
+        FleetDestroyedEvent destroyedEvent = Assert.Single(snapshot.OfType<FleetDestroyedEvent>());
         Assert.Equal(fleetId, destroyedEvent.FleetId);
         Assert.Equal(playerId, destroyedEvent.PlayerId);
 
-        // Calling EvaluateStatus again must not emit duplicate event
+        // Calling EvaluateStatus again (before or after ClearDomainEvents) must not emit duplicate event
         Assert.False(fleet.EvaluateStatus());
-        Assert.Single(fleet.DomainEvents);
-
         fleet.ClearDomainEvents();
         Assert.Empty(fleet.DomainEvents);
+        Assert.Single(snapshot);
+        Assert.False(fleet.EvaluateStatus());
+        Assert.Empty(fleet.DomainEvents);
+
+        // Direct ship destruction followed by EvaluateStatus must emit FleetDestroyedEvent once
+        SpaceShip soloShip = SpaceShip.Create(ShipId.New(), fleetId, shipClass, Vector2D.Zero, heading, clock).Value;
+        FleetAggregate soloFleet = FleetAggregate.Create(fleetId, playerId, [soloShip], clock).Value;
+        Assert.True(soloShip.ApplyDamage(60).IsSuccess);
+        Assert.True(soloFleet.EvaluateStatus());
+        Assert.Single(soloFleet.DomainEvents.OfType<FleetDestroyedEvent>());
     }
 
     [Fact]
-    public void FleetCompositionBuilder_ValidComposition_ShouldBuildAndInstantiateFleet()
+    public void FleetCompositionBuilder_ValidComposition_ShouldBuildBeImmutableAndIsolateFutureMutations()
     {
         FixedTimeProvider clock = new(BaseTimestamp);
         SectorBounds bounds = SectorBounds.CreateFromSize(100.0, 100.0).Value;
@@ -120,6 +138,7 @@ public sealed class FleetAndCompositionTests
 
         // Verify Builder interface omits Build/GetResult (PRAC05 / LEC07 LSP rule)
         Assert.Null(typeof(IFleetCompositionBuilder).GetMethod("Build"));
+        Assert.Null(typeof(IFleetCompositionBuilder).GetMethod("GetResult"));
 
         FleetCompositionBuilder builder = new();
         Assert.IsAssignableFrom<IFleetCompositionBuilder>(builder);
@@ -139,6 +158,20 @@ public sealed class FleetAndCompositionTests
         Assert.Equal(playerId, composition.PlayerId);
         Assert.Equal(bounds, composition.SectorBounds);
         Assert.Equal([idA, idB], composition.Placements.Select(static p => p.ShipId).ToArray());
+        Assert.Throws<NotSupportedException>(() => ((IList<ShipPlacement>)composition.Placements).Clear());
+
+        // Further builder calls must not mutate already built FleetComposition
+        _ = builder.AddShip(ShipId.New(), shipClass, Vector2D.Create(80.0, 80.0).Value, heading);
+        Assert.Equal(2, composition.Placements.Count);
+
+        // ShipPlacement JSON round-trip check
+        ShipPlacement placement = composition.Placements[0];
+        ShipPlacement? restoredPlacement = JsonSerializer.Deserialize<ShipPlacement>(JsonSerializer.Serialize(placement));
+        Assert.NotNull(restoredPlacement);
+        Assert.Equal(placement.ShipId, restoredPlacement.ShipId);
+        Assert.Equal(placement.ShipClass.Id, restoredPlacement.ShipClass.Id);
+        Assert.Equal(placement.Position, restoredPlacement.Position);
+        Assert.Equal(placement.Heading, restoredPlacement.Heading);
 
         Assert.Throws<ArgumentNullException>(() => composition.CreateFleet(null!));
 
@@ -215,10 +248,27 @@ public sealed class FleetAndCompositionTests
             .AddShip(ShipId.New(), published, Vector2D.Create(20, 20).Value, heading)
             .AddShip(ShipId.New(), published, Vector2D.Create(29, 20).Value, heading);
         Assert.Equal("FleetComposition.OverlappingShips", overlapping.Build().Error!.Code);
+
+        // Extreme-scale hitbox overlap must not suffer squared-distance overflow (2e154) or underflow (1e-170)
+        SectorBounds hugeBounds = SectorBounds.Create(-1e160, 1e160, -1e160, 1e160).Value;
+        ShipClass hugeClass = CreatePublishedShipClass(hitboxRadius: 2e154);
+        FleetCompositionBuilder hugeOverlap = new();
+        hugeOverlap.ForFleet(fleetId, playerId).WithinBounds(hugeBounds)
+            .AddShip(ShipId.New(), hugeClass, Vector2D.Zero, heading)
+            .AddShip(ShipId.New(), hugeClass, Vector2D.Create(1.5e154, 0.0).Value, heading);
+        Assert.Equal("FleetComposition.OverlappingShips", hugeOverlap.Build().Error!.Code);
+
+        SectorBounds tinyBounds = SectorBounds.Create(-1.0, 1.0, -1.0, 1.0).Value;
+        ShipClass tinyClass = CreatePublishedShipClass(hitboxRadius: 1e-170);
+        FleetCompositionBuilder tinyOverlap = new();
+        tinyOverlap.ForFleet(fleetId, playerId).WithinBounds(tinyBounds)
+            .AddShip(ShipId.New(), tinyClass, Vector2D.Zero, heading)
+            .AddShip(ShipId.New(), tinyClass, Vector2D.Create(5e-171, 0.0).Value, heading);
+        Assert.Equal("FleetComposition.OverlappingShips", tinyOverlap.Build().Error!.Code);
     }
 
     [Fact]
-    public void FleetComposition_ValidateArenaReadiness_ShouldDetectCrossFleetViolations()
+    public void FleetComposition_ValidateArenaReadiness_ShouldDetectCrossFleetViolationsAndAllowTouching()
     {
         SectorBounds boundsA = SectorBounds.CreateFromSize(100.0, 100.0).Value;
         SectorBounds boundsB = SectorBounds.CreateFromSize(200.0, 200.0).Value;
@@ -233,12 +283,13 @@ public sealed class FleetAndCompositionTests
         ShipId ship2Id = ShipId.New();
 
         FleetComposition first = BuildSingle(fleet1Id, player1Id, boundsA, ship1Id, shipClass, Vector2D.Create(20, 20).Value, heading);
-        FleetComposition validSecond = BuildSingle(fleet2Id, player2Id, boundsA, ship2Id, shipClass, Vector2D.Create(80, 80).Value, heading);
+        FleetComposition touchingSecond = BuildSingle(fleet2Id, player2Id, boundsA, ship2Id, shipClass, Vector2D.Create(30, 20).Value, heading);
 
-        Assert.Throws<ArgumentNullException>(() => FleetComposition.ValidateArenaReadiness(null!, validSecond));
+        Assert.Throws<ArgumentNullException>(() => FleetComposition.ValidateArenaReadiness(null!, touchingSecond));
         Assert.Throws<ArgumentNullException>(() => FleetComposition.ValidateArenaReadiness(first, null!));
 
-        Assert.True(FleetComposition.ValidateArenaReadiness(first, validSecond).IsSuccess);
+        // Exact touching distance (10.0 == 5.0 + 5.0) across fleets is valid
+        Assert.True(FleetComposition.ValidateArenaReadiness(first, touchingSecond).IsSuccess);
 
         FleetComposition diffBounds = BuildSingle(fleet2Id, player2Id, boundsB, ship2Id, shipClass, Vector2D.Create(80, 80).Value, heading);
         Assert.Equal("FleetComposition.MismatchedBounds", FleetComposition.ValidateArenaReadiness(first, diffBounds).Error!.Code);

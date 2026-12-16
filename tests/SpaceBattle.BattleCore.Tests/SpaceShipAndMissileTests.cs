@@ -1,7 +1,9 @@
+using System.Text.Json;
 using SpaceBattle.BattleCore.Abstractions;
 using SpaceBattle.BattleCore.Catalogs;
 using SpaceBattle.BattleCore.Entities;
 using SpaceBattle.BattleCore.Primitives;
+using SpaceBattle.Contracts.Events;
 using SpaceBattle.Contracts.Identifiers;
 using SpaceBattle.Contracts.Results;
 
@@ -10,6 +12,7 @@ namespace SpaceBattle.BattleCore.Tests;
 public sealed class SpaceShipAndMissileTests
 {
     private static readonly DateTimeOffset BaseTimestamp = new(2026, 12, 4, 12, 0, 0, TimeSpan.FromHours(3));
+    private static readonly DateTimeOffset BaseUtcTimestamp = new(2026, 12, 4, 9, 0, 0, TimeSpan.Zero);
 
     private static ShipClass CreatePublishedShipClass(int maxHull = 100, int maxShield = 50, double speed = 4.0)
     {
@@ -56,7 +59,7 @@ public sealed class SpaceShipAndMissileTests
     }
 
     [Fact]
-    public void SpaceShip_MoveRotateLaunchAndTelemetry_ShouldUpdateStateAndEmitEvents()
+    public void SpaceShip_MoveRotateLaunchAndTelemetry_ShouldUpdateStateAndEmitImmutableEventSnapshots()
     {
         FixedTimeProvider clock = new(BaseTimestamp);
         ShipId shipId = ShipId.New();
@@ -85,6 +88,11 @@ public sealed class SpaceShipAndMissileTests
         Assert.True(ship.MoveStraight().IsSuccess);
         Assert.Equal(Vector2D.Create(10.0, 5.0).Value, ship.Position);
 
+        // Full 360-degree CW rotation returns exact velocity with O(1) error.
+        Assert.True(ship.Rotate(RotationDirection.Clockwise, 8).IsSuccess);
+        Assert.Equal(2, ship.Heading.Direction);
+        Assert.Equal(Vector2D.Create(0.0, 5.0).Value, ship.Velocity);
+
         Assert.Equal("DiscreteAngle.InvalidSteps", ship.Rotate(RotationDirection.Clockwise, 0).Error!.Code);
 
         MissileId missileId = MissileId.New();
@@ -110,19 +118,35 @@ public sealed class SpaceShipAndMissileTests
         Assert.Equal(ship.Hull, telemetry.Hull);
         Assert.Equal(ShipStatus.Alive, telemetry.Status);
 
-        Assert.Equal(5, ship.DomainEvents.Count);
-        Assert.IsType<ShipMovedEvent>(ship.DomainEvents[0]);
-        Assert.IsType<ShipMovedEvent>(ship.DomainEvents[1]);
-        Assert.IsType<ShipRotatedEvent>(ship.DomainEvents[2]);
-        Assert.IsType<ShipMovedEvent>(ship.DomainEvents[3]);
-        Assert.IsType<MissileLaunchedEvent>(ship.DomainEvents[4]);
+        string shipJson = JsonSerializer.Serialize(ship);
+        Assert.DoesNotContain("DomainEvents", shipJson, StringComparison.Ordinal);
+        Assert.DoesNotContain("\"Velocity\"", shipJson, StringComparison.Ordinal);
+        Assert.DoesNotContain("\"IsAlive\"", shipJson, StringComparison.Ordinal);
+
+        IReadOnlyList<IDomainEvent> snapshot = ship.DomainEvents;
+        Assert.Equal(6, snapshot.Count);
+        ShipMovedEvent move0 = Assert.IsType<ShipMovedEvent>(snapshot[0]);
+        Assert.Equal(Vector2D.Zero, move0.PreviousPosition);
+        Assert.Equal(Vector2D.Create(5.0, 0.0).Value, move0.CurrentPosition);
+        Assert.Equal(BaseUtcTimestamp, move0.OccurredAtUtc);
+        Assert.IsType<ShipMovedEvent>(snapshot[1]);
+        ShipRotatedEvent rot0 = Assert.IsType<ShipRotatedEvent>(snapshot[2]);
+        Assert.Equal(RotationDirection.CounterClockwise, rot0.Direction);
+        Assert.Equal(2, rot0.Steps);
+        Assert.IsType<ShipMovedEvent>(snapshot[3]);
+        ShipRotatedEvent rot1 = Assert.IsType<ShipRotatedEvent>(snapshot[4]);
+        Assert.Equal(RotationDirection.Clockwise, rot1.Direction);
+        Assert.Equal(8, rot1.Steps);
+        MissileLaunchedEvent launched = Assert.IsType<MissileLaunchedEvent>(snapshot[5]);
+        Assert.Equal(missileId, launched.MissileId);
 
         ship.ClearDomainEvents();
         Assert.Empty(ship.DomainEvents);
+        Assert.Equal(6, snapshot.Count);
     }
 
     [Fact]
-    public void SpaceShip_DamageAndDestruction_ShouldBlockSubsequentActions()
+    public void SpaceShip_DamageAndDestruction_ShouldSkipZeroEffectiveDamageAndBlockSubsequentActions()
     {
         FixedTimeProvider clock = new(BaseTimestamp);
         ShipClass shipClass = CreatePublishedShipClass(maxHull: 100, maxShield: 40);
@@ -139,32 +163,53 @@ public sealed class SpaceShipAndMissileTests
         Assert.Equal("SpaceShip.InvalidDamage", ship.ApplyDamage(-1, 5).Error!.Code);
         Assert.Equal("SpaceShip.InvalidDamage", ship.ApplyDamage(5, -1).Error!.Code);
 
+        // Zero damage must succeed without emitting a bogus ShipDamagedEvent(0, 0).
+        Assert.True(ship.ApplyDamage(0).IsSuccess);
+        Assert.True(ship.ApplyDamage(0, 0).IsSuccess);
+        Assert.Empty(ship.DomainEvents);
+
         // Shield absorbs 30 of 40, hull untouched
         Assert.True(ship.ApplyDamage(30).IsSuccess);
         Assert.Equal(10, ship.Shield.Current);
         Assert.Equal(100, ship.Hull.Current);
         Assert.True(ship.IsAlive);
 
-        // Explicit split damage (e.g. from external IDamageModel): 5 to shield, 20 directly to hull
-        Assert.True(ship.ApplyDamage(5, 20).IsSuccess);
-        Assert.Equal(5, ship.Shield.Current);
+        // Explicit split damage: 50 to shield (only 10 absorbed, no overflow into hull!), 20 directly to hull
+        Assert.True(ship.ApplyDamage(50, 20).IsSuccess);
+        Assert.Equal(0, ship.Shield.Current);
         Assert.Equal(80, ship.Hull.Current);
         Assert.True(ship.IsAlive);
 
-        // Raw damage 100: shield absorbs remaining 5, 95 overflows to hull -> hull reaches 0 -> Destroyed
+        // Shield-only damage on depleted shield has zero effective damage -> no event
+        int countBeforeNoOp = ship.DomainEvents.Count;
+        Assert.True(ship.ApplyDamage(25, 0).IsSuccess);
+        Assert.Equal(countBeforeNoOp, ship.DomainEvents.Count);
+
+        // Direct hull-only damage with depleted shield (shieldAbsorbed == 0, hullAbsorbed > 0)
+        Assert.True(ship.ApplyDamage(0, 10).IsSuccess);
+        Assert.Equal(70, ship.Hull.Current);
+
+        // Raw damage 100: shield is 0, 70 absorbed by hull -> Destroyed
         Assert.True(ship.ApplyDamage(100).IsSuccess);
         Assert.Equal(0, ship.Shield.Current);
         Assert.Equal(0, ship.Hull.Current);
         Assert.Equal(ShipStatus.Destroyed, ship.Status);
         Assert.False(ship.IsAlive);
 
-        Assert.Contains(ship.DomainEvents, static e => e is ShipDestroyedEvent);
+        IReadOnlyList<IDomainEvent> events = ship.DomainEvents;
+        ShipDamagedEvent finalHit = Assert.IsType<ShipDamagedEvent>(events[^2]);
+        ShipDestroyedEvent destroyedEvent = Assert.IsType<ShipDestroyedEvent>(events[^1]);
+        Assert.Equal(0, finalHit.ShieldDamage);
+        Assert.Equal(70, finalHit.HullDamage);
+        Assert.Equal(finalHit.OccurredAtUtc, destroyedEvent.OccurredAtUtc);
+        Assert.Equal(ship.Position, destroyedEvent.Position);
 
-        // Destroyed ship cannot move, rotate, launch missiles, or take further damage
+        // Destroyed ship cannot move (directly or via IMovable), rotate, launch missiles, or take further damage
         Vector2D positionAtDeath = ship.Position;
         DiscreteAngle headingAtDeath = ship.Heading;
 
         Assert.Equal("SpaceShip.Destroyed", ship.MoveStraight().Error!.Code);
+        Assert.Equal("SpaceShip.Destroyed", ((IMovable)ship).Move().Error!.Code);
         Assert.Equal("SpaceShip.Destroyed", ship.Rotate(RotationDirection.Clockwise).Error!.Code);
         Assert.Equal("SpaceShip.Destroyed", ship.LaunchMissile(MissileId.New(), weapon).Error!.Code);
         Assert.Equal("SpaceShip.AlreadyDestroyed", ship.ApplyDamage(10).Error!.Code);
@@ -198,16 +243,17 @@ public sealed class SpaceShipAndMissileTests
         Assert.IsAssignableFrom<IMovable>(missile);
         Assert.False(typeof(IRotatable).IsAssignableFrom(typeof(MissileEntity)));
 
-        SectorBounds bounds = SectorBounds.CreateFromSize(25.0, 25.0).Value;
+        SectorBounds bounds = SectorBounds.CreateFromSize(20.0, 20.0).Value;
         Assert.Equal("Missile.InvalidSectorBounds", missile.Advance(default).Error!.Code);
 
         IMovable movable = missile;
         Assert.True(movable.Move().IsSuccess); // x = 10
         Assert.True(missile.IsActive);
 
-        Assert.True(missile.Advance(bounds).IsSuccess); // x = 20 (inside)
+        Assert.True(missile.Advance(bounds).IsSuccess); // x = 20 (exact boundary -> still active)
         Assert.True(missile.IsActive);
 
+        clock.Advance(TimeSpan.FromSeconds(1));
         Assert.True(missile.Advance(bounds).IsSuccess); // x = 30 (outside -> deactivated)
         Assert.False(missile.IsActive);
         Assert.Equal(MissileDeactivationReason.OutOfBounds, missile.DeactivationReason);
@@ -225,10 +271,19 @@ public sealed class SpaceShipAndMissileTests
         Assert.Equal(Vector2D.Create(10.0, 0.0).Value, telemetry.Velocity);
         Assert.False(telemetry.IsActive);
 
-        Assert.Equal(4, missile.DomainEvents.Count);
-        Assert.IsType<MissileDeactivatedEvent>(missile.DomainEvents[^1]);
+        string missileJson = JsonSerializer.Serialize(missile);
+        Assert.DoesNotContain("DomainEvents", missileJson, StringComparison.Ordinal);
+
+        IReadOnlyList<IDomainEvent> snapshot = missile.DomainEvents;
+        Assert.Equal(4, snapshot.Count);
+        MissileMovedEvent lastMove = Assert.IsType<MissileMovedEvent>(snapshot[^2]);
+        MissileDeactivatedEvent deactivatedEvent = Assert.IsType<MissileDeactivatedEvent>(snapshot[^1]);
+        Assert.Equal(lastMove.OccurredAtUtc, deactivatedEvent.OccurredAtUtc);
+        Assert.Equal(BaseUtcTimestamp.AddSeconds(1), deactivatedEvent.OccurredAtUtc);
+
         missile.ClearDomainEvents();
         Assert.Empty(missile.DomainEvents);
+        Assert.Equal(4, snapshot.Count);
 
         // HitTarget and invalid deactivation reason branches
         MissileEntity secondMissile = MissileEntity.Create(MissileId.New(), fleetId, shipId, published, Vector2D.Zero, east, clock).Value;
@@ -238,7 +293,7 @@ public sealed class SpaceShipAndMissileTests
     }
 
     [Fact]
-    public void EntityDomainEvents_ShouldValidateEventIdAndNormalizeUtc()
+    public void EntityDomainEvents_ShouldValidateArgumentsNormalizeUtcAndRoundTripJson()
     {
         Guid eventId = Guid.NewGuid();
         ShipId shipId = ShipId.New();
@@ -251,11 +306,12 @@ public sealed class SpaceShipAndMissileTests
         HitPoints hp = HitPoints.Full(10).Value;
 
         ShipMovedEvent moved = new(eventId, BaseTimestamp, shipId, fleetId, Vector2D.Zero, Vector2D.UnitX);
-        Assert.Equal(TimeSpan.Zero, moved.OccurredAtUtc.Offset);
+        Assert.Equal(BaseUtcTimestamp, moved.OccurredAtUtc);
         Assert.Equal(shipId, moved.ShipId);
         Assert.Equal(fleetId, moved.FleetId);
         Assert.Equal(Vector2D.Zero, moved.PreviousPosition);
         Assert.Equal(Vector2D.UnitX, moved.CurrentPosition);
+        Assert.Equal(moved, JsonSerializer.Deserialize<ShipMovedEvent>(JsonSerializer.Serialize(moved)));
 
         ShipRotatedEvent rotated = new(eventId, BaseTimestamp, shipId, fleetId, angle0, angle1, RotationDirection.CounterClockwise, 1);
         Assert.Equal(angle0, rotated.PreviousHeading);
@@ -264,6 +320,7 @@ public sealed class SpaceShipAndMissileTests
         Assert.Equal(1, rotated.Steps);
         Assert.Equal(shipId, rotated.ShipId);
         Assert.Equal(fleetId, rotated.FleetId);
+        Assert.Equal(rotated, JsonSerializer.Deserialize<ShipRotatedEvent>(JsonSerializer.Serialize(rotated)));
 
         ShipDamagedEvent damaged = new(eventId, BaseTimestamp, shipId, fleetId, 5, 3, hp, hp);
         Assert.Equal(5, damaged.ShieldDamage);
@@ -272,11 +329,13 @@ public sealed class SpaceShipAndMissileTests
         Assert.Equal(hp, damaged.RemainingHull);
         Assert.Equal(shipId, damaged.ShipId);
         Assert.Equal(fleetId, damaged.FleetId);
+        Assert.Equal(damaged, JsonSerializer.Deserialize<ShipDamagedEvent>(JsonSerializer.Serialize(damaged)));
 
         ShipDestroyedEvent destroyed = new(eventId, BaseTimestamp, shipId, fleetId, Vector2D.UnitY);
         Assert.Equal(Vector2D.UnitY, destroyed.Position);
         Assert.Equal(shipId, destroyed.ShipId);
         Assert.Equal(fleetId, destroyed.FleetId);
+        Assert.Equal(destroyed, JsonSerializer.Deserialize<ShipDestroyedEvent>(JsonSerializer.Serialize(destroyed)));
 
         MissileLaunchedEvent launched = new(eventId, BaseTimestamp, missileId, fleetId, shipId, weaponId, Vector2D.Zero, Vector2D.UnitX);
         Assert.Equal(missileId, launched.MissileId);
@@ -285,24 +344,28 @@ public sealed class SpaceShipAndMissileTests
         Assert.Equal(weaponId, launched.WeaponTypeId);
         Assert.Equal(Vector2D.Zero, launched.Position);
         Assert.Equal(Vector2D.UnitX, launched.Velocity);
+        Assert.Equal(launched, JsonSerializer.Deserialize<MissileLaunchedEvent>(JsonSerializer.Serialize(launched)));
 
         MissileMovedEvent missileMoved = new(eventId, BaseTimestamp, missileId, fleetId, Vector2D.Zero, Vector2D.UnitX);
         Assert.Equal(missileId, missileMoved.MissileId);
         Assert.Equal(fleetId, missileMoved.OwnerFleetId);
         Assert.Equal(Vector2D.Zero, missileMoved.PreviousPosition);
         Assert.Equal(Vector2D.UnitX, missileMoved.CurrentPosition);
+        Assert.Equal(missileMoved, JsonSerializer.Deserialize<MissileMovedEvent>(JsonSerializer.Serialize(missileMoved)));
 
         MissileDeactivatedEvent deactivated = new(eventId, BaseTimestamp, missileId, fleetId, MissileDeactivationReason.HitTarget, Vector2D.UnitX);
         Assert.Equal(missileId, deactivated.MissileId);
         Assert.Equal(fleetId, deactivated.OwnerFleetId);
         Assert.Equal(MissileDeactivationReason.HitTarget, deactivated.Reason);
         Assert.Equal(Vector2D.UnitX, deactivated.Position);
+        Assert.Equal(deactivated, JsonSerializer.Deserialize<MissileDeactivatedEvent>(JsonSerializer.Serialize(deactivated)));
 
         FleetDestroyedEvent fleetDestroyed = new(eventId, BaseTimestamp, fleetId, playerId);
         Assert.Equal(fleetId, fleetDestroyed.FleetId);
         Assert.Equal(playerId, fleetDestroyed.PlayerId);
+        Assert.Equal(fleetDestroyed, JsonSerializer.Deserialize<FleetDestroyedEvent>(JsonSerializer.Serialize(fleetDestroyed)));
 
-        Contracts.Events.IDomainEvent[] allEvents =
+        IDomainEvent[] allEvents =
         [
             moved,
             rotated,
@@ -314,19 +377,35 @@ public sealed class SpaceShipAndMissileTests
             fleetDestroyed,
         ];
 
-        foreach (Contracts.Events.IDomainEvent domainEvent in allEvents)
+        foreach (IDomainEvent domainEvent in allEvents)
         {
             Assert.Equal(eventId, domainEvent.EventId);
-            Assert.Equal(TimeSpan.Zero, domainEvent.OccurredAtUtc.Offset);
+            Assert.Equal(BaseUtcTimestamp, domainEvent.OccurredAtUtc);
         }
 
         Assert.Throws<ArgumentException>(() => new ShipMovedEvent(Guid.Empty, BaseTimestamp, shipId, fleetId, Vector2D.Zero, Vector2D.UnitX));
+        Assert.Throws<ArgumentException>(() => new ShipMovedEvent(eventId, default, shipId, fleetId, Vector2D.Zero, Vector2D.UnitX));
+
         Assert.Throws<ArgumentException>(() => new ShipRotatedEvent(Guid.Empty, BaseTimestamp, shipId, fleetId, angle0, angle1, RotationDirection.Clockwise, 1));
+        Assert.Throws<ArgumentException>(() => new ShipRotatedEvent(eventId, default, shipId, fleetId, angle0, angle1, RotationDirection.Clockwise, 1));
+
         Assert.Throws<ArgumentException>(() => new ShipDamagedEvent(Guid.Empty, BaseTimestamp, shipId, fleetId, 0, 0, hp, hp));
+        Assert.Throws<ArgumentException>(() => new ShipDamagedEvent(eventId, default, shipId, fleetId, 0, 0, hp, hp));
+
         Assert.Throws<ArgumentException>(() => new ShipDestroyedEvent(Guid.Empty, BaseTimestamp, shipId, fleetId, Vector2D.Zero));
+        Assert.Throws<ArgumentException>(() => new ShipDestroyedEvent(eventId, default, shipId, fleetId, Vector2D.Zero));
+
         Assert.Throws<ArgumentException>(() => new MissileLaunchedEvent(Guid.Empty, BaseTimestamp, missileId, fleetId, shipId, weaponId, Vector2D.Zero, Vector2D.UnitX));
+        Assert.Throws<ArgumentException>(() => new MissileLaunchedEvent(eventId, default, missileId, fleetId, shipId, weaponId, Vector2D.Zero, Vector2D.UnitX));
+
         Assert.Throws<ArgumentException>(() => new MissileMovedEvent(Guid.Empty, BaseTimestamp, missileId, fleetId, Vector2D.Zero, Vector2D.UnitX));
+        Assert.Throws<ArgumentException>(() => new MissileMovedEvent(eventId, default, missileId, fleetId, Vector2D.Zero, Vector2D.UnitX));
+
         Assert.Throws<ArgumentException>(() => new MissileDeactivatedEvent(Guid.Empty, BaseTimestamp, missileId, fleetId, MissileDeactivationReason.HitTarget, Vector2D.Zero));
+        Assert.Throws<ArgumentException>(() => new MissileDeactivatedEvent(eventId, default, missileId, fleetId, MissileDeactivationReason.HitTarget, Vector2D.Zero));
+        Assert.Throws<ArgumentOutOfRangeException>(() => new MissileDeactivatedEvent(eventId, BaseTimestamp, missileId, fleetId, default, Vector2D.Zero));
+
         Assert.Throws<ArgumentException>(() => new FleetDestroyedEvent(Guid.Empty, BaseTimestamp, fleetId, playerId));
+        Assert.Throws<ArgumentException>(() => new FleetDestroyedEvent(eventId, default, fleetId, playerId));
     }
 }

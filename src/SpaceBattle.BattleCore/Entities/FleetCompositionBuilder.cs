@@ -111,10 +111,7 @@ public sealed class FleetCompositionBuilder : IFleetCompositionBuilder
             for (int j = 0; j < i; j++)
             {
                 ShipPlacement previous = _placements[j];
-                double minSeparation = current.ShipClass.HitboxRadius + previous.ShipClass.HitboxRadius;
-                double distanceSquared = current.Position.DistanceSquaredTo(previous.Position);
-
-                if (distanceSquared < minSeparation * minSeparation)
+                if (FleetComposition.AreHitboxesOverlapping(current, previous))
                 {
                     return DomainResult.Failure<FleetComposition>(
                         "FleetComposition.OverlappingShips",

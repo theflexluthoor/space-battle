@@ -22,6 +22,16 @@ public sealed record MissileDeactivatedEvent : IDomainEvent
             throw new ArgumentException("EventId cannot be empty.", nameof(eventId));
         }
 
+        if (occurredAtUtc == default)
+        {
+            throw new ArgumentException("OccurredAtUtc cannot be default.", nameof(occurredAtUtc));
+        }
+
+        if (!Enum.IsDefined(reason))
+        {
+            throw new ArgumentOutOfRangeException(nameof(reason), reason, "MissileDeactivationReason must be a defined value.");
+        }
+
         EventId = eventId;
         OccurredAtUtc = occurredAtUtc.ToUniversalTime();
         MissileId = missileId;

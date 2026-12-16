@@ -1,3 +1,5 @@
+using System.Text.Json.Serialization;
+
 using SpaceBattle.Contracts.Results;
 
 namespace SpaceBattle.BattleCore.Primitives;
@@ -5,6 +7,7 @@ namespace SpaceBattle.BattleCore.Primitives;
 /// <summary>
 /// Immutable axis-aligned rectangular boundaries of a battle sector.
 /// </summary>
+[JsonConverter(typeof(SectorBoundsJsonConverter))]
 public readonly record struct SectorBounds
 {
     private SectorBounds(double minX, double maxX, double minY, double maxY)
@@ -23,10 +26,13 @@ public readonly record struct SectorBounds
 
     public double MaxY { get; }
 
+    [JsonIgnore]
     public double Width => MaxX - MinX;
 
+    [JsonIgnore]
     public double Height => MaxY - MinY;
 
+    [JsonIgnore]
     public bool IsInitialized => MaxX > MinX && MaxY > MinY;
 
     public static DomainResult<SectorBounds> Create(double minX, double maxX, double minY, double maxY)
@@ -52,7 +58,18 @@ public readonly record struct SectorBounds
                 "MinY must be strictly less than MaxY.");
         }
 
-        return DomainResult.Success(new SectorBounds(minX, maxX, minY, maxY));
+        if (!double.IsFinite(maxX - minX) || !double.IsFinite(maxY - minY))
+        {
+            return DomainResult.Failure<SectorBounds>(
+                "SectorBounds.RangeOverflow",
+                "Sector width and height must be finite numbers.");
+        }
+
+        return DomainResult.Success(new SectorBounds(
+            NormalizeZero(minX),
+            NormalizeZero(maxX),
+            NormalizeZero(minY),
+            NormalizeZero(maxY)));
     }
 
     public static DomainResult<SectorBounds> CreateFromSize(double width, double height)
@@ -76,9 +93,14 @@ public readonly record struct SectorBounds
             return false;
         }
 
-        return center.X - radius >= MinX
-            && center.X + radius <= MaxX
-            && center.Y - radius >= MinY
-            && center.Y + radius <= MaxY;
+        return radius <= center.X - MinX
+            && radius <= MaxX - center.X
+            && radius <= center.Y - MinY
+            && radius <= MaxY - center.Y;
+    }
+
+    private static double NormalizeZero(double value)
+    {
+        return value == 0.0 ? 0.0 : value;
     }
 }

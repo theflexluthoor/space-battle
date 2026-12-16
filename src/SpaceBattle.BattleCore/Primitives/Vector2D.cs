@@ -1,4 +1,5 @@
 using System.Globalization;
+using System.Text.Json.Serialization;
 
 using SpaceBattle.Contracts.Results;
 
@@ -7,6 +8,7 @@ namespace SpaceBattle.BattleCore.Primitives;
 /// <summary>
 /// Immutable 2D Cartesian vector used for positions, displacements, and velocities.
 /// </summary>
+[JsonConverter(typeof(Vector2DJsonConverter))]
 public readonly record struct Vector2D
 {
     public static readonly Vector2D Zero = new(0.0, 0.0);
@@ -25,9 +27,11 @@ public readonly record struct Vector2D
 
     public double Y { get; }
 
+    [JsonIgnore]
     public double LengthSquared => (X * X) + (Y * Y);
 
-    public double Length => System.Math.Sqrt(LengthSquared);
+    [JsonIgnore]
+    public double Length => double.Hypot(X, Y);
 
     public static DomainResult<Vector2D> Create(double x, double y)
     {
@@ -46,12 +50,12 @@ public readonly record struct Vector2D
 
     public Vector2D Add(Vector2D other)
     {
-        return new Vector2D(NormalizeZero(X + other.X), NormalizeZero(Y + other.Y));
+        return CreateFiniteOrThrow(X + other.X, Y + other.Y);
     }
 
     public Vector2D Subtract(Vector2D other)
     {
-        return new Vector2D(NormalizeZero(X - other.X), NormalizeZero(Y - other.Y));
+        return CreateFiniteOrThrow(X - other.X, Y - other.Y);
     }
 
     public Vector2D Negate()
@@ -66,12 +70,21 @@ public readonly record struct Vector2D
             return DomainResult.Failure<Vector2D>("Vector2D.InvalidScalar", "Scale factor must be a finite number.");
         }
 
-        return DomainResult.Success(new Vector2D(NormalizeZero(X * scalar), NormalizeZero(Y * scalar)));
+        double x = X * scalar;
+        double y = Y * scalar;
+        if (!double.IsFinite(x) || !double.IsFinite(y))
+        {
+            return DomainResult.Failure<Vector2D>(
+                "Vector2D.Overflow",
+                "Scaled vector coordinates overflow finite double range.");
+        }
+
+        return DomainResult.Success(new Vector2D(NormalizeZero(x), NormalizeZero(y)));
     }
 
     public double Dot(Vector2D other)
     {
-        return (X * other.X) + (Y * other.Y);
+        return NormalizeZero((X * other.X) + (Y * other.Y));
     }
 
     public double DistanceSquaredTo(Vector2D other)
@@ -83,7 +96,7 @@ public readonly record struct Vector2D
 
     public double DistanceTo(Vector2D other)
     {
-        return System.Math.Sqrt(DistanceSquaredTo(other));
+        return double.Hypot(X - other.X, Y - other.Y);
     }
 
     public static Vector2D operator +(Vector2D left, Vector2D right)
@@ -104,6 +117,16 @@ public readonly record struct Vector2D
     public override string ToString()
     {
         return string.Format(CultureInfo.InvariantCulture, "({0}, {1})", X, Y);
+    }
+
+    private static Vector2D CreateFiniteOrThrow(double x, double y)
+    {
+        if (!double.IsFinite(x) || !double.IsFinite(y))
+        {
+            throw new OverflowException("Vector arithmetic overflowed finite double range.");
+        }
+
+        return new Vector2D(NormalizeZero(x), NormalizeZero(y));
     }
 
     private static double NormalizeZero(double value)

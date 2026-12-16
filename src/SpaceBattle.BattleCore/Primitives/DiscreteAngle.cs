@@ -1,4 +1,5 @@
 using System.Globalization;
+using System.Text.Json.Serialization;
 
 using SpaceBattle.Contracts.Results;
 
@@ -8,6 +9,7 @@ namespace SpaceBattle.BattleCore.Primitives;
 /// Immutable discrete heading represented as a rational fraction Direction / DirectionsNumber in Z_N.
 /// Eliminates accumulated floating-point rounding drift across arbitrary rotations.
 /// </summary>
+[JsonConverter(typeof(DiscreteAngleJsonConverter))]
 public readonly record struct DiscreteAngle
 {
     public const int DefaultDirectionsNumber = 8;
@@ -24,12 +26,15 @@ public readonly record struct DiscreteAngle
 
     public int DirectionsNumber { get; }
 
+    [JsonIgnore]
     public bool IsInitialized => DirectionsNumber >= 2;
 
+    [JsonIgnore]
     public double Radians => IsInitialized
         ? (2.0 * System.Math.PI * Direction) / DirectionsNumber
         : throw new InvalidOperationException("DiscreteAngle is not initialized.");
 
+    [JsonIgnore]
     public double Degrees => IsInitialized
         ? (360.0 * Direction) / DirectionsNumber
         : throw new InvalidOperationException("DiscreteAngle is not initialized.");
@@ -50,7 +55,7 @@ public readonly record struct DiscreteAngle
     public DiscreteAngle RotateBySteps(int steps)
     {
         EnsureInitialized();
-        return new DiscreteAngle(Normalize(Direction + steps, DirectionsNumber), DirectionsNumber);
+        return new DiscreteAngle(Normalize((long)Direction + steps, DirectionsNumber), DirectionsNumber);
     }
 
     public DomainResult<DiscreteAngle> Rotate(RotationDirection direction, int steps = 1)
@@ -76,8 +81,8 @@ public readonly record struct DiscreteAngle
                 "Rotation direction must be Clockwise or CounterClockwise.");
         }
 
-        int signedDelta = (int)direction * steps;
-        return DomainResult.Success(new DiscreteAngle(Normalize(Direction + signedDelta, DirectionsNumber), DirectionsNumber));
+        long signedDelta = (long)(int)direction * steps;
+        return DomainResult.Success(new DiscreteAngle(Normalize((long)Direction + signedDelta, DirectionsNumber), DirectionsNumber));
     }
 
     public Vector2D ToUnitVector()
@@ -121,10 +126,10 @@ public readonly record struct DiscreteAngle
         }
     }
 
-    private static int Normalize(int direction, int directionsNumber)
+    private static int Normalize(long direction, int directionsNumber)
     {
-        int remainder = direction % directionsNumber;
-        return remainder < 0 ? remainder + directionsNumber : remainder;
+        long remainder = direction % directionsNumber;
+        return (int)(remainder < 0 ? remainder + directionsNumber : remainder);
     }
 
     private static double SnapNearZero(double value)

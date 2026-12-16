@@ -1,3 +1,5 @@
+using System.Text.Json.Serialization;
+
 using SpaceBattle.Contracts.Results;
 
 namespace SpaceBattle.BattleCore.Primitives;
@@ -5,6 +7,7 @@ namespace SpaceBattle.BattleCore.Primitives;
 /// <summary>
 /// Immutable non-negative health or shield pool enforcing 0 &lt;= Current &lt;= Maximum.
 /// </summary>
+[JsonConverter(typeof(HitPointsJsonConverter))]
 public readonly record struct HitPoints
 {
     private HitPoints(int current, int maximum)
@@ -17,8 +20,10 @@ public readonly record struct HitPoints
 
     public int Maximum { get; }
 
+    [JsonIgnore]
     public bool IsDepleted => Current == 0;
 
+    [JsonIgnore]
     public bool IsFull => Current == Maximum;
 
     public static DomainResult<HitPoints> Create(int current, int maximum)

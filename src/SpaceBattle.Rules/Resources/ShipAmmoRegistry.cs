@@ -68,8 +68,8 @@ public sealed class ShipAmmoRegistry : IShipAmmoRegistry
 
     public IReadOnlyList<ShipAmmoBay> GetAll()
     {
-        return _bays.Values
+        return Array.AsReadOnly(_bays.Values
             .OrderBy(static bay => bay.ShipId)
-            .ToArray();
+            .ToArray());
     }
 }

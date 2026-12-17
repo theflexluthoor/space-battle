@@ -1,3 +1,5 @@
+using System.Diagnostics.CodeAnalysis;
+
 using SpaceBattle.BattleCore.Abstractions;
 using SpaceBattle.BattleCore.Catalogs;
 using SpaceBattle.BattleCore.Commands;
@@ -165,6 +167,15 @@ public sealed class ScopedRuleContainerTests
         Assert.Throws<ArgumentNullException>(() => proxy.SwapTarget(null!));
         Assert.Throws<ArgumentException>(() => proxy.SwapTarget(proxy));
 
+        // Indirect cycle through descendant scope and pre-existing cycle in candidate target
+        DictionaryRuleScope descendant = new("descendant", parent: proxy);
+        Assert.Throws<ArgumentException>(() => proxy.SwapTarget(descendant));
+
+        MutableParentScope cyclicA = new("cyclic-a");
+        MutableParentScope cyclicB = new("cyclic-b") { Parent = cyclicA };
+        cyclicA.Parent = cyclicB;
+        Assert.Throws<ArgumentException>(() => proxy.SwapTarget(cyclicA));
+
         Assert.Throws<ArgumentNullException>(() => new ScopedRuleContainer(null!));
 
         using ScopedRuleContainer container = new(concurrent);
@@ -177,6 +188,11 @@ public sealed class ScopedRuleContainerTests
         Assert.Equal("RuleScope.DependencyNotFound", container.Resolve<int>("Missing").Error!.Code);
         Assert.Equal("RuleScope.TypeMismatch", container.Resolve<string>("IntKey").Error!.Code);
         Assert.Equal("RuleScope.TypeMismatch", container.Resolve<string>("NullKey").Error!.Code);
+
+        // Defensive cycle detection in Resolve against cyclic IRuleScope graphs
+        _ = container.SetCurrentScope(cyclicA);
+        Assert.Equal("RuleScope.CycleDetected", container.Resolve<int>("Missing").Error!.Code);
+        _ = container.SetCurrentScope(concurrent);
 
         MoveShipCommand move = MoveShipCommand.Create(ShipId.New()).Value;
         Assert.Throws<ArgumentNullException>(() => new ScopedBattleCommand(null!, container, dict));
@@ -214,6 +230,19 @@ public sealed class ScopedRuleContainerTests
         public DomainResult LaunchMissile(ShipId shipId, WeaponTypeId weaponTypeId)
         {
             return DomainResult.Success();
+        }
+    }
+
+    private sealed class MutableParentScope(string name) : IRuleScope
+    {
+        public string Name { get; } = name;
+
+        public IRuleScope? Parent { get; set; }
+
+        public bool TryGetFactory(string key, [NotNullWhen(true)] out Func<object?[], object>? factory)
+        {
+            factory = null;
+            return false;
         }
     }
 }

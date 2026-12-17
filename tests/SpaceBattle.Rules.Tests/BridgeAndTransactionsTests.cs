@@ -1,3 +1,6 @@
+using System.Text.Json;
+using System.Text.Json.Serialization;
+
 using SpaceBattle.BattleCore.Abstractions;
 using SpaceBattle.BattleCore.Catalogs;
 using SpaceBattle.BattleCore.Commands;
@@ -34,10 +37,16 @@ public sealed class BridgeAndTransactionsTests
         Assert.True(bridge.Execute(context).IsSuccess);
         Assert.Equal(["Move"], context.Log);
 
-        // Transparently swap inner command (Bridge pattern)
+        // Transparently swap inner command (Bridge pattern) + cyclic reference protection
         Assert.Equal("BridgeCommand.NullCommand", bridge.ReplaceWith(null!).Error!.Code);
         Assert.Equal("BridgeCommand.MismatchedShipId", bridge.ReplaceWith(otherMove).Error!.Code);
-        Assert.True(bridge.ReplaceWith(rotate).IsSuccess);
+        Assert.Equal("BridgeCommand.CyclicReference", bridge.ReplaceWith(bridge).Error!.Code);
+
+        BridgeBattleCommand outerBridge = BridgeBattleCommand.Create(bridge).Value;
+        Assert.Equal("BridgeCommand.CyclicReference", bridge.ReplaceWith(outerBridge).Error!.Code);
+
+        BridgeBattleCommand chainBridge = BridgeBattleCommand.Create(rotate).Value;
+        Assert.True(bridge.ReplaceWith(chainBridge).IsSuccess);
         Assert.Equal(RotateShipCommand.CanonicalType, bridge.CommandType);
         Assert.True(bridge.Execute(context).IsSuccess);
         Assert.Equal(["Move", "Rotate"], context.Log);
@@ -86,6 +95,15 @@ public sealed class BridgeAndTransactionsTests
         Assert.True(fuel < highAmmo);
         Assert.False(highAmmo < fuel);
         Assert.False(ammo > fuel);
+
+        // JSON round-trip including WhenWritingDefault and invalid payload guards
+        JsonSerializerOptions options = new() { DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingDefault };
+        Assert.Equal(ammo, JsonSerializer.Deserialize<RuleStateKey>(JsonSerializer.Serialize(ammo, options), options));
+        Assert.Throws<JsonException>(() => JsonSerializer.Serialize(default(RuleStateKey), options));
+        Assert.Throws<JsonException>(() => JsonSerializer.Deserialize<RuleStateKey>(
+            $"{{\"ShipId\":\"{lowShip}\",\"PropertyName\":null}}", options));
+        Assert.Throws<JsonException>(() => JsonSerializer.Deserialize<RuleStateKey>(
+            $"{{\"ShipId\":\"{lowShip}\",\"PropertyName\":\"   \"}}", options));
     }
 
     [Fact]

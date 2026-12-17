@@ -1,3 +1,7 @@
+using System.Collections.ObjectModel;
+using System.Text.Json;
+using System.Text.Json.Serialization;
+
 using SpaceBattle.BattleCore.Abstractions;
 using SpaceBattle.BattleCore.Catalogs;
 using SpaceBattle.BattleCore.Commands;
@@ -527,6 +531,168 @@ public sealed class ResourceInterceptorsTests
         Assert.Equal(2, coreTick3.RadarSnapshot.Fleets[0].Ships[0].Heading.Direction);
         Assert.Single(coreTick5.TickEvents.OfType<MissileLaunchedEvent>());
         Assert.DoesNotContain(coreTick5.TickEvents, static e => e is BattleCommandBlockedEvent);
+    }
+
+    [Fact]
+    public void Resources_OverflowGuardsJsonRoundTripEventValidationAndEncapsulation_ShouldHold()
+    {
+        JsonSerializerOptions options = new() { DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingDefault };
+        FixedTimeProvider clock = new(BaseTimestamp);
+        DateTimeOffset nonUtc = new(2026, 12, 11, 13, 0, 0, TimeSpan.FromHours(3));
+        Guid eventId = Guid.NewGuid();
+        SessionId sessionId = SessionId.New();
+        FleetId fleetId = FleetId.New();
+        ShipId shipA = ShipId.Parse("11111111-0000-0000-0000-000000000001");
+        ShipId shipB = ShipId.Parse("11111111-0000-0000-0000-000000000002");
+
+        // 1. RotateFuelActionPolicy 32-bit overflow regression (4 * 1_073_741_824 = 4_294_967_296L must NOT wrap to 0)
+        ShipFuelRegistry overflowFuelRegistry = new();
+        ShipFuelTank emptyTank = ShipFuelTank.Create(shipA, capacity: 10, initialBalance: 0, clock).Value;
+        _ = overflowFuelRegistry.Register(emptyTank);
+        Assert.IsType<ReadOnlyCollection<ShipFuelTank>>(overflowFuelRegistry.GetAll());
+        Assert.IsType<ReadOnlyCollection<IDomainEvent>>(emptyTank.DomainEvents);
+
+        FuelConsumptionInterceptor overflowInterceptor = new(
+            overflowFuelRegistry,
+            [new RotateFuelActionPolicy(costPerStep: 4)],
+            RuleId.Create("rules.fuel"));
+        List<IDomainEvent> overflowEvents = [];
+        BattleActionContext hugeRotateCtx = CreateActionContext(
+            shipA,
+            RotateShipCommand.CanonicalType,
+            overflowEvents,
+            RotationDirection.Clockwise,
+            rotationSteps: 1_073_741_824);
+
+        ActionInterceptionDecision overflowDecision = overflowInterceptor.BeforeAction(hugeRotateCtx);
+        Assert.True(overflowDecision.IsBlocked);
+        RotateBlockedByFuelEvent rotateOverflowEvt = Assert.IsType<RotateBlockedByFuelEvent>(Assert.Single(overflowEvents));
+        Assert.Equal(4_294_967_296L, rotateOverflowEvt.RequiredFuel);
+        Assert.Equal(0, rotateOverflowEvt.AvailableFuel);
+
+        // 2. FuelConsumptionConfig JSON round-trip (including 0 costs with WhenWritingDefault)
+        FuelConsumptionConfig zeroCost = FuelConsumptionConfig.Create(0, 0).Value;
+        Assert.Equal(zeroCost, JsonSerializer.Deserialize<FuelConsumptionConfig>(
+            JsonSerializer.Serialize(zeroCost, options), options));
+        Assert.Throws<JsonException>(() => JsonSerializer.Serialize(default(FuelConsumptionConfig), options));
+        Assert.Throws<JsonException>(() => JsonSerializer.Deserialize<FuelConsumptionConfig>(
+            "{\"MoveCost\":-1,\"RotateCostPerStep\":0}", options));
+
+        // 3. ShipResourcesSummary long totals (int.MaxValue + int.MaxValue must NOT overflow) + JSON round-trip + ReadOnlyCollection
+        ShipFuelRegistry largeFuelRegistry = new();
+        _ = largeFuelRegistry.Register(ShipFuelTank.CreateFull(shipA, int.MaxValue, clock).Value);
+        _ = largeFuelRegistry.Register(ShipFuelTank.CreateFull(shipB, int.MaxValue, clock).Value);
+
+        ShipAmmoRegistry largeAmmoRegistry = new();
+        ShipAmmoBay bayA = ShipAmmoBay.CreateFull(shipA, int.MaxValue, clock).Value;
+        _ = largeAmmoRegistry.Register(bayA);
+        _ = largeAmmoRegistry.Register(ShipAmmoBay.CreateFull(shipB, int.MaxValue, clock).Value);
+        Assert.IsType<ReadOnlyCollection<ShipAmmoBay>>(largeAmmoRegistry.GetAll());
+        Assert.IsType<ReadOnlyCollection<IDomainEvent>>(bayA.DomainEvents);
+
+        ShipResourcesSummary largeSummary = ShipResourcesSummary.Capture(largeFuelRegistry, largeAmmoRegistry);
+        Assert.IsType<ReadOnlyCollection<ShipResourceEntry>>(largeSummary.Ships);
+        Assert.Equal(2L * int.MaxValue, largeSummary.TotalFuelBalance);
+        Assert.Equal(2L * int.MaxValue, largeSummary.TotalAmmoCount);
+
+        ShipResourcesSummary roundTrippedSummary = JsonSerializer.Deserialize<ShipResourcesSummary>(
+            JsonSerializer.Serialize(largeSummary, options), options)!;
+        Assert.Equal(largeSummary.TotalFuelBalance, roundTrippedSummary.TotalFuelBalance);
+        Assert.Equal(largeSummary.TotalAmmoCount, roundTrippedSummary.TotalAmmoCount);
+        Assert.Equal(largeSummary.Ships, roundTrippedSummary.Ships);
+
+        // Unsorted JSON payload with partial entries (fuel-only / ammo-only) sorts canonically and computes totals
+        ShipResourceEntry fuelOnlyEntry = new(shipB, 5, 10, null, null);
+        ShipResourceEntry ammoOnlyEntry = new(shipA, null, null, 3, 6);
+        string unsortedSummaryJson = $"{{\"Ships\":[{JsonSerializer.Serialize(fuelOnlyEntry)},{JsonSerializer.Serialize(ammoOnlyEntry)}]}}";
+        ShipResourcesSummary sortedSummary = JsonSerializer.Deserialize<ShipResourcesSummary>(unsortedSummaryJson, options)!;
+        Assert.Equal([shipA, shipB], sortedSummary.Ships.Select(static s => s.ShipId).ToArray());
+        Assert.Equal(5L, sortedSummary.TotalFuelBalance);
+        Assert.Equal(3L, sortedSummary.TotalAmmoCount);
+
+        Assert.Throws<JsonException>(() => JsonSerializer.Deserialize<ShipResourcesSummary>("{\"Ships\":null}", options));
+        Assert.Throws<JsonException>(() => JsonSerializer.Deserialize<ShipResourcesSummary>("{\"Ships\":[null]}", options));
+        string dupSummaryJson = $"{{\"Ships\":[{JsonSerializer.Serialize(fuelOnlyEntry)},{JsonSerializer.Serialize(fuelOnlyEntry)}]}}";
+        Assert.Throws<JsonException>(() => JsonSerializer.Deserialize<ShipResourcesSummary>(dupSummaryJson, options));
+
+        // ShipResourceEntry invariant validation
+        Assert.Throws<ArgumentException>(() => new ShipResourceEntry(default, null, null, null, null));
+        Assert.Throws<ArgumentException>(() => new ShipResourceEntry(shipA, 5, null, null, null));
+        Assert.Throws<ArgumentException>(() => new ShipResourceEntry(shipA, null, 10, null, null));
+        Assert.Throws<ArgumentOutOfRangeException>(() => new ShipResourceEntry(shipA, 0, -1, null, null));
+        Assert.Throws<ArgumentOutOfRangeException>(() => new ShipResourceEntry(shipA, -1, 10, null, null));
+        Assert.Throws<ArgumentOutOfRangeException>(() => new ShipResourceEntry(shipA, 11, 10, null, null));
+        Assert.Throws<ArgumentException>(() => new ShipResourceEntry(shipA, null, null, 1, null));
+
+        // 4. All 6 ResourceEvents: UTC normalization, JSON round-trip with WhenWritingDefault, and invariant validation
+        FuelConsumedEvent fuelConsumed = new(eventId, nonUtc, shipA, 0, 0, 0);
+        Assert.Equal(TimeSpan.Zero, fuelConsumed.OccurredAtUtc.Offset);
+        Assert.Equal(fuelConsumed, JsonSerializer.Deserialize<FuelConsumedEvent>(JsonSerializer.Serialize(fuelConsumed, options), options));
+        Assert.Throws<ArgumentException>(() => new FuelConsumedEvent(Guid.Empty, nonUtc, shipA, 1, 0, 1));
+        Assert.Throws<ArgumentException>(() => new FuelConsumedEvent(eventId, default, shipA, 1, 0, 1));
+        Assert.Throws<ArgumentException>(() => new FuelConsumedEvent(eventId, nonUtc, default, 1, 0, 1));
+        Assert.Throws<ArgumentOutOfRangeException>(() => new FuelConsumedEvent(eventId, nonUtc, shipA, -1, 0, 1));
+        Assert.Throws<ArgumentOutOfRangeException>(() => new FuelConsumedEvent(eventId, nonUtc, shipA, 1, 0, -1));
+        Assert.Throws<ArgumentOutOfRangeException>(() => new FuelConsumedEvent(eventId, nonUtc, shipA, 1, -1, 1));
+        Assert.Throws<ArgumentOutOfRangeException>(() => new FuelConsumedEvent(eventId, nonUtc, shipA, 1, 2, 1));
+
+        FuelRefilledEvent fuelRefilled = new(eventId, nonUtc, shipA, 2, 2, 10);
+        Assert.Equal(TimeSpan.Zero, fuelRefilled.OccurredAtUtc.Offset);
+        Assert.Equal(fuelRefilled, JsonSerializer.Deserialize<FuelRefilledEvent>(JsonSerializer.Serialize(fuelRefilled, options), options));
+        Assert.Throws<ArgumentException>(() => new FuelRefilledEvent(Guid.Empty, nonUtc, shipA, 1, 1, 1));
+        Assert.Throws<ArgumentException>(() => new FuelRefilledEvent(eventId, default, shipA, 1, 1, 1));
+        Assert.Throws<ArgumentException>(() => new FuelRefilledEvent(eventId, nonUtc, default, 1, 1, 1));
+        Assert.Throws<ArgumentOutOfRangeException>(() => new FuelRefilledEvent(eventId, nonUtc, shipA, 0, 1, 1));
+        Assert.Throws<ArgumentOutOfRangeException>(() => new FuelRefilledEvent(eventId, nonUtc, shipA, 1, 0, -1));
+        Assert.Throws<ArgumentOutOfRangeException>(() => new FuelRefilledEvent(eventId, nonUtc, shipA, 1, -1, 1));
+        Assert.Throws<ArgumentOutOfRangeException>(() => new FuelRefilledEvent(eventId, nonUtc, shipA, 1, 2, 1));
+
+        MoveBlockedByFuelEvent moveBlocked = new(eventId, nonUtc, sessionId, 0, fleetId, shipA, 2, 0);
+        Assert.Equal(TimeSpan.Zero, moveBlocked.OccurredAtUtc.Offset);
+        Assert.Equal(moveBlocked, JsonSerializer.Deserialize<MoveBlockedByFuelEvent>(JsonSerializer.Serialize(moveBlocked, options), options));
+        Assert.Throws<ArgumentException>(() => new MoveBlockedByFuelEvent(Guid.Empty, nonUtc, sessionId, 0, fleetId, shipA, 1, 0));
+        Assert.Throws<ArgumentException>(() => new MoveBlockedByFuelEvent(eventId, default, sessionId, 0, fleetId, shipA, 1, 0));
+        Assert.Throws<ArgumentException>(() => new MoveBlockedByFuelEvent(eventId, nonUtc, default, 0, fleetId, shipA, 1, 0));
+        Assert.Throws<ArgumentOutOfRangeException>(() => new MoveBlockedByFuelEvent(eventId, nonUtc, sessionId, -1, fleetId, shipA, 1, 0));
+        Assert.Throws<ArgumentException>(() => new MoveBlockedByFuelEvent(eventId, nonUtc, sessionId, 0, default, shipA, 1, 0));
+        Assert.Throws<ArgumentException>(() => new MoveBlockedByFuelEvent(eventId, nonUtc, sessionId, 0, fleetId, default, 1, 0));
+        Assert.Throws<ArgumentOutOfRangeException>(() => new MoveBlockedByFuelEvent(eventId, nonUtc, sessionId, 0, fleetId, shipA, 0, 0));
+        Assert.Throws<ArgumentOutOfRangeException>(() => new MoveBlockedByFuelEvent(eventId, nonUtc, sessionId, 0, fleetId, shipA, 1, -1));
+
+        RotateBlockedByFuelEvent rotateBlocked = new(eventId, nonUtc, sessionId, 0, fleetId, shipA, 1, 4_294_967_296L, 0);
+        Assert.Equal(TimeSpan.Zero, rotateBlocked.OccurredAtUtc.Offset);
+        Assert.Equal(rotateBlocked, JsonSerializer.Deserialize<RotateBlockedByFuelEvent>(JsonSerializer.Serialize(rotateBlocked, options), options));
+        Assert.Throws<ArgumentException>(() => new RotateBlockedByFuelEvent(Guid.Empty, nonUtc, sessionId, 0, fleetId, shipA, 1, 1, 0));
+        Assert.Throws<ArgumentException>(() => new RotateBlockedByFuelEvent(eventId, default, sessionId, 0, fleetId, shipA, 1, 1, 0));
+        Assert.Throws<ArgumentException>(() => new RotateBlockedByFuelEvent(eventId, nonUtc, default, 0, fleetId, shipA, 1, 1, 0));
+        Assert.Throws<ArgumentOutOfRangeException>(() => new RotateBlockedByFuelEvent(eventId, nonUtc, sessionId, -1, fleetId, shipA, 1, 1, 0));
+        Assert.Throws<ArgumentException>(() => new RotateBlockedByFuelEvent(eventId, nonUtc, sessionId, 0, default, shipA, 1, 1, 0));
+        Assert.Throws<ArgumentException>(() => new RotateBlockedByFuelEvent(eventId, nonUtc, sessionId, 0, fleetId, default, 1, 1, 0));
+        Assert.Throws<ArgumentOutOfRangeException>(() => new RotateBlockedByFuelEvent(eventId, nonUtc, sessionId, 0, fleetId, shipA, 0, 1, 0));
+        Assert.Throws<ArgumentOutOfRangeException>(() => new RotateBlockedByFuelEvent(eventId, nonUtc, sessionId, 0, fleetId, shipA, 1, 0, 0));
+        Assert.Throws<ArgumentOutOfRangeException>(() => new RotateBlockedByFuelEvent(eventId, nonUtc, sessionId, 0, fleetId, shipA, 1, 1, -1));
+
+        AmmoConsumedEvent ammoConsumed = new(eventId, nonUtc, shipA, 1, 0, 2);
+        Assert.Equal(TimeSpan.Zero, ammoConsumed.OccurredAtUtc.Offset);
+        Assert.Equal(ammoConsumed, JsonSerializer.Deserialize<AmmoConsumedEvent>(JsonSerializer.Serialize(ammoConsumed, options), options));
+        Assert.Throws<ArgumentException>(() => new AmmoConsumedEvent(Guid.Empty, nonUtc, shipA, 1, 0, 1));
+        Assert.Throws<ArgumentException>(() => new AmmoConsumedEvent(eventId, default, shipA, 1, 0, 1));
+        Assert.Throws<ArgumentException>(() => new AmmoConsumedEvent(eventId, nonUtc, default, 1, 0, 1));
+        Assert.Throws<ArgumentOutOfRangeException>(() => new AmmoConsumedEvent(eventId, nonUtc, shipA, 0, 0, 1));
+        Assert.Throws<ArgumentOutOfRangeException>(() => new AmmoConsumedEvent(eventId, nonUtc, shipA, 1, 0, -1));
+        Assert.Throws<ArgumentOutOfRangeException>(() => new AmmoConsumedEvent(eventId, nonUtc, shipA, 1, -1, 1));
+        Assert.Throws<ArgumentOutOfRangeException>(() => new AmmoConsumedEvent(eventId, nonUtc, shipA, 1, 2, 1));
+
+        MissileLaunchBlockedByEmptyAmmoEvent ammoBlocked = new(eventId, nonUtc, sessionId, 0, fleetId, shipA, null);
+        Assert.Equal(TimeSpan.Zero, ammoBlocked.OccurredAtUtc.Offset);
+        Assert.Equal(ammoBlocked, JsonSerializer.Deserialize<MissileLaunchBlockedByEmptyAmmoEvent>(JsonSerializer.Serialize(ammoBlocked, options), options));
+        Assert.Throws<ArgumentException>(() => new MissileLaunchBlockedByEmptyAmmoEvent(Guid.Empty, nonUtc, sessionId, 0, fleetId, shipA, null));
+        Assert.Throws<ArgumentException>(() => new MissileLaunchBlockedByEmptyAmmoEvent(eventId, default, sessionId, 0, fleetId, shipA, null));
+        Assert.Throws<ArgumentException>(() => new MissileLaunchBlockedByEmptyAmmoEvent(eventId, nonUtc, default, 0, fleetId, shipA, null));
+        Assert.Throws<ArgumentOutOfRangeException>(() => new MissileLaunchBlockedByEmptyAmmoEvent(eventId, nonUtc, sessionId, -1, fleetId, shipA, null));
+        Assert.Throws<ArgumentException>(() => new MissileLaunchBlockedByEmptyAmmoEvent(eventId, nonUtc, sessionId, 0, default, shipA, null));
+        Assert.Throws<ArgumentException>(() => new MissileLaunchBlockedByEmptyAmmoEvent(eventId, nonUtc, sessionId, 0, fleetId, default, null));
+        Assert.Throws<ArgumentException>(() => new MissileLaunchBlockedByEmptyAmmoEvent(eventId, nonUtc, sessionId, 0, fleetId, shipA, default(WeaponTypeId)));
     }
 
     private static ShipClass CreateShipClass(int fuelCapacity, int ammoCapacity, double speed = 5.0)

@@ -32,7 +32,7 @@ public sealed class ShipFuelTank
 
     public bool IsFull => Balance == Capacity;
 
-    public IReadOnlyList<IDomainEvent> DomainEvents => _domainEvents;
+    public IReadOnlyList<IDomainEvent> DomainEvents => Array.AsReadOnly(_domainEvents.ToArray());
 
     public static DomainResult<ShipFuelTank> Create(
         ShipId shipId,
@@ -76,12 +76,12 @@ public sealed class ShipFuelTank
         return Create(shipId, capacity, capacity, timeProvider);
     }
 
-    public bool CanConsume(int amount)
+    public bool CanConsume(long amount)
     {
         return amount >= 0 && Balance >= amount;
     }
 
-    public DomainResult Consume(int amount)
+    public DomainResult Consume(long amount)
     {
         if (amount < 0)
         {
@@ -97,12 +97,13 @@ public sealed class ShipFuelTank
                 $"Ship '{ShipId}' requires {amount} fuel but only {Balance} is available.");
         }
 
-        Balance -= amount;
+        int consumed = (int)amount;
+        Balance -= consumed;
         _domainEvents.Add(new FuelConsumedEvent(
             Guid.NewGuid(),
             _timeProvider.GetUtcNow(),
             ShipId,
-            amount,
+            consumed,
             Balance,
             Capacity));
 

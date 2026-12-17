@@ -1,3 +1,5 @@
+using System.Collections.ObjectModel;
+
 using SpaceBattle.BattleCore.Extensions;
 using SpaceBattle.Contracts.Events;
 using SpaceBattle.Contracts.Identifiers;
@@ -10,36 +12,36 @@ namespace SpaceBattle.Rules.Bus;
 /// </summary>
 public sealed class RuleBus : IRuleExecutionPipeline
 {
-    private readonly IRulePlugin[] _plugins;
+    private readonly ReadOnlyCollection<IRulePlugin> _pluginsView;
     private readonly IRulePlugin[] _actionPlugins;
     private readonly IRulePlugin[] _tickPlugins;
-    private readonly RulePluginDescriptor[] _descriptors;
+    private readonly ReadOnlyCollection<RulePluginDescriptor> _descriptorsView;
     private readonly List<IDomainEvent> _domainEvents;
     private readonly List<RuleExecutionLogEntry> _entries = [];
     private int _sequenceNumber;
 
     internal RuleBus(IRulePlugin[] orderedPlugins, IDomainEvent[] initialEvents)
     {
-        _plugins = orderedPlugins;
+        _pluginsView = Array.AsReadOnly(orderedPlugins);
         _actionPlugins = orderedPlugins
             .Where(static plugin => plugin.ActionInterceptor is not null)
             .ToArray();
         _tickPlugins = orderedPlugins
             .Where(static plugin => plugin.TickPhaseHook is not null)
             .ToArray();
-        _descriptors = orderedPlugins
+        _descriptorsView = Array.AsReadOnly(orderedPlugins
             .Select(static plugin => new RulePluginDescriptor(
                 plugin.Id,
                 plugin.Priority,
                 plugin.ActionInterceptor is not null,
                 plugin.TickPhaseHook is not null))
-            .ToArray();
+            .ToArray());
         _domainEvents = [.. initialEvents];
     }
 
-    public IReadOnlyList<IRulePlugin> Plugins => _plugins;
+    public IReadOnlyList<IRulePlugin> Plugins => _pluginsView;
 
-    public IReadOnlyList<IDomainEvent> DomainEvents => _domainEvents;
+    public IReadOnlyList<IDomainEvent> DomainEvents => Array.AsReadOnly(_domainEvents.ToArray());
 
     public int ExecutionLogCount => _entries.Count;
 
@@ -143,7 +145,7 @@ public sealed class RuleBus : IRuleExecutionPipeline
 
     public RuleBusExecutionLog CaptureExecutionLog()
     {
-        return new RuleBusExecutionLog(_descriptors, [.. _entries]);
+        return new RuleBusExecutionLog(_descriptorsView, _entries);
     }
 
     public void ClearExecutionLog()

@@ -1,3 +1,7 @@
+using System.Collections.ObjectModel;
+using System.Text.Json;
+using System.Text.Json.Serialization;
+
 using SpaceBattle.BattleCore.Abstractions;
 using SpaceBattle.BattleCore.Catalogs;
 using SpaceBattle.BattleCore.Commands;
@@ -170,6 +174,11 @@ public sealed class RuleBusTests
         Assert.Equal(1, log.Entries[0].Priority);
         Assert.Equal(MoveShipCommand.CanonicalType, log.Entries[0].Detail);
         Assert.Equal(TimeSpan.Zero, log.Entries[0].OccurredAtUtc.Offset);
+        Assert.Equal(TimeSpan.Zero, log.Entries[8].OccurredAtUtc.Offset);
+        Assert.IsType<ReadOnlyCollection<IRulePlugin>>(bus.Plugins);
+        Assert.IsType<ReadOnlyCollection<IDomainEvent>>(bus.DomainEvents);
+        Assert.IsType<ReadOnlyCollection<RulePluginDescriptor>>(log.AttachedPlugins);
+        Assert.IsType<ReadOnlyCollection<RuleExecutionLogEntry>>(log.Entries);
         Assert.Equal(12, log.Entries[^1].SequenceNumber);
         Assert.Equal(RuleExecutionStage.BeforeAction, log.Entries[0].Stage);
         Assert.Equal(RuleExecutionOutcome.Allowed, log.Entries[0].Outcome);
@@ -268,12 +277,54 @@ public sealed class RuleBusTests
         Assert.Equal(2, applied.ExecutedPluginCount);
 
         Assert.Throws<ArgumentException>(() => new RulePluginAttachedEvent(Guid.Empty, BaseTimestamp, ruleId, 1, true, false));
+        Assert.Throws<ArgumentException>(() => new RulePluginAttachedEvent(eventId, default, ruleId, 1, true, false));
         Assert.Throws<ArgumentException>(() => new RulePluginAttachedEvent(eventId, BaseTimestamp, default, 1, true, false));
 
         Assert.Throws<ArgumentException>(() => new RuleInterceptorsAppliedEvent(Guid.Empty, BaseTimestamp, sessionId, 1, TickPhase.TickStart, 1));
+        Assert.Throws<ArgumentException>(() => new RuleInterceptorsAppliedEvent(eventId, default, sessionId, 1, TickPhase.TickStart, 1));
         Assert.Throws<ArgumentException>(() => new RuleInterceptorsAppliedEvent(eventId, BaseTimestamp, default, 1, TickPhase.TickStart, 1));
         Assert.Throws<ArgumentOutOfRangeException>(() => new RuleInterceptorsAppliedEvent(eventId, BaseTimestamp, sessionId, -1, TickPhase.TickStart, 1));
+        Assert.Throws<ArgumentOutOfRangeException>(() => new RuleInterceptorsAppliedEvent(eventId, BaseTimestamp, sessionId, 1, (TickPhase)99, 1));
         Assert.Throws<ArgumentOutOfRangeException>(() => new RuleInterceptorsAppliedEvent(eventId, BaseTimestamp, sessionId, 1, TickPhase.TickStart, -1));
+
+        JsonSerializerOptions options = new() { DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingDefault };
+        RulePluginAttachedEvent zeroAttached = new(eventId, BaseTimestamp, ruleId, 0, false, false);
+        Assert.Equal(zeroAttached, JsonSerializer.Deserialize<RulePluginAttachedEvent>(
+            JsonSerializer.Serialize(zeroAttached, options), options));
+
+        RuleInterceptorsAppliedEvent zeroApplied = new(eventId, BaseTimestamp, sessionId, 0, TickPhase.TickStart, 0);
+        Assert.Equal(zeroApplied, JsonSerializer.Deserialize<RuleInterceptorsAppliedEvent>(
+            JsonSerializer.Serialize(zeroApplied, options), options));
+
+        Assert.Throws<ArgumentException>(() => new RulePluginDescriptor(default, 0, false, false));
+        RulePluginDescriptor descriptor = new(ruleId, 0, false, true);
+        Assert.Equal(descriptor, JsonSerializer.Deserialize<RulePluginDescriptor>(
+            JsonSerializer.Serialize(descriptor, options), options));
+
+        Assert.Throws<ArgumentOutOfRangeException>(() => new RuleExecutionLogEntry(0, 0, ruleId, 0, RuleExecutionStage.BeforeAction, RuleExecutionOutcome.Allowed, "Move", BaseTimestamp));
+        Assert.Throws<ArgumentOutOfRangeException>(() => new RuleExecutionLogEntry(1, -1, ruleId, 0, RuleExecutionStage.BeforeAction, RuleExecutionOutcome.Allowed, "Move", BaseTimestamp));
+        Assert.Throws<ArgumentException>(() => new RuleExecutionLogEntry(1, 0, default, 0, RuleExecutionStage.BeforeAction, RuleExecutionOutcome.Allowed, "Move", BaseTimestamp));
+        Assert.Throws<ArgumentOutOfRangeException>(() => new RuleExecutionLogEntry(1, 0, ruleId, 0, (RuleExecutionStage)99, RuleExecutionOutcome.Allowed, "Move", BaseTimestamp));
+        Assert.Throws<ArgumentOutOfRangeException>(() => new RuleExecutionLogEntry(1, 0, ruleId, 0, RuleExecutionStage.BeforeAction, (RuleExecutionOutcome)99, "Move", BaseTimestamp));
+        Assert.Throws<ArgumentException>(() => new RuleExecutionLogEntry(1, 0, ruleId, 0, RuleExecutionStage.BeforeAction, RuleExecutionOutcome.Allowed, " ", BaseTimestamp));
+        Assert.Throws<ArgumentException>(() => new RuleExecutionLogEntry(1, 0, ruleId, 0, RuleExecutionStage.BeforeAction, RuleExecutionOutcome.Allowed, "Move", default));
+        Assert.Throws<ArgumentException>(() => new RuleExecutionLogEntry(1, 0, ruleId, 0, RuleExecutionStage.BeforeAction, RuleExecutionOutcome.Blocked, "Move", BaseTimestamp, "   "));
+
+        RuleExecutionLogEntry entry = new(1, 0, ruleId, 0, RuleExecutionStage.BeforeAction, RuleExecutionOutcome.Blocked, "Move", BaseTimestamp, "Err");
+        Assert.Equal(TimeSpan.Zero, entry.OccurredAtUtc.Offset);
+        Assert.Equal(entry, JsonSerializer.Deserialize<RuleExecutionLogEntry>(
+            JsonSerializer.Serialize(entry, options), options));
+
+        Assert.Throws<ArgumentNullException>(() => new RuleBusExecutionLog(null!, []));
+        Assert.Throws<ArgumentException>(() => new RuleBusExecutionLog([null!], []));
+        Assert.Throws<ArgumentNullException>(() => new RuleBusExecutionLog([], null!));
+        Assert.Throws<ArgumentException>(() => new RuleBusExecutionLog([], [null!]));
+
+        RuleBusExecutionLog executionLog = new([descriptor], [entry]);
+        RuleBusExecutionLog restoredLog = JsonSerializer.Deserialize<RuleBusExecutionLog>(
+            JsonSerializer.Serialize(executionLog, options), options)!;
+        Assert.Equal(executionLog.AttachedPlugins, restoredLog.AttachedPlugins);
+        Assert.Equal(executionLog.Entries, restoredLog.Entries);
     }
 
     [Fact]

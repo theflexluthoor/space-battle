@@ -68,8 +68,8 @@ public sealed class ShipFuelRegistry : IShipFuelRegistry
 
     public IReadOnlyList<ShipFuelTank> GetAll()
     {
-        return _tanks.Values
+        return Array.AsReadOnly(_tanks.Values
             .OrderBy(static tank => tank.ShipId)
-            .ToArray();
+            .ToArray());
     }
 }

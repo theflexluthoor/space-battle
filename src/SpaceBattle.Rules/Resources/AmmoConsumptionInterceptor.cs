@@ -1,5 +1,6 @@
 using SpaceBattle.BattleCore.Commands;
 using SpaceBattle.BattleCore.Extensions;
+using SpaceBattle.Contracts.Events;
 using SpaceBattle.Contracts.Identifiers;
 using SpaceBattle.Contracts.Results;
 
@@ -82,9 +83,10 @@ public sealed class AmmoConsumptionInterceptor : IBattleActionInterceptor
 
         _ = ammoBay.ConsumeMissile();
 
-        for (int i = 0; i < ammoBay.DomainEvents.Count; i++)
+        IReadOnlyList<IDomainEvent> events = ammoBay.DomainEvents;
+        for (int i = 0; i < events.Count; i++)
         {
-            context.RecordDomainEvent(ammoBay.DomainEvents[i]);
+            context.RecordDomainEvent(events[i]);
         }
 
         ammoBay.ClearDomainEvents();

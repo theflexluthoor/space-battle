@@ -27,9 +27,15 @@ public sealed class HotSwapProxyRuleScope : IRuleScope
     {
         ArgumentNullException.ThrowIfNull(newTarget);
 
-        if (ReferenceEquals(newTarget, this))
+        HashSet<IRuleScope> visited = new(ReferenceEqualityComparer.Instance);
+        for (IRuleScope? cursor = newTarget; cursor is not null; cursor = cursor.Parent)
         {
-            throw new ArgumentException("HotSwapProxyRuleScope cannot target itself.", nameof(newTarget));
+            if (ReferenceEquals(cursor, this) || !visited.Add(cursor))
+            {
+                throw new ArgumentException(
+                    "HotSwapProxyRuleScope target would create a cycle in the scope hierarchy.",
+                    nameof(newTarget));
+            }
         }
 
         Volatile.Write(ref _target, newTarget);

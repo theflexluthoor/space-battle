@@ -60,6 +60,16 @@ public sealed class BridgeBattleCommand : IBattleCommand
                 $"Replacement command targets ship '{nextCommand.ShipId}', expected '{ShipId}'.");
         }
 
+        for (IBattleCommand? cursor = nextCommand; cursor is BridgeBattleCommand nested; cursor = nested._innerCommand)
+        {
+            if (ReferenceEquals(nested, this))
+            {
+                return DomainResult.Failure(
+                    "BridgeCommand.CyclicReference",
+                    "Replacement command would create a cyclic BridgeBattleCommand reference.");
+            }
+        }
+
         _innerCommand = nextCommand;
         return DomainResult.Success();
     }

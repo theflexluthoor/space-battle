@@ -64,7 +64,7 @@ public sealed class FuelConsumptionInterceptor : IBattleActionInterceptor
                 _ruleId);
         }
 
-        int requiredFuel = policy.CalculateRequiredFuel(context);
+        long requiredFuel = policy.CalculateRequiredFuel(context);
         if (!tank.CanConsume(requiredFuel))
         {
             IDomainEvent blockedEvent = policy.CreateBlockedEvent(context, requiredFuel, tank.Balance);
@@ -91,12 +91,13 @@ public sealed class FuelConsumptionInterceptor : IBattleActionInterceptor
             return;
         }
 
-        int requiredFuel = policy.CalculateRequiredFuel(context);
+        long requiredFuel = policy.CalculateRequiredFuel(context);
         _ = tank.Consume(requiredFuel);
 
-        for (int i = 0; i < tank.DomainEvents.Count; i++)
+        IReadOnlyList<IDomainEvent> events = tank.DomainEvents;
+        for (int i = 0; i < events.Count; i++)
         {
-            context.RecordDomainEvent(tank.DomainEvents[i]);
+            context.RecordDomainEvent(events[i]);
         }
 
         tank.ClearDomainEvents();

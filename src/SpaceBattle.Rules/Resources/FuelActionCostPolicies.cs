@@ -13,11 +13,11 @@ public interface IFuelActionCostPolicy
 {
     string ActionType { get; }
 
-    int CalculateRequiredFuel(BattleActionContext context);
+    long CalculateRequiredFuel(BattleActionContext context);
 
-    DomainError CreateInsufficientFuelError(BattleActionContext context, int requiredFuel, int availableFuel);
+    DomainError CreateInsufficientFuelError(BattleActionContext context, long requiredFuel, int availableFuel);
 
-    IDomainEvent CreateBlockedEvent(BattleActionContext context, int requiredFuel, int availableFuel);
+    IDomainEvent CreateBlockedEvent(BattleActionContext context, long requiredFuel, int availableFuel);
 }
 
 /// <summary>
@@ -39,13 +39,13 @@ public sealed class MoveFuelActionPolicy : IFuelActionCostPolicy
 
     public string ActionType => MoveShipCommand.CanonicalType;
 
-    public int CalculateRequiredFuel(BattleActionContext context)
+    public long CalculateRequiredFuel(BattleActionContext context)
     {
         ArgumentNullException.ThrowIfNull(context);
         return _costPerMove;
     }
 
-    public DomainError CreateInsufficientFuelError(BattleActionContext context, int requiredFuel, int availableFuel)
+    public DomainError CreateInsufficientFuelError(BattleActionContext context, long requiredFuel, int availableFuel)
     {
         ArgumentNullException.ThrowIfNull(context);
         return new DomainError(
@@ -53,7 +53,7 @@ public sealed class MoveFuelActionPolicy : IFuelActionCostPolicy
             $"Ship '{context.ShipId}' requires {requiredFuel} fuel to move, but only {availableFuel} is available.");
     }
 
-    public IDomainEvent CreateBlockedEvent(BattleActionContext context, int requiredFuel, int availableFuel)
+    public IDomainEvent CreateBlockedEvent(BattleActionContext context, long requiredFuel, int availableFuel)
     {
         ArgumentNullException.ThrowIfNull(context);
         return new MoveBlockedByFuelEvent(
@@ -90,13 +90,13 @@ public sealed class RotateFuelActionPolicy : IFuelActionCostPolicy
 
     public string ActionType => RotateShipCommand.CanonicalType;
 
-    public int CalculateRequiredFuel(BattleActionContext context)
+    public long CalculateRequiredFuel(BattleActionContext context)
     {
         ArgumentNullException.ThrowIfNull(context);
-        return _costPerStep * Math.Max(1, context.RotationSteps);
+        return (long)_costPerStep * Math.Max(1, context.RotationSteps);
     }
 
-    public DomainError CreateInsufficientFuelError(BattleActionContext context, int requiredFuel, int availableFuel)
+    public DomainError CreateInsufficientFuelError(BattleActionContext context, long requiredFuel, int availableFuel)
     {
         ArgumentNullException.ThrowIfNull(context);
         return new DomainError(
@@ -104,7 +104,7 @@ public sealed class RotateFuelActionPolicy : IFuelActionCostPolicy
             $"Ship '{context.ShipId}' requires {requiredFuel} fuel to rotate, but only {availableFuel} is available.");
     }
 
-    public IDomainEvent CreateBlockedEvent(BattleActionContext context, int requiredFuel, int availableFuel)
+    public IDomainEvent CreateBlockedEvent(BattleActionContext context, long requiredFuel, int availableFuel)
     {
         ArgumentNullException.ThrowIfNull(context);
         return new RotateBlockedByFuelEvent(

@@ -40,10 +40,18 @@ public sealed class ScopedRuleContainer : IDisposable
         }
 
         string normalizedKey = key.Trim();
+        HashSet<IRuleScope> visited = new(ReferenceEqualityComparer.Instance);
         IRuleScope? scope = CurrentScope;
 
         while (scope is not null)
         {
+            if (!visited.Add(scope))
+            {
+                return DomainResult.Failure<TService>(
+                    "RuleScope.CycleDetected",
+                    $"Cyclic parent hierarchy detected while resolving '{normalizedKey}'.");
+            }
+
             if (scope.TryGetFactory(normalizedKey, out Func<object?[], object>? factory))
             {
                 object resolved = factory(args);

@@ -1,3 +1,5 @@
+using System.Text.Json.Serialization;
+
 using SpaceBattle.Contracts.Results;
 
 namespace SpaceBattle.Rules.Resources;
@@ -5,6 +7,7 @@ namespace SpaceBattle.Rules.Resources;
 /// <summary>
 /// Immutable configuration specifying fuel costs for ship movement and rotation maneuvers (Flows 4.1, 4.2).
 /// </summary>
+[JsonConverter(typeof(FuelConsumptionConfigJsonConverter))]
 public readonly record struct FuelConsumptionConfig
 {
     public static readonly FuelConsumptionConfig Standard = new(moveCost: 2, rotateCostPerStep: 1, isInitialized: true);
@@ -20,6 +23,7 @@ public readonly record struct FuelConsumptionConfig
 
     public int RotateCostPerStep { get; }
 
+    [JsonIgnore]
     public bool IsInitialized { get; }
 
     public static DomainResult<FuelConsumptionConfig> Create(int moveCost, int rotateCostPerStep)

@@ -1,3 +1,5 @@
+using System.Text.Json.Serialization;
+
 using SpaceBattle.Contracts.Identifiers;
 using SpaceBattle.Contracts.Results;
 
@@ -6,6 +8,7 @@ namespace SpaceBattle.Rules.Transactions;
 /// <summary>
 /// Strongly typed composite key identifying a transactional rule property belonging to a specific ship.
 /// </summary>
+[JsonConverter(typeof(RuleStateKeyJsonConverter))]
 public readonly record struct RuleStateKey : IComparable<RuleStateKey>
 {
     private readonly string? _propertyName;
@@ -20,6 +23,7 @@ public readonly record struct RuleStateKey : IComparable<RuleStateKey>
 
     public string PropertyName => _propertyName ?? string.Empty;
 
+    [JsonIgnore]
     public bool IsEmpty => ShipId.IsEmpty || string.IsNullOrWhiteSpace(_propertyName);
 
     public static DomainResult<RuleStateKey> Create(ShipId shipId, string propertyName)

@@ -26,7 +26,7 @@ public sealed class ShipAmmoBay
 
     public int Count { get; private set; }
 
-    public IReadOnlyList<IDomainEvent> DomainEvents => _domainEvents;
+    public IReadOnlyList<IDomainEvent> DomainEvents => Array.AsReadOnly(_domainEvents.ToArray());
 
     public static DomainResult<ShipAmmoBay> Create(
         ShipId shipId,
@@ -89,8 +89,8 @@ public sealed class ShipAmmoBay
             Guid.NewGuid(),
             _timeProvider.GetUtcNow(),
             ShipId,
-            ConsumedCount: 1,
-            RemainingCount: Count,
+            consumedCount: 1,
+            remainingCount: Count,
             Capacity));
 
         return DomainResult.Success();

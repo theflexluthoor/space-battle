@@ -1,3 +1,5 @@
+using System.Text.Json.Serialization;
+
 using SpaceBattle.BattleCore.Extensions;
 using SpaceBattle.Contracts.Events;
 using SpaceBattle.Contracts.Identifiers;
@@ -9,6 +11,7 @@ namespace SpaceBattle.Rules.Bus;
 /// </summary>
 public sealed record RulePluginAttachedEvent : IDomainEvent
 {
+    [JsonConstructor]
     public RulePluginAttachedEvent(
         Guid eventId,
         DateTimeOffset occurredAtUtc,
@@ -20,6 +23,11 @@ public sealed record RulePluginAttachedEvent : IDomainEvent
         if (eventId == Guid.Empty)
         {
             throw new ArgumentException("EventId cannot be empty.", nameof(eventId));
+        }
+
+        if (occurredAtUtc == default)
+        {
+            throw new ArgumentException("OccurredAtUtc cannot be default.", nameof(occurredAtUtc));
         }
 
         if (ruleId.IsEmpty)
@@ -41,10 +49,13 @@ public sealed record RulePluginAttachedEvent : IDomainEvent
 
     public RuleId RuleId { get; }
 
+    [JsonIgnore(Condition = JsonIgnoreCondition.Never)]
     public int Priority { get; }
 
+    [JsonIgnore(Condition = JsonIgnoreCondition.Never)]
     public bool HasActionInterceptor { get; }
 
+    [JsonIgnore(Condition = JsonIgnoreCondition.Never)]
     public bool HasTickPhaseHook { get; }
 }
 
@@ -53,6 +64,7 @@ public sealed record RulePluginAttachedEvent : IDomainEvent
 /// </summary>
 public sealed record RuleInterceptorsAppliedEvent : IDomainEvent
 {
+    [JsonConstructor]
     public RuleInterceptorsAppliedEvent(
         Guid eventId,
         DateTimeOffset occurredAtUtc,
@@ -66,6 +78,11 @@ public sealed record RuleInterceptorsAppliedEvent : IDomainEvent
             throw new ArgumentException("EventId cannot be empty.", nameof(eventId));
         }
 
+        if (occurredAtUtc == default)
+        {
+            throw new ArgumentException("OccurredAtUtc cannot be default.", nameof(occurredAtUtc));
+        }
+
         if (sessionId.IsEmpty)
         {
             throw new ArgumentException("SessionId cannot be empty.", nameof(sessionId));
@@ -74,6 +91,11 @@ public sealed record RuleInterceptorsAppliedEvent : IDomainEvent
         if (tickNumber < 0)
         {
             throw new ArgumentOutOfRangeException(nameof(tickNumber), tickNumber, "TickNumber cannot be negative.");
+        }
+
+        if (!Enum.IsDefined(phase))
+        {
+            throw new ArgumentOutOfRangeException(nameof(phase), phase, "TickPhase must be a defined value.");
         }
 
         if (executedPluginCount < 0)
@@ -98,9 +120,12 @@ public sealed record RuleInterceptorsAppliedEvent : IDomainEvent
 
     public SessionId SessionId { get; }
 
+    [JsonIgnore(Condition = JsonIgnoreCondition.Never)]
     public int TickNumber { get; }
 
+    [JsonIgnore(Condition = JsonIgnoreCondition.Never)]
     public TickPhase Phase { get; }
 
+    [JsonIgnore(Condition = JsonIgnoreCondition.Never)]
     public int ExecutedPluginCount { get; }
 }

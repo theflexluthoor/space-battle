@@ -28,7 +28,7 @@ public sealed class ShieldFirstDamageModel : IDamageModel
 
     public DamageModelConfig Configuration { get; private set; }
 
-    public IReadOnlyList<IDomainEvent> DomainEvents => _domainEvents;
+    public IReadOnlyList<IDomainEvent> DomainEvents => Array.AsReadOnly(_domainEvents.ToArray());
 
     public static DomainResult<ShieldFirstDamageModel> Create(
         DamageModelConfig configuration,
@@ -76,39 +76,38 @@ public sealed class ShieldFirstDamageModel : IDamageModel
             return DomainResult.Success(new DamageBreakdown(0, 0, 0));
         }
 
-        int directHullRaw = (int)Math.Round(
+        double directHullRaw = Math.Round(
             rawDamage * Configuration.ShieldPenetrationRatio,
             MidpointRounding.AwayFromZero);
 
-        int shieldTargetedRaw = rawDamage - directHullRaw;
+        double shieldTargetedRaw = rawDamage - directHullRaw;
 
-        if (currentShield.Current > 0 && shieldTargetedRaw > 0)
+        if (currentShield.Current > 0 && shieldTargetedRaw > 0.0)
         {
-            int scaledShieldDamage = (int)Math.Round(
+            double scaledShieldDamage = Math.Round(
                 shieldTargetedRaw * Configuration.ShieldMultiplier,
                 MidpointRounding.AwayFromZero);
 
-            int shieldApplied = Math.Min(currentShield.Current, scaledShieldDamage);
-            int overflowRaw = 0;
+            int shieldApplied = (int)Math.Min(currentShield.Current, scaledShieldDamage);
+            double overflowRaw = 0.0;
 
             if (scaledShieldDamage > currentShield.Current)
             {
-                double unabsorbedRatio = (double)(scaledShieldDamage - currentShield.Current) / scaledShieldDamage;
-                overflowRaw = (int)Math.Round(
-                    shieldTargetedRaw * unabsorbedRatio,
+                overflowRaw = Math.Round(
+                    Math.Max(0.0, shieldTargetedRaw - (currentShield.Current / Configuration.ShieldMultiplier)),
                     MidpointRounding.AwayFromZero);
             }
 
-            int hullApplied = (int)Math.Round(
-                (directHullRaw + overflowRaw) * Configuration.HullMultiplier,
-                MidpointRounding.AwayFromZero);
+            int hullApplied = (int)Math.Min(
+                Math.Round((directHullRaw + overflowRaw) * Configuration.HullMultiplier, MidpointRounding.AwayFromZero),
+                int.MaxValue);
 
             return DomainResult.Success(new DamageBreakdown(shieldApplied, hullApplied, rawDamage));
         }
 
-        int directHullApplied = (int)Math.Round(
-            rawDamage * Configuration.HullMultiplier,
-            MidpointRounding.AwayFromZero);
+        int directHullApplied = (int)Math.Min(
+            Math.Round(rawDamage * Configuration.HullMultiplier, MidpointRounding.AwayFromZero),
+            int.MaxValue);
 
         return DomainResult.Success(new DamageBreakdown(0, directHullApplied, rawDamage));
     }

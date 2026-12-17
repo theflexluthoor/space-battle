@@ -51,9 +51,27 @@ public sealed class BattleActionContext
         ArgumentNullException.ThrowIfNull(ship);
         ArgumentNullException.ThrowIfNull(eventRecorder);
 
+        if (occurredAtUtc == default)
+        {
+            throw new ArgumentException("OccurredAtUtc cannot be default.", nameof(occurredAtUtc));
+        }
+
+        if (rotationDirection is RotationDirection direction && !Enum.IsDefined(direction))
+        {
+            throw new ArgumentOutOfRangeException(
+                nameof(rotationDirection),
+                rotationDirection,
+                "RotationDirection must be a defined value.");
+        }
+
         if (rotationSteps < 0)
         {
             throw new ArgumentOutOfRangeException(nameof(rotationSteps), rotationSteps, "RotationSteps cannot be negative.");
+        }
+
+        if (weaponTypeId is { IsEmpty: true })
+        {
+            throw new ArgumentException("WeaponTypeId cannot be empty when specified.", nameof(weaponTypeId));
         }
 
         SessionId = sessionId;

@@ -13,37 +13,44 @@ public sealed class ContinuousCollisionDetector : ICollisionDetector
     public CollisionResult Detect(SweptCircle first, SweptCircle second)
     {
         Vector2D relativeStart = first.StartPosition - second.StartPosition;
-        Vector2D relativeDisplacement = first.Displacement - second.Displacement;
         double combinedRadius = first.Radius + second.Radius;
-        double combinedRadiusSquared = combinedRadius * combinedRadius;
 
-        double c = relativeStart.LengthSquared - combinedRadiusSquared;
-        if (c <= 0.0)
+        if (relativeStart.Length <= combinedRadius)
         {
             Vector2D contactAtZero = ComputeContactPoint(first.StartPosition, first.Radius, second.StartPosition, second.Radius);
             return CollisionResult.Hit(0.0, contactAtZero);
         }
 
-        double a = relativeDisplacement.LengthSquared;
-        if (a <= Epsilon)
+        Vector2D relativeDisplacement = first.Displacement - second.Displacement;
+        double length = relativeDisplacement.Length;
+        if (length <= Epsilon)
         {
             return CollisionResult.None;
         }
 
-        double halfB = relativeStart.Dot(relativeDisplacement);
-        if (halfB >= 0.0)
+        double ux = relativeDisplacement.X / length;
+        double uy = relativeDisplacement.Y / length;
+
+        double projection = -((relativeStart.X * ux) + (relativeStart.Y * uy));
+        if (projection <= 0.0)
         {
             return CollisionResult.None;
         }
 
-        double discriminant = (halfB * halfB) - (a * c);
-        if (discriminant < 0.0)
+        double perpendicular = Math.Abs((relativeStart.X * uy) - (relativeStart.Y * ux));
+        if (perpendicular > combinedRadius)
         {
             return CollisionResult.None;
         }
 
-        double sqrtDiscriminant = Math.Sqrt(discriminant);
-        double timeOfImpact = (-halfB - sqrtDiscriminant) / a;
+        double halfChord = 0.0;
+        if (combinedRadius > 0.0)
+        {
+            double ratio = perpendicular / combinedRadius;
+            halfChord = combinedRadius * Math.Sqrt((1.0 - ratio) * (1.0 + ratio));
+        }
+
+        double timeOfImpact = (projection - halfChord) / length;
         if (timeOfImpact > 1.0)
         {
             return CollisionResult.None;

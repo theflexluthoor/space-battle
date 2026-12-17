@@ -23,7 +23,7 @@ public sealed class PeriodicSensorPolicy : ISensorVisibilityPolicy
 
     public SensorProfile Profile { get; private set; }
 
-    public IReadOnlyList<IDomainEvent> DomainEvents => _domainEvents;
+    public IReadOnlyList<IDomainEvent> DomainEvents => Array.AsReadOnly(_domainEvents.ToArray());
 
     public static DomainResult<PeriodicSensorPolicy> Create(SensorProfile profile, TimeProvider timeProvider)
     {
@@ -107,7 +107,7 @@ public sealed class PeriodicSensorPolicy : ISensorVisibilityPolicy
                 Array.Empty<MissileTelemetry>()));
         }
 
-        double visionRadiusSquared = Profile.VisionRadius * Profile.VisionRadius;
+        double visionRadius = Profile.VisionRadius;
 
         List<ShipTelemetry> visibleEnemies = [];
         foreach (FleetAggregate fleet in allFleets)
@@ -124,7 +124,7 @@ public sealed class PeriodicSensorPolicy : ISensorVisibilityPolicy
                     continue;
                 }
 
-                if (IsWithinVision(candidate.Position, observerShips, visionRadiusSquared))
+                if (IsWithinVision(candidate.Position, observerShips, visionRadius))
                 {
                     visibleEnemies.Add(candidate.ToTelemetry());
                 }
@@ -139,7 +139,7 @@ public sealed class PeriodicSensorPolicy : ISensorVisibilityPolicy
                 continue;
             }
 
-            if (IsWithinVision(missile.Position, observerShips, visionRadiusSquared))
+            if (IsWithinVision(missile.Position, observerShips, visionRadius))
             {
                 visibleMissiles.Add(missile.ToTelemetry());
             }
@@ -163,11 +163,11 @@ public sealed class PeriodicSensorPolicy : ISensorVisibilityPolicy
     private static bool IsWithinVision(
         Vector2D targetPosition,
         IReadOnlyList<SpaceShip> observerShips,
-        double visionRadiusSquared)
+        double visionRadius)
     {
         for (int i = 0; i < observerShips.Count; i++)
         {
-            if (observerShips[i].Position.DistanceSquaredTo(targetPosition) <= visionRadiusSquared)
+            if (observerShips[i].Position.DistanceTo(targetPosition) <= visionRadius)
             {
                 return true;
             }

@@ -1,3 +1,5 @@
+using System.Text.Json.Serialization;
+
 using SpaceBattle.Contracts.Identifiers;
 
 namespace SpaceBattle.BattleCore.Policies;
@@ -5,6 +7,7 @@ namespace SpaceBattle.BattleCore.Policies;
 /// <summary>
 /// Immutable battle outcome evaluation guaranteeing legal state combinations (Flow 3.11).
 /// </summary>
+[JsonConverter(typeof(BattleOutcomeEvaluationJsonConverter))]
 public sealed record BattleOutcomeEvaluation
 {
     private static readonly BattleOutcomeEvaluation CachedInProgress = new(
@@ -33,6 +36,7 @@ public sealed record BattleOutcomeEvaluation
 
     public VictoryDrawReason? DrawReason { get; }
 
+    [JsonIgnore]
     public bool IsFinished => Status != VictoryEvaluationStatus.InProgress;
 
     public static BattleOutcomeEvaluation InProgress()
@@ -61,7 +65,7 @@ public sealed record BattleOutcomeEvaluation
 
     public static BattleOutcomeEvaluation Draw(VictoryDrawReason reason)
     {
-        if (reason is not (VictoryDrawReason.MutualDestruction or VictoryDrawReason.TickLimitReached))
+        if (!Enum.IsDefined(reason))
         {
             throw new ArgumentOutOfRangeException(nameof(reason), reason, "Unsupported draw reason.");
         }

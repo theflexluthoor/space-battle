@@ -1,3 +1,6 @@
+using System.Text.Json;
+using System.Text.Json.Serialization;
+
 using SpaceBattle.BattleCore.Catalogs;
 using SpaceBattle.BattleCore.Entities;
 using SpaceBattle.BattleCore.Policies;
@@ -92,6 +95,58 @@ public sealed class VictoryConditionsTests
         Assert.True(policy.Evaluate([fleetA], currentTick: 0, maxTicks: 10).IsFailure);
         Assert.True(policy.Evaluate([fleetA, null!], currentTick: 0, maxTicks: 10).IsFailure);
         Assert.True(policy.Evaluate([fleetA, fleetA], currentTick: 0, maxTicks: 10).IsFailure);
+    }
+
+    [Fact]
+    public void BattleOutcomeEvaluationAndEvent_JsonRoundTripAndValidation_ShouldEnforceInvariants()
+    {
+        JsonSerializerOptions options = new() { DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingDefault };
+
+        FleetId fleetId = FleetId.New();
+        PlayerId playerId = PlayerId.New();
+
+        BattleOutcomeEvaluation inProgress = BattleOutcomeEvaluation.InProgress();
+        BattleOutcomeEvaluation victory = BattleOutcomeEvaluation.Victory(fleetId, playerId);
+        BattleOutcomeEvaluation draw = BattleOutcomeEvaluation.Draw(VictoryDrawReason.TickLimitReached);
+
+        Assert.Equal(inProgress, JsonSerializer.Deserialize<BattleOutcomeEvaluation>(JsonSerializer.Serialize(inProgress, options), options));
+        Assert.Equal(victory, JsonSerializer.Deserialize<BattleOutcomeEvaluation>(JsonSerializer.Serialize(victory, options), options));
+        Assert.Equal(draw, JsonSerializer.Deserialize<BattleOutcomeEvaluation>(JsonSerializer.Serialize(draw, options), options));
+
+        // Invalid JSON state combinations (InProgress = 1, Victory = 2, Draw = 3; MutualDestruction = 1)
+        Assert.Throws<JsonException>(() => JsonSerializer.Deserialize<BattleOutcomeEvaluation>(
+            $"{{\"Status\":1,\"WinnerFleetId\":\"{fleetId}\"}}", options));
+        Assert.Throws<JsonException>(() => JsonSerializer.Deserialize<BattleOutcomeEvaluation>(
+            $"{{\"Status\":1,\"WinnerPlayerId\":\"{playerId}\"}}", options));
+        Assert.Throws<JsonException>(() => JsonSerializer.Deserialize<BattleOutcomeEvaluation>(
+            "{\"Status\":1,\"DrawReason\":1}", options));
+        Assert.Throws<JsonException>(() => JsonSerializer.Deserialize<BattleOutcomeEvaluation>(
+            "{\"Status\":2}", options));
+        Assert.Throws<JsonException>(() => JsonSerializer.Deserialize<BattleOutcomeEvaluation>(
+            $"{{\"Status\":2,\"WinnerFleetId\":\"{fleetId}\"}}", options));
+        Assert.Throws<JsonException>(() => JsonSerializer.Deserialize<BattleOutcomeEvaluation>(
+            $"{{\"Status\":2,\"WinnerFleetId\":\"{fleetId}\",\"WinnerPlayerId\":\"{playerId}\",\"DrawReason\":1}}", options));
+        Assert.Throws<JsonException>(() => JsonSerializer.Deserialize<BattleOutcomeEvaluation>(
+            $"{{\"Status\":3,\"WinnerFleetId\":\"{fleetId}\",\"DrawReason\":1}}", options));
+        Assert.Throws<JsonException>(() => JsonSerializer.Deserialize<BattleOutcomeEvaluation>(
+            $"{{\"Status\":3,\"WinnerPlayerId\":\"{playerId}\",\"DrawReason\":1}}", options));
+        Assert.Throws<JsonException>(() => JsonSerializer.Deserialize<BattleOutcomeEvaluation>(
+            "{\"Status\":3}", options));
+        Assert.Throws<JsonException>(() => JsonSerializer.Deserialize<BattleOutcomeEvaluation>(
+            "{\"Status\":3,\"DrawReason\":99}", options));
+        Assert.Throws<JsonException>(() => JsonSerializer.Deserialize<BattleOutcomeEvaluation>(
+            "{\"Status\":99}", options));
+
+        Guid eventId = Guid.NewGuid();
+        DateTimeOffset offsetTime = new(2026, 12, 5, 13, 0, 0, TimeSpan.FromHours(3));
+        BattleOutcomeEvaluatedEvent evt = new(eventId, offsetTime, 0, draw);
+        Assert.Equal(TimeSpan.Zero, evt.OccurredAtUtc.Offset);
+        Assert.Equal(evt, JsonSerializer.Deserialize<BattleOutcomeEvaluatedEvent>(JsonSerializer.Serialize(evt, options), options));
+
+        Assert.Throws<ArgumentException>(() => new BattleOutcomeEvaluatedEvent(Guid.Empty, offsetTime, 0, draw));
+        Assert.Throws<ArgumentException>(() => new BattleOutcomeEvaluatedEvent(eventId, default, 0, draw));
+        Assert.Throws<ArgumentOutOfRangeException>(() => new BattleOutcomeEvaluatedEvent(eventId, offsetTime, -1, draw));
+        Assert.Throws<ArgumentNullException>(() => new BattleOutcomeEvaluatedEvent(eventId, offsetTime, 0, null!));
     }
 
     private static (FleetAggregate Fleet, ShipId ShipId) CreateSingleShipFleet(TimeProvider clock, Vector2D position)

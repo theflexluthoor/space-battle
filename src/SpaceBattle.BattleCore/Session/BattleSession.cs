@@ -1,4 +1,5 @@
 using System.Buffers.Binary;
+using System.Collections.ObjectModel;
 
 using SpaceBattle.BattleCore.Abstractions;
 using SpaceBattle.BattleCore.Catalogs;
@@ -24,12 +25,13 @@ namespace SpaceBattle.BattleCore.Session;
 public sealed class BattleSession
 {
     private readonly FleetAggregate[] _fleets;
+    private readonly ReadOnlyCollection<FleetAggregate> _fleetsView;
     private readonly Dictionary<FleetId, IBotCommandSource> _botSourcesByFleet;
     private readonly Dictionary<FleetId, FleetVisibilitySnapshot> _visibilityByFleet;
     private readonly Dictionary<ShipId, SpaceShip> _shipsById;
     private readonly List<MissileEntity> _activeMissiles = [];
     private readonly Dictionary<MissileId, MissileEntity> _activeMissilesById = [];
-    private readonly Dictionary<(ShipId ShipId, WeaponTypeId WeaponTypeId), int> _weaponNextReadyTick = [];
+    private readonly Dictionary<(ShipId ShipId, WeaponTypeId WeaponTypeId), long> _weaponNextReadyTick = [];
     private readonly List<IDomainEvent> _domainEvents = [];
 
     private readonly WeaponCatalog? _weaponCatalog;
@@ -58,6 +60,7 @@ public sealed class BattleSession
     {
         Config = config;
         _fleets = fleets;
+        _fleetsView = Array.AsReadOnly(fleets);
         _botSourcesByFleet = botSourcesByFleet;
         _visibilityByFleet = new Dictionary<FleetId, FleetVisibilitySnapshot>(fleets.Length);
         _shipsById = [];
@@ -105,6 +108,7 @@ public sealed class BattleSession
     {
         Config = config;
         _fleets = [];
+        _fleetsView = ReadOnlyCollection<FleetAggregate>.Empty;
         _botSourcesByFleet = [];
         _visibilityByFleet = [];
         _shipsById = [];
@@ -142,11 +146,11 @@ public sealed class BattleSession
 
     public BattleSessionCompletedEvent? CompletedEvent { get; private set; }
 
-    public IReadOnlyList<FleetAggregate> Fleets => _fleets;
+    public IReadOnlyList<FleetAggregate> Fleets => _fleetsView;
 
-    public IReadOnlyList<MissileEntity> ActiveMissiles => _activeMissiles;
+    public IReadOnlyList<MissileEntity> ActiveMissiles => Array.AsReadOnly(_activeMissiles.ToArray());
 
-    public IReadOnlyList<IDomainEvent> DomainEvents => _domainEvents;
+    public IReadOnlyList<IDomainEvent> DomainEvents => Array.AsReadOnly(_domainEvents.ToArray());
 
     public static BattleSession Create(
         BattleSessionConfig config,
@@ -258,8 +262,8 @@ public sealed class BattleSession
             TickPhase.TickStart,
             tickTimestamp,
             tickEvents,
-            Array.Empty<ShipTickTrajectory>(),
-            Array.Empty<MissileTickTrajectory>(),
+            ReadOnlyCollection<ShipTickTrajectory>.Empty,
+            ReadOnlyCollection<MissileTickTrajectory>.Empty,
             pendingDamageByShip));
 
         if (_sensorPolicy.ShouldRecalculate(CurrentTick))
@@ -278,8 +282,8 @@ public sealed class BattleSession
         // Phase 4: Advance active missiles and invoke EnvironmentMovement hooks.
         Dictionary<MissileId, Vector2D> missileStartPositions = AdvanceActiveMissiles(tickEvents);
 
-        ShipTickTrajectory[] shipTrajectories = BuildAliveShipTrajectories(shipStartPositions);
-        MissileTickTrajectory[] missileTrajectories = BuildActiveMissileTrajectories(missileStartPositions);
+        ReadOnlyCollection<ShipTickTrajectory> shipTrajectories = Array.AsReadOnly(BuildAliveShipTrajectories(shipStartPositions));
+        ReadOnlyCollection<MissileTickTrajectory> missileTrajectories = Array.AsReadOnly(BuildActiveMissileTrajectories(missileStartPositions));
 
         _rulePipeline.OnTickPhase(new TickPhaseContext(
             this,
@@ -298,7 +302,8 @@ public sealed class BattleSession
             tickEvents,
             pendingDamageByShip);
 
-        MissileTickTrajectory[] remainingMissileTrajectories = BuildActiveMissileTrajectories(missileStartPositions);
+        ReadOnlyCollection<MissileTickTrajectory> remainingMissileTrajectories =
+            Array.AsReadOnly(BuildActiveMissileTrajectories(missileStartPositions));
 
         _rulePipeline.OnTickPhase(new TickPhaseContext(
             this,
@@ -321,8 +326,8 @@ public sealed class BattleSession
             TickPhase.TickEnd,
             tickTimestamp,
             tickEvents,
-            Array.Empty<ShipTickTrajectory>(),
-            Array.Empty<MissileTickTrajectory>(),
+            ReadOnlyCollection<ShipTickTrajectory>.Empty,
+            ReadOnlyCollection<MissileTickTrajectory>.Empty,
             pendingDamageByShip));
 
         _domainEvents.AddRange(tickEvents);
@@ -355,7 +360,7 @@ public sealed class BattleSession
             reports.Add(StepTick().Value);
         }
 
-        return DomainResult.Success<IReadOnlyList<TickExecutionReport>>(reports);
+        return DomainResult.Success<IReadOnlyList<TickExecutionReport>>(Array.AsReadOnly(reports.ToArray()));
     }
 
     public SectorRadarSnapshot CaptureRadarSnapshot()
@@ -419,7 +424,7 @@ public sealed class BattleSession
 
     private static PeriodicSensorPolicy CreateDefaultSensorPolicy(SectorBounds bounds, TimeProvider timeProvider)
     {
-        double visionRadius = double.Hypot(bounds.Width, bounds.Height);
+        double visionRadius = Math.Min(double.Hypot(bounds.Width, bounds.Height), double.MaxValue);
         SensorProfile profile = SensorProfile.Create(visionRadius, refreshIntervalTicks: 1).Value;
         return PeriodicSensorPolicy.Create(profile, timeProvider).Value;
     }
@@ -428,7 +433,7 @@ public sealed class BattleSession
     {
         if (pendingDamageByShip.TryGetValue(shipId, out int existing))
         {
-            pendingDamageByShip[shipId] = existing + rawDamage;
+            pendingDamageByShip[shipId] = (int)Math.Min((long)existing + rawDamage, int.MaxValue);
         }
         else
         {
@@ -917,7 +922,7 @@ public sealed class BattleSession
             }
 
             (ShipId, WeaponTypeId) cooldownKey = (shipId, weaponTypeId);
-            if (_session._weaponNextReadyTick.TryGetValue(cooldownKey, out int readyTick)
+            if (_session._weaponNextReadyTick.TryGetValue(cooldownKey, out long readyTick)
                 && _session.CurrentTick < readyTick)
             {
                 DomainError cooldownError = new DomainError(
@@ -941,7 +946,7 @@ public sealed class BattleSession
 
             MissileEntity missile = ship.LaunchMissile(_session.NextDeterministicMissileId(), weaponType).Value;
             _session.RegisterMissile(missile);
-            _session._weaponNextReadyTick[cooldownKey] = _session.CurrentTick + weaponType.CooldownTicks + 1;
+            _session._weaponNextReadyTick[cooldownKey] = (long)_session.CurrentTick + weaponType.CooldownTicks + 1L;
 
             _session._rulePipeline.AfterActionCommitted(actionContext);
             DrainEvents(ship.DomainEvents, ship.ClearDomainEvents, _tickEvents);
@@ -1060,7 +1065,7 @@ public sealed class BattleSession
 
         public ICollisionDetector CollisionDetector => _session._collisionDetector;
 
-        public IReadOnlyList<FleetAggregate> Fleets => _session._fleets;
+        public IReadOnlyList<FleetAggregate> Fleets => _session._fleetsView;
 
         public IReadOnlyList<ShipTickTrajectory> ShipTrajectories { get; }
 

@@ -1,3 +1,6 @@
+using System.Text.Json;
+using System.Text.Json.Serialization;
+
 using SpaceBattle.BattleCore.Abstractions;
 using SpaceBattle.BattleCore.Catalogs;
 using SpaceBattle.BattleCore.Commands;
@@ -71,6 +74,14 @@ public sealed class ExtensionPortsTests
         Assert.Throws<ArgumentOutOfRangeException>(() => new BattleActionContext(
             sessionId, 1, fleetId, shipId, RotateShipCommand.CanonicalType, telemetry, BaseTimestamp, recorded.Add,
             RotationDirection.Clockwise, -1));
+        Assert.Throws<ArgumentException>(() => new BattleActionContext(
+            sessionId, 1, fleetId, shipId, MoveShipCommand.CanonicalType, telemetry, default, recorded.Add));
+        Assert.Throws<ArgumentOutOfRangeException>(() => new BattleActionContext(
+            sessionId, 1, fleetId, shipId, RotateShipCommand.CanonicalType, telemetry, BaseTimestamp, recorded.Add,
+            (RotationDirection)99, 1));
+        Assert.Throws<ArgumentException>(() => new BattleActionContext(
+            sessionId, 1, fleetId, shipId, LaunchMissileCommand.CanonicalType, telemetry, BaseTimestamp, recorded.Add,
+            weaponTypeId: default(WeaponTypeId)));
 
         BattleActionContext context = new(
             sessionId,
@@ -145,6 +156,28 @@ public sealed class ExtensionPortsTests
         Assert.Throws<ArgumentNullException>(() => pipeline.BeforeAction(null!));
         Assert.Throws<ArgumentNullException>(() => pipeline.AfterActionCommitted(null!));
         Assert.Throws<ArgumentNullException>(() => pipeline.OnTickPhase(null!));
+    }
+
+    [Fact]
+    public void ActionInterceptionDecision_JsonRoundTrip_ShouldValidateInvariants()
+    {
+        JsonSerializerOptions options = new() { DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingDefault };
+
+        ActionInterceptionDecision allowed = ActionInterceptionDecision.Allow();
+        Assert.Equal(allowed, JsonSerializer.Deserialize<ActionInterceptionDecision>(
+            JsonSerializer.Serialize(allowed, options), options));
+
+        ActionInterceptionDecision blocked = ActionInterceptionDecision.Block(
+            new DomainError("Rule.Blocked", "Blocked."), RuleId.Create("rule-1"));
+        Assert.Equal(blocked, JsonSerializer.Deserialize<ActionInterceptionDecision>(
+            JsonSerializer.Serialize(blocked, options), options));
+
+        Assert.Throws<JsonException>(() => JsonSerializer.Deserialize<ActionInterceptionDecision>(
+            "{\"IsBlocked\":false,\"BlockedByRuleId\":\"rule-1\"}", options));
+        Assert.Throws<JsonException>(() => JsonSerializer.Deserialize<ActionInterceptionDecision>(
+            "{\"IsBlocked\":false,\"Reason\":{\"Code\":\"E\",\"Message\":\"M\"}}", options));
+        Assert.Throws<JsonException>(() => JsonSerializer.Deserialize<ActionInterceptionDecision>(
+            "{\"IsBlocked\":true}", options));
     }
 
     private static ShipTelemetry CreateSampleTelemetry(ShipId shipId, FleetId fleetId)

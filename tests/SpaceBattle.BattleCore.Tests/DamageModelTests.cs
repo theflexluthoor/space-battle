@@ -1,3 +1,7 @@
+using System.Collections.ObjectModel;
+using System.Text.Json;
+using System.Text.Json.Serialization;
+
 using SpaceBattle.BattleCore.Catalogs;
 using SpaceBattle.BattleCore.Damage;
 using SpaceBattle.BattleCore.Entities;
@@ -133,5 +137,49 @@ public sealed class DamageModelTests
         Assert.Equal(0, ship.Shield.Current);
         Assert.Equal(10, ship.Hull.Current);
         Assert.True(ship.IsAlive);
+    }
+
+    [Fact]
+    public void DamageModel_OverflowClampingJsonRoundTripValidationAndEncapsulation_ShouldHold()
+    {
+        JsonSerializerOptions options = new() { DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingDefault };
+        FixedTimeProvider clock = new(BaseTime);
+
+        // Overflow-safe extreme multipliers must clamp to int.MaxValue instead of wrapping negative
+        DamageModelConfig extreme = DamageModelConfig.Create(1e308, 1e308, 0.0).Value;
+        ShieldFirstDamageModel extremeModel = ShieldFirstDamageModel.Create(extreme, clock).Value;
+        Assert.IsType<ReadOnlyCollection<SpaceBattle.Contracts.Events.IDomainEvent>>(extremeModel.DomainEvents);
+
+        DamageBreakdown withShield = extremeModel.CalculateDamage(int.MaxValue, HitPoints.Full(50).Value).Value;
+        Assert.Equal(50, withShield.ShieldDamage);
+        Assert.Equal(int.MaxValue, withShield.HullDamage);
+        Assert.Equal(int.MaxValue, withShield.RawDamage);
+
+        DamageBreakdown noShield = extremeModel.CalculateDamage(int.MaxValue, HitPoints.Create(0, 50).Value).Value;
+        Assert.Equal(0, noShield.ShieldDamage);
+        Assert.Equal(int.MaxValue, noShield.HullDamage);
+
+        // JSON round-trip for DamageModelConfig, DamageBreakdown, DamageModelConfiguredEvent
+        DamageModelConfig config = DamageModelConfig.Standard;
+        Assert.Equal(config, JsonSerializer.Deserialize<DamageModelConfig>(
+            JsonSerializer.Serialize(config, options), options));
+        Assert.Throws<JsonException>(() => JsonSerializer.Serialize(default(DamageModelConfig), options));
+        Assert.Throws<JsonException>(() => JsonSerializer.Deserialize<DamageModelConfig>(
+            "{\"ShieldMultiplier\":0,\"HullMultiplier\":1,\"ShieldPenetrationRatio\":0}", options));
+
+        DamageBreakdown zeroBreakdown = new(0, 0, 0);
+        Assert.Equal(zeroBreakdown, JsonSerializer.Deserialize<DamageBreakdown>(
+            JsonSerializer.Serialize(zeroBreakdown, options), options));
+
+        Guid eventId = Guid.NewGuid();
+        DateTimeOffset offsetTime = new(2026, 12, 5, 13, 0, 0, TimeSpan.FromHours(3));
+        DamageModelConfiguredEvent evt = new(eventId, offsetTime, config);
+        Assert.Equal(TimeSpan.Zero, evt.OccurredAtUtc.Offset);
+        Assert.Equal(evt, JsonSerializer.Deserialize<DamageModelConfiguredEvent>(
+            JsonSerializer.Serialize(evt, options), options));
+
+        Assert.Throws<ArgumentException>(() => new DamageModelConfiguredEvent(Guid.Empty, offsetTime, config));
+        Assert.Throws<ArgumentException>(() => new DamageModelConfiguredEvent(eventId, default, config));
+        Assert.Throws<ArgumentException>(() => new DamageModelConfiguredEvent(eventId, offsetTime, default));
     }
 }

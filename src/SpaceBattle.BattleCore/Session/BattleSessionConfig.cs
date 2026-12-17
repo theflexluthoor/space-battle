@@ -1,3 +1,5 @@
+using System.Text.Json.Serialization;
+
 using SpaceBattle.BattleCore.Primitives;
 using SpaceBattle.Contracts.Identifiers;
 using SpaceBattle.Contracts.Results;
@@ -7,6 +9,7 @@ namespace SpaceBattle.BattleCore.Session;
 /// <summary>
 /// Immutable validated configuration used to initialize a battle session (Context 2 boundary DTO, Flow 3.1).
 /// </summary>
+[JsonConverter(typeof(BattleSessionConfigJsonConverter))]
 public sealed record BattleSessionConfig
 {
     private BattleSessionConfig(

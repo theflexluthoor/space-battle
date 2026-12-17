@@ -1,3 +1,8 @@
+using System.Collections.ObjectModel;
+using System.Text.Json;
+using System.Text.Json.Serialization;
+
+using SpaceBattle.BattleCore.Abstractions;
 using SpaceBattle.BattleCore.Catalogs;
 using SpaceBattle.BattleCore.Entities;
 using SpaceBattle.BattleCore.Policies;
@@ -172,6 +177,64 @@ public sealed class SensorVisibilityTests
         Assert.True(policy.ComputeVisibility(fleet, [fleet], [], tickNumber: -1).IsFailure);
         Assert.True(policy.ComputeVisibility(fleet, [fleet, null!], [], tickNumber: 0).IsFailure);
         Assert.True(policy.ComputeVisibility(fleet, [fleet], [null!], tickNumber: 0).IsFailure);
+    }
+
+    [Fact]
+    public void SensorProfileEventSnapshotAndLargeRadius_ShouldEnforceInvariantsAndAvoidOverflow()
+    {
+        JsonSerializerOptions options = new() { DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingDefault };
+        FixedTimeProvider clock = new(BaseTime);
+
+        SensorProfile profile = SensorProfile.Create(25.0, 2).Value;
+        Assert.Equal(profile, JsonSerializer.Deserialize<SensorProfile>(JsonSerializer.Serialize(profile, options), options));
+        Assert.Throws<JsonException>(() => JsonSerializer.Serialize(default(SensorProfile), options));
+        Assert.Throws<JsonException>(() => JsonSerializer.Deserialize<SensorProfile>(
+            "{\"VisionRadius\":0,\"RefreshIntervalTicks\":1}", options));
+
+        Guid eventId = Guid.NewGuid();
+        DateTimeOffset offsetTime = new(2026, 12, 5, 13, 0, 0, TimeSpan.FromHours(3));
+        SensorProfileConfiguredEvent evt = new(eventId, offsetTime, profile);
+        Assert.Equal(TimeSpan.Zero, evt.OccurredAtUtc.Offset);
+        Assert.Equal(evt, JsonSerializer.Deserialize<SensorProfileConfiguredEvent>(JsonSerializer.Serialize(evt, options), options));
+
+        Assert.Throws<ArgumentException>(() => new SensorProfileConfiguredEvent(Guid.Empty, offsetTime, profile));
+        Assert.Throws<ArgumentException>(() => new SensorProfileConfiguredEvent(eventId, default, profile));
+        Assert.Throws<ArgumentException>(() => new SensorProfileConfiguredEvent(eventId, offsetTime, default));
+
+        // Large VisionRadius > 1.34e154 must NOT overflow VisionRadius^2 to +Infinity and reveal out-of-range enemies
+        ShipClass shipClass = CreatePublishedShipClass();
+        FleetId fleetAId = FleetId.New();
+        FleetId fleetBId = FleetId.New();
+        SpaceShip observer = SpaceShip.Create(
+            ShipId.New(), fleetAId, shipClass, Vector2D.Zero, DiscreteAngle.Create(0, 8).Value, clock).Value;
+        SpaceShip farEnemy = SpaceShip.Create(
+            ShipId.New(), fleetBId, shipClass, Vector2D.Create(3e200, 0.0).Value, DiscreteAngle.Create(0, 8).Value, clock).Value;
+        FleetAggregate fleetA = FleetAggregate.Create(fleetAId, PlayerId.New(), [observer], clock).Value;
+        FleetAggregate fleetB = FleetAggregate.Create(fleetBId, PlayerId.New(), [farEnemy], clock).Value;
+
+        PeriodicSensorPolicy hugeRadiusPolicy = PeriodicSensorPolicy.Create(SensorProfile.Create(1e200, 1).Value, clock).Value;
+        Assert.IsType<ReadOnlyCollection<SpaceBattle.Contracts.Events.IDomainEvent>>(hugeRadiusPolicy.DomainEvents);
+
+        FleetVisibilitySnapshot visibility = hugeRadiusPolicy.ComputeVisibility(fleetA, [fleetA, fleetB], [], 0).Value;
+        Assert.Empty(visibility.VisibleEnemyShips);
+        Assert.IsType<ReadOnlyCollection<ShipTelemetry>>(visibility.VisibleEnemyShips);
+        Assert.IsType<ReadOnlyCollection<MissileTelemetry>>(visibility.VisibleMissiles);
+
+        // Snapshot validation & JSON round-trip
+        ShipTelemetry shipTelemetry = farEnemy.ToTelemetry();
+        FleetVisibilitySnapshot populated = new(fleetAId, 0, [shipTelemetry], []);
+        FleetVisibilitySnapshot roundTripped = JsonSerializer.Deserialize<FleetVisibilitySnapshot>(
+            JsonSerializer.Serialize(populated, options), options)!;
+        Assert.Equal(fleetAId, roundTripped.ObserverFleetId);
+        Assert.Equal(0, roundTripped.ComputedAtTick);
+        Assert.Single(roundTripped.VisibleEnemyShips);
+
+        Assert.Throws<ArgumentException>(() => new FleetVisibilitySnapshot(default, 0, [], []));
+        Assert.Throws<ArgumentOutOfRangeException>(() => new FleetVisibilitySnapshot(fleetAId, -1, [], []));
+        Assert.Throws<ArgumentNullException>(() => new FleetVisibilitySnapshot(fleetAId, 0, null!, []));
+        Assert.Throws<ArgumentException>(() => new FleetVisibilitySnapshot(fleetAId, 0, [null!], []));
+        Assert.Throws<ArgumentNullException>(() => new FleetVisibilitySnapshot(fleetAId, 0, [], null!));
+        Assert.Throws<ArgumentException>(() => new FleetVisibilitySnapshot(fleetAId, 0, [], [null!]));
     }
 
     private static ShipClass CreatePublishedShipClass()

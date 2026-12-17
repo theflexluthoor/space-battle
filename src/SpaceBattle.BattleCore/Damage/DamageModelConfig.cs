@@ -1,3 +1,5 @@
+using System.Text.Json.Serialization;
+
 using SpaceBattle.Contracts.Results;
 
 namespace SpaceBattle.BattleCore.Damage;
@@ -5,6 +7,7 @@ namespace SpaceBattle.BattleCore.Damage;
 /// <summary>
 /// Immutable configuration for a battle damage model (Flow 3.9).
 /// </summary>
+[JsonConverter(typeof(DamageModelConfigJsonConverter))]
 public readonly record struct DamageModelConfig
 {
     public static readonly DamageModelConfig Standard = new(
@@ -25,6 +28,7 @@ public readonly record struct DamageModelConfig
 
     public double ShieldPenetrationRatio { get; }
 
+    [JsonIgnore]
     public bool IsInitialized => ShieldMultiplier > 0.0 && HullMultiplier > 0.0;
 
     public static DomainResult<DamageModelConfig> Create(

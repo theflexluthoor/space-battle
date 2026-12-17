@@ -1,3 +1,5 @@
+using System.Text.Json.Serialization;
+
 using SpaceBattle.BattleCore.Primitives;
 using SpaceBattle.Contracts.Results;
 
@@ -7,6 +9,7 @@ namespace SpaceBattle.BattleCore.Physics;
 /// Continuous linear trajectory of a circular hitbox over a single simulation tick t in [0, 1].
 /// Reusable across ships, missiles, and external environment rules (e.g. meteorites) without inheritance.
 /// </summary>
+[JsonConverter(typeof(SweptCircleJsonConverter))]
 public readonly record struct SweptCircle
 {
     private SweptCircle(Vector2D startPosition, Vector2D endPosition, double radius)
@@ -22,6 +25,7 @@ public readonly record struct SweptCircle
 
     public double Radius { get; }
 
+    [JsonIgnore]
     public Vector2D Displacement => EndPosition - StartPosition;
 
     public static DomainResult<SweptCircle> Create(Vector2D startPosition, Vector2D endPosition, double radius)

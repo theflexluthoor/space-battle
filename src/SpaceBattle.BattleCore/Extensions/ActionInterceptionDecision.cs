@@ -1,3 +1,5 @@
+using System.Text.Json.Serialization;
+
 using SpaceBattle.Contracts.Identifiers;
 using SpaceBattle.Contracts.Results;
 
@@ -7,6 +9,7 @@ namespace SpaceBattle.BattleCore.Extensions;
 /// Immutable decision returned by <see cref="IBattleActionInterceptor.BeforeAction"/>
 /// indicating whether a ship command may proceed or is blocked by a rule (Flow 4.1-4.3, 4.7).
 /// </summary>
+[JsonConverter(typeof(ActionInterceptionDecisionJsonConverter))]
 public readonly record struct ActionInterceptionDecision
 {
     public static readonly ActionInterceptionDecision Allowed = new(
@@ -23,6 +26,7 @@ public readonly record struct ActionInterceptionDecision
 
     public bool IsBlocked { get; }
 
+    [JsonIgnore]
     public bool IsAllowed => !IsBlocked;
 
     public RuleId? BlockedByRuleId { get; }

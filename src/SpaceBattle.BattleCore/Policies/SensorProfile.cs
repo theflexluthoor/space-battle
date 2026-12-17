@@ -1,3 +1,5 @@
+using System.Text.Json.Serialization;
+
 using SpaceBattle.Contracts.Results;
 
 namespace SpaceBattle.BattleCore.Policies;
@@ -5,6 +7,7 @@ namespace SpaceBattle.BattleCore.Policies;
 /// <summary>
 /// Immutable configuration profile for fleet sensors and periodic visibility recalculation (Flow 3.12).
 /// </summary>
+[JsonConverter(typeof(SensorProfileJsonConverter))]
 public readonly record struct SensorProfile
 {
     private SensorProfile(double visionRadius, int refreshIntervalTicks)
@@ -17,6 +20,7 @@ public readonly record struct SensorProfile
 
     public int RefreshIntervalTicks { get; }
 
+    [JsonIgnore]
     public bool IsInitialized => VisionRadius > 0.0 && RefreshIntervalTicks >= 1;
 
     public static DomainResult<SensorProfile> Create(double visionRadius, int refreshIntervalTicks)

@@ -1,3 +1,7 @@
+using System.Collections.ObjectModel;
+using System.Text.Json;
+using System.Text.Json.Serialization;
+
 using SpaceBattle.BattleCore.Abstractions;
 using SpaceBattle.BattleCore.Catalogs;
 using SpaceBattle.BattleCore.Commands;
@@ -859,6 +863,195 @@ public sealed class BattleSessionTests
         Assert.Equal(config.SessionId, cancelledEvent.SessionId);
         Assert.Equal("Readiness.Error", cancelledEvent.ErrorCode);
         Assert.Equal("Bad setup.", cancelledEvent.Reason);
+    }
+
+    [Fact]
+    public void SessionConfigSnapshotsEventsOverflowAndEncapsulation_ShouldEnforceAllInvariants()
+    {
+        JsonSerializerOptions options = new() { DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingDefault };
+        FixedTimeProvider clock = new(BaseTimestamp);
+
+        // 1. BattleSessionConfig JSON round-trip (including default values Seed=0, IsRated=false under WhenWritingDefault)
+        BattleSessionConfig config = BattleSessionConfig.Create(
+            SessionId.New(), SeasonId.Create("s-2026"), StandardArena, maxTicks: 10, seed: 0, isRated: false).Value;
+        Assert.Equal(config, JsonSerializer.Deserialize<BattleSessionConfig>(
+            JsonSerializer.Serialize(config, options), options));
+        Assert.Throws<JsonException>(() => JsonSerializer.Deserialize<BattleSessionConfig>(
+            $"{{\"SessionId\":\"{config.SessionId}\",\"SeasonId\":\"s-2026\",\"SectorBounds\":{{\"MinX\":0,\"MinY\":0,\"MaxX\":10,\"MaxY\":10}},\"MaxTicks\":0,\"Seed\":0,\"IsRated\":false}}",
+            options));
+
+        // 2. Huge SectorBounds default sensor policy diagonal clamp + ReadOnlyCollection encapsulation
+        SectorBounds hugeBounds = SectorBounds.Create(0.0, 1.5e308, 0.0, 1.5e308).Value;
+        BattleSessionConfig hugeConfig = BattleSessionConfig.Create(
+            SessionId.New(), SeasonId.Create("s-huge"), hugeBounds, maxTicks: 5, seed: 1).Value;
+        BattleSession hugeCancelled = BattleSession.CreateCancelled(hugeConfig, new DomainError("E", "M"), clock);
+        Assert.IsType<ReadOnlyCollection<FleetAggregate>>(hugeCancelled.Fleets);
+        Assert.IsType<ReadOnlyCollection<MissileEntity>>(hugeCancelled.ActiveMissiles);
+        Assert.IsType<ReadOnlyCollection<IDomainEvent>>(hugeCancelled.DomainEvents);
+
+        // 3. Pending damage overflow clamp (int.MaxValue + 50 -> int.MaxValue, never negative) and large weapon cooldown overflow
+        WeaponCatalog weapons = new(clock);
+        WeaponTypeId maxCooldownWeaponId = WeaponTypeId.Create("heavy-rail");
+        WeaponType maxCooldownWeapon = WeaponType.Create(
+            maxCooldownWeaponId, "Heavy Rail", damage: 50, missileSpeed: 20.0, blastRadius: 1.0, cooldownTicks: int.MaxValue).Value;
+        _ = weapons.RegisterAndPublish(maxCooldownWeapon);
+
+        ShipClass corvette = CreateShipClass(maxHull: 100, maxShield: 50, speed: 5.0, hitboxRadius: 2.0);
+        FleetId fleetAId = FleetId.Parse("00000000-0000-0000-0000-000000000001");
+        FleetId fleetBId = FleetId.Parse("00000000-0000-0000-0000-000000000002");
+        PlayerId playerA = PlayerId.New();
+        PlayerId playerB = PlayerId.New();
+        ShipId shipA = ShipId.New();
+        ShipId shipB = ShipId.New();
+
+        FleetComposition compA = BuildSingleShipFleet(
+            fleetAId, playerA, shipA, corvette, Vector2D.Create(20.0, 100.0).Value, DiscreteAngle.Create(0, 8).Value);
+        FleetComposition compB = BuildSingleShipFleet(
+            fleetBId, playerB, shipB, corvette, Vector2D.Create(160.0, 100.0).Value, DiscreteAngle.Create(4, 8).Value);
+
+        RecordingRulePipeline overflowPipeline = new(onPhase: ctx =>
+        {
+            if (ctx.Phase == TickPhase.CollisionResolution && ctx.TickNumber == 1)
+            {
+                Assert.True(ctx.QueueShipDamage(shipB, int.MaxValue).IsSuccess);
+                Assert.True(ctx.QueueShipDamage(shipB, 100).IsSuccess);
+            }
+        });
+
+        BattleSession session = BattleSession.Create(
+            CreateConfig(maxTicks: 5),
+            new BattleFleetParticipant(compA, new DelegateBotCommandSource(_ =>
+                [LaunchMissileCommand.Create(shipA, maxCooldownWeaponId).Value])),
+            new BattleFleetParticipant(compB, new DelegateBotCommandSource(_ => [])),
+            weapons,
+            clock,
+            new BattleSessionPolicies { RulePipeline = overflowPipeline });
+
+        Assert.IsType<ReadOnlyCollection<FleetAggregate>>(session.Fleets);
+        Assert.IsType<ReadOnlyCollection<MissileEntity>>(session.ActiveMissiles);
+        Assert.IsType<ReadOnlyCollection<IDomainEvent>>(session.DomainEvents);
+
+        TickExecutionReport tick1 = session.StepTick().Value;
+        Assert.False(session.Fleets[1].Ships[0].IsAlive);
+        Assert.Equal(BattleSessionStatus.Completed, tick1.Status);
+        Assert.IsType<ReadOnlyCollection<IDomainEvent>>(tick1.TickEvents);
+
+        // Verify huge weapon cooldown does not wrap negative on tick 2
+        BattleSession cooldownSession = BattleSession.Create(
+            CreateConfig(maxTicks: 5),
+            new BattleFleetParticipant(compA, new DelegateBotCommandSource(_ =>
+                [LaunchMissileCommand.Create(shipA, maxCooldownWeaponId).Value])),
+            new BattleFleetParticipant(compB, new DelegateBotCommandSource(_ => [])),
+            weapons,
+            clock);
+        _ = cooldownSession.StepTick().Value;
+        TickExecutionReport cdTick2 = cooldownSession.StepTick().Value;
+        Assert.Contains(cdTick2.TickEvents.OfType<BattleCommandRejectedEvent>(),
+            static e => e.ErrorCode == "BattleSession.WeaponOnCooldown");
+
+        // 4. SectorRadarSnapshot JSON round-trip & Read Model constructor validation
+        SectorRadarSnapshot radar = cooldownSession.CaptureRadarSnapshot();
+        SectorRadarSnapshot roundTrippedRadar = JsonSerializer.Deserialize<SectorRadarSnapshot>(
+            JsonSerializer.Serialize(radar, options), options)!;
+        Assert.Equal(radar.SessionId, roundTrippedRadar.SessionId);
+        Assert.Equal(radar.TickNumber, roundTrippedRadar.TickNumber);
+        Assert.Equal(radar.Status, roundTrippedRadar.Status);
+        Assert.Equal(2, roundTrippedRadar.Fleets.Count);
+
+        FleetVisibilitySnapshot vis = radar.Fleets[0].Visibility;
+        Assert.Throws<ArgumentException>(() => new FleetTelemetrySnapshot(default, playerA, 0, 1, false, [], vis));
+        Assert.Throws<ArgumentException>(() => new FleetTelemetrySnapshot(fleetAId, default, 0, 1, false, [], vis));
+        Assert.Throws<ArgumentOutOfRangeException>(() => new FleetTelemetrySnapshot(fleetAId, playerA, -1, 1, false, [], vis));
+        Assert.Throws<ArgumentOutOfRangeException>(() => new FleetTelemetrySnapshot(fleetAId, playerA, 2, 1, false, [], vis));
+        Assert.Throws<ArgumentNullException>(() => new FleetTelemetrySnapshot(fleetAId, playerA, 0, 1, false, [], null!));
+        Assert.Throws<ArgumentNullException>(() => new FleetTelemetrySnapshot(fleetAId, playerA, 0, 1, false, null!, vis));
+        Assert.Throws<ArgumentException>(() => new FleetTelemetrySnapshot(fleetAId, playerA, 0, 1, false, [null!], vis));
+
+        BattleOutcomeEvaluation inProgress = BattleOutcomeEvaluation.InProgress();
+        Assert.Throws<ArgumentException>(() => new SectorRadarSnapshot(default, 0, BattleSessionStatus.Running, StandardArena, [], [], inProgress));
+        Assert.Throws<ArgumentOutOfRangeException>(() => new SectorRadarSnapshot(config.SessionId, -1, BattleSessionStatus.Running, StandardArena, [], [], inProgress));
+        Assert.Throws<ArgumentOutOfRangeException>(() => new SectorRadarSnapshot(config.SessionId, 0, (BattleSessionStatus)99, StandardArena, [], [], inProgress));
+        Assert.Throws<ArgumentException>(() => new SectorRadarSnapshot(config.SessionId, 0, BattleSessionStatus.Running, default, [], [], inProgress));
+        Assert.Throws<ArgumentNullException>(() => new SectorRadarSnapshot(config.SessionId, 0, BattleSessionStatus.Running, StandardArena, [], [], null!));
+        Assert.Throws<ArgumentNullException>(() => new SectorRadarSnapshot(config.SessionId, 0, BattleSessionStatus.Running, StandardArena, null!, [], inProgress));
+        Assert.Throws<ArgumentException>(() => new SectorRadarSnapshot(config.SessionId, 0, BattleSessionStatus.Running, StandardArena, [null!], [], inProgress));
+        Assert.Throws<ArgumentNullException>(() => new SectorRadarSnapshot(config.SessionId, 0, BattleSessionStatus.Running, StandardArena, [], null!, inProgress));
+        Assert.Throws<ArgumentException>(() => new SectorRadarSnapshot(config.SessionId, 0, BattleSessionStatus.Running, StandardArena, [], [null!], inProgress));
+
+        Assert.Throws<ArgumentException>(() => new TickExecutionReport(default, 0, BattleSessionStatus.Running, inProgress, radar, [], null));
+        Assert.Throws<ArgumentOutOfRangeException>(() => new TickExecutionReport(config.SessionId, -1, BattleSessionStatus.Running, inProgress, radar, [], null));
+        Assert.Throws<ArgumentOutOfRangeException>(() => new TickExecutionReport(config.SessionId, 0, (BattleSessionStatus)99, inProgress, radar, [], null));
+        Assert.Throws<ArgumentNullException>(() => new TickExecutionReport(config.SessionId, 0, BattleSessionStatus.Running, null!, radar, [], null));
+        Assert.Throws<ArgumentNullException>(() => new TickExecutionReport(config.SessionId, 0, BattleSessionStatus.Running, inProgress, null!, [], null));
+        Assert.Throws<ArgumentNullException>(() => new TickExecutionReport(config.SessionId, 0, BattleSessionStatus.Running, inProgress, radar, null!, null));
+        Assert.Throws<ArgumentException>(() => new TickExecutionReport(config.SessionId, 0, BattleSessionStatus.Running, inProgress, radar, [null!], null));
+
+        // 5. All 6 session domain events: UTC normalization, JSON round-trip, invariant validation
+        Guid eventId = Guid.NewGuid();
+        DateTimeOffset offsetTime = new(2026, 12, 9, 13, 0, 0, TimeSpan.FromHours(3));
+        RuleId ruleId = RuleId.Create("fuel");
+
+        BattleSessionInitializedEvent initEvt = new(eventId, offsetTime, config.SessionId, config.SeasonId, fleetAId, playerA, fleetBId, playerB, 10, 0, false);
+        Assert.Equal(TimeSpan.Zero, initEvt.OccurredAtUtc.Offset);
+        Assert.Equal(initEvt, JsonSerializer.Deserialize<BattleSessionInitializedEvent>(JsonSerializer.Serialize(initEvt, options), options));
+        Assert.Throws<ArgumentException>(() => new BattleSessionInitializedEvent(Guid.Empty, offsetTime, config.SessionId, config.SeasonId, fleetAId, playerA, fleetBId, playerB, 10, 0, false));
+        Assert.Throws<ArgumentException>(() => new BattleSessionInitializedEvent(eventId, default, config.SessionId, config.SeasonId, fleetAId, playerA, fleetBId, playerB, 10, 0, false));
+        Assert.Throws<ArgumentException>(() => new BattleSessionInitializedEvent(eventId, offsetTime, default, config.SeasonId, fleetAId, playerA, fleetBId, playerB, 10, 0, false));
+        Assert.Throws<ArgumentException>(() => new BattleSessionInitializedEvent(eventId, offsetTime, config.SessionId, default, fleetAId, playerA, fleetBId, playerB, 10, 0, false));
+        Assert.Throws<ArgumentException>(() => new BattleSessionInitializedEvent(eventId, offsetTime, config.SessionId, config.SeasonId, default, playerA, fleetBId, playerB, 10, 0, false));
+        Assert.Throws<ArgumentException>(() => new BattleSessionInitializedEvent(eventId, offsetTime, config.SessionId, config.SeasonId, fleetAId, default, fleetBId, playerB, 10, 0, false));
+        Assert.Throws<ArgumentException>(() => new BattleSessionInitializedEvent(eventId, offsetTime, config.SessionId, config.SeasonId, fleetAId, playerA, default, playerB, 10, 0, false));
+        Assert.Throws<ArgumentException>(() => new BattleSessionInitializedEvent(eventId, offsetTime, config.SessionId, config.SeasonId, fleetAId, playerA, fleetBId, default, 10, 0, false));
+        Assert.Throws<ArgumentOutOfRangeException>(() => new BattleSessionInitializedEvent(eventId, offsetTime, config.SessionId, config.SeasonId, fleetAId, playerA, fleetBId, playerB, 0, 0, false));
+
+        BattleSessionCancelledEvent cancelEvt = new(eventId, offsetTime, config.SessionId, "Err", "Msg");
+        Assert.Equal(cancelEvt, JsonSerializer.Deserialize<BattleSessionCancelledEvent>(JsonSerializer.Serialize(cancelEvt, options), options));
+        Assert.Throws<ArgumentException>(() => new BattleSessionCancelledEvent(Guid.Empty, offsetTime, config.SessionId, "Err", "Msg"));
+        Assert.Throws<ArgumentException>(() => new BattleSessionCancelledEvent(eventId, default, config.SessionId, "Err", "Msg"));
+        Assert.Throws<ArgumentException>(() => new BattleSessionCancelledEvent(eventId, offsetTime, default, "Err", "Msg"));
+        Assert.Throws<ArgumentException>(() => new BattleSessionCancelledEvent(eventId, offsetTime, config.SessionId, " ", "Msg"));
+        Assert.Throws<ArgumentException>(() => new BattleSessionCancelledEvent(eventId, offsetTime, config.SessionId, "Err", " "));
+
+        BattleTickIncrementedEvent tickEvt = new(eventId, offsetTime, config.SessionId, 0);
+        Assert.Equal(tickEvt, JsonSerializer.Deserialize<BattleTickIncrementedEvent>(JsonSerializer.Serialize(tickEvt, options), options));
+        Assert.Throws<ArgumentException>(() => new BattleTickIncrementedEvent(Guid.Empty, offsetTime, config.SessionId, 0));
+        Assert.Throws<ArgumentException>(() => new BattleTickIncrementedEvent(eventId, default, config.SessionId, 0));
+        Assert.Throws<ArgumentException>(() => new BattleTickIncrementedEvent(eventId, offsetTime, default, 0));
+        Assert.Throws<ArgumentOutOfRangeException>(() => new BattleTickIncrementedEvent(eventId, offsetTime, config.SessionId, -1));
+
+        BattleCommandBlockedEvent blockEvt = new(eventId, offsetTime, config.SessionId, 0, fleetAId, shipA, "Move", ruleId, "Err", "Msg");
+        Assert.Equal(blockEvt, JsonSerializer.Deserialize<BattleCommandBlockedEvent>(JsonSerializer.Serialize(blockEvt, options), options));
+        Assert.Throws<ArgumentException>(() => new BattleCommandBlockedEvent(Guid.Empty, offsetTime, config.SessionId, 0, fleetAId, shipA, "Move", null, "Err", "Msg"));
+        Assert.Throws<ArgumentException>(() => new BattleCommandBlockedEvent(eventId, default, config.SessionId, 0, fleetAId, shipA, "Move", null, "Err", "Msg"));
+        Assert.Throws<ArgumentException>(() => new BattleCommandBlockedEvent(eventId, offsetTime, default, 0, fleetAId, shipA, "Move", null, "Err", "Msg"));
+        Assert.Throws<ArgumentOutOfRangeException>(() => new BattleCommandBlockedEvent(eventId, offsetTime, config.SessionId, -1, fleetAId, shipA, "Move", null, "Err", "Msg"));
+        Assert.Throws<ArgumentException>(() => new BattleCommandBlockedEvent(eventId, offsetTime, config.SessionId, 0, default, shipA, "Move", null, "Err", "Msg"));
+        Assert.Throws<ArgumentException>(() => new BattleCommandBlockedEvent(eventId, offsetTime, config.SessionId, 0, fleetAId, default, "Move", null, "Err", "Msg"));
+        Assert.Throws<ArgumentException>(() => new BattleCommandBlockedEvent(eventId, offsetTime, config.SessionId, 0, fleetAId, shipA, " ", null, "Err", "Msg"));
+        Assert.Throws<ArgumentException>(() => new BattleCommandBlockedEvent(eventId, offsetTime, config.SessionId, 0, fleetAId, shipA, "Move", default(RuleId), "Err", "Msg"));
+        Assert.Throws<ArgumentException>(() => new BattleCommandBlockedEvent(eventId, offsetTime, config.SessionId, 0, fleetAId, shipA, "Move", null, " ", "Msg"));
+        Assert.Throws<ArgumentException>(() => new BattleCommandBlockedEvent(eventId, offsetTime, config.SessionId, 0, fleetAId, shipA, "Move", null, "Err", " "));
+
+        BattleCommandRejectedEvent rejectEvt = new(eventId, offsetTime, config.SessionId, 0, fleetAId, shipA, "Move", "Err", "Msg");
+        Assert.Equal(rejectEvt, JsonSerializer.Deserialize<BattleCommandRejectedEvent>(JsonSerializer.Serialize(rejectEvt, options), options));
+        Assert.Throws<ArgumentException>(() => new BattleCommandRejectedEvent(Guid.Empty, offsetTime, config.SessionId, 0, fleetAId, shipA, "Move", "Err", "Msg"));
+        Assert.Throws<ArgumentException>(() => new BattleCommandRejectedEvent(eventId, default, config.SessionId, 0, fleetAId, shipA, "Move", "Err", "Msg"));
+        Assert.Throws<ArgumentException>(() => new BattleCommandRejectedEvent(eventId, offsetTime, default, 0, fleetAId, shipA, "Move", "Err", "Msg"));
+        Assert.Throws<ArgumentOutOfRangeException>(() => new BattleCommandRejectedEvent(eventId, offsetTime, config.SessionId, -1, fleetAId, shipA, "Move", "Err", "Msg"));
+        Assert.Throws<ArgumentException>(() => new BattleCommandRejectedEvent(eventId, offsetTime, config.SessionId, 0, default, shipA, "Move", "Err", "Msg"));
+        Assert.Throws<ArgumentException>(() => new BattleCommandRejectedEvent(eventId, offsetTime, config.SessionId, 0, fleetAId, default, "Move", "Err", "Msg"));
+        Assert.Throws<ArgumentException>(() => new BattleCommandRejectedEvent(eventId, offsetTime, config.SessionId, 0, fleetAId, shipA, " ", "Err", "Msg"));
+        Assert.Throws<ArgumentException>(() => new BattleCommandRejectedEvent(eventId, offsetTime, config.SessionId, 0, fleetAId, shipA, "Move", " ", "Msg"));
+        Assert.Throws<ArgumentException>(() => new BattleCommandRejectedEvent(eventId, offsetTime, config.SessionId, 0, fleetAId, shipA, "Move", "Err", " "));
+
+        BattleOutcomeEvaluation finishedOutcome = BattleOutcomeEvaluation.Draw(VictoryDrawReason.MutualDestruction);
+        BattleSessionFinishedEvent finishEvt = new(eventId, offsetTime, config.SessionId, 0, finishedOutcome);
+        Assert.Equal(finishEvt, JsonSerializer.Deserialize<BattleSessionFinishedEvent>(JsonSerializer.Serialize(finishEvt, options), options));
+        Assert.Throws<ArgumentException>(() => new BattleSessionFinishedEvent(Guid.Empty, offsetTime, config.SessionId, 0, finishedOutcome));
+        Assert.Throws<ArgumentException>(() => new BattleSessionFinishedEvent(eventId, default, config.SessionId, 0, finishedOutcome));
+        Assert.Throws<ArgumentException>(() => new BattleSessionFinishedEvent(eventId, offsetTime, default, 0, finishedOutcome));
+        Assert.Throws<ArgumentOutOfRangeException>(() => new BattleSessionFinishedEvent(eventId, offsetTime, config.SessionId, -1, finishedOutcome));
+        Assert.Throws<ArgumentNullException>(() => new BattleSessionFinishedEvent(eventId, offsetTime, config.SessionId, 0, null!));
     }
 
     private static BattleSessionConfig CreateConfig(int maxTicks = 20, int seed = 42)

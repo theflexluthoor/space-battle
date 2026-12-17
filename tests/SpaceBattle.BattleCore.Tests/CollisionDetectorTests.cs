@@ -1,3 +1,6 @@
+using System.Text.Json;
+using System.Text.Json.Serialization;
+
 using SpaceBattle.BattleCore.Physics;
 using SpaceBattle.BattleCore.Primitives;
 using SpaceBattle.Contracts.Identifiers;
@@ -185,5 +188,108 @@ public sealed class CollisionDetectorTests
         Assert.Equal(0.25, hitEvent.TimeOfImpact);
         Assert.Equal(point, hitEvent.ContactPoint);
         Assert.Equal(40, hitEvent.RawDamage);
+    }
+
+    [Fact]
+    public void Detect_LargeCoordinatesCatastrophicCancellationAndMovingPoints_ShouldStayNumericallyStable()
+    {
+        // High coordinates (1e80): old quadratic formulation overflowed to NaN
+        SweptCircle farMissile = SweptCircle.Create(
+            Vector2D.Create(0.0, 0.0).Value,
+            Vector2D.Create(2e80, 0.0).Value,
+            radius: 1.0).Value;
+        SweptCircle farShip = SweptCircle.Create(
+            Vector2D.Create(1e80, 0.0).Value,
+            Vector2D.Create(1e80, 0.0).Value,
+            radius: 1.0).Value;
+        CollisionResult farHit = _detector.Detect(farMissile, farShip);
+        Assert.True(farHit.HasCollided);
+        Assert.InRange(farHit.TimeOfImpact, 0.499, 0.501);
+
+        // Catastrophic cancellation regression: |p|=1e8, miss by 1.2 > combinedRadius 1.0 must NOT hit
+        SweptCircle nearMiss = SweptCircle.Create(
+            Vector2D.Create(0.0, 1.2).Value,
+            Vector2D.Create(2e8, 1.2).Value,
+            radius: 0.5).Value;
+        SweptCircle offsetTarget = SweptCircle.Create(
+            Vector2D.Create(1e8, 0.0).Value,
+            Vector2D.Create(1e8, 0.0).Value,
+            radius: 0.5).Value;
+        Assert.False(_detector.Detect(nearMiss, offsetTarget).HasCollided);
+
+        // Two moving zero-radius points colliding head-on (covers combinedRadius == 0.0 path)
+        SweptCircle movingPointA = SweptCircle.Create(
+            Vector2D.Create(0.0, 0.0).Value,
+            Vector2D.Create(10.0, 0.0).Value,
+            radius: 0.0).Value;
+        SweptCircle movingPointB = SweptCircle.Create(
+            Vector2D.Create(10.0, 0.0).Value,
+            Vector2D.Create(0.0, 0.0).Value,
+            radius: 0.0).Value;
+        CollisionResult pointHit = _detector.Detect(movingPointA, movingPointB);
+        Assert.True(pointHit.HasCollided);
+        Assert.Equal(0.5, pointHit.TimeOfImpact, precision: 6);
+        Assert.Equal(Vector2D.Create(5.0, 0.0).Value, pointHit.ContactPoint);
+    }
+
+    [Fact]
+    public void PhysicsValueObjectsAndEvents_JsonRoundTripAndValidation_ShouldEnforceInvariants()
+    {
+        JsonSerializerOptions options = new() { DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingDefault };
+
+        SweptCircle circle = SweptCircle.Create(Vector2D.Zero, Vector2D.Create(10.0, 0.0).Value, 0.0).Value;
+        SweptCircle roundTrippedCircle = JsonSerializer.Deserialize<SweptCircle>(
+            JsonSerializer.Serialize(circle, options), options);
+        Assert.Equal(circle, roundTrippedCircle);
+        Assert.Throws<JsonException>(() => JsonSerializer.Deserialize<SweptCircle>(
+            "{\"StartPosition\":{\"X\":0,\"Y\":0},\"EndPosition\":{\"X\":1,\"Y\":0},\"Radius\":-1}", options));
+
+        CollisionResult none = CollisionResult.None;
+        Assert.Equal(none, JsonSerializer.Deserialize<CollisionResult>(JsonSerializer.Serialize(none, options), options));
+        CollisionResult hit = CollisionResult.Hit(0.0, Vector2D.Zero);
+        Assert.Equal(hit, JsonSerializer.Deserialize<CollisionResult>(JsonSerializer.Serialize(hit, options), options));
+        Assert.Throws<JsonException>(() => JsonSerializer.Deserialize<CollisionResult>(
+            "{\"HasCollided\":false,\"TimeOfImpact\":0.5,\"ContactPoint\":{\"X\":0,\"Y\":0}}", options));
+        Assert.Throws<JsonException>(() => JsonSerializer.Deserialize<CollisionResult>(
+            "{\"HasCollided\":false,\"TimeOfImpact\":0,\"ContactPoint\":{\"X\":1,\"Y\":0}}", options));
+        Assert.Throws<JsonException>(() => JsonSerializer.Deserialize<CollisionResult>(
+            "{\"HasCollided\":true,\"TimeOfImpact\":1.5,\"ContactPoint\":{\"X\":0,\"Y\":0}}", options));
+        Assert.Throws<JsonException>(() => JsonSerializer.Deserialize<CollisionResult>(
+            "{\"HasCollided\":true,\"TimeOfImpact\":-0.1,\"ContactPoint\":{\"X\":0,\"Y\":0}}", options));
+
+        Guid eventId = Guid.NewGuid();
+        DateTimeOffset offsetTime = new(2026, 12, 5, 13, 0, 0, TimeSpan.FromHours(3));
+        Vector2D point = Vector2D.Create(4.0, 2.0).Value;
+        MissileId missileId = MissileId.New();
+        ShipId shipId = ShipId.New();
+        FleetId fleetId = FleetId.New();
+
+        CollisionDetectedEvent collision = new(eventId, offsetTime, 0, 0.0, point);
+        Assert.Equal(TimeSpan.Zero, collision.OccurredAtUtc.Offset);
+        Assert.Equal(collision, JsonSerializer.Deserialize<CollisionDetectedEvent>(
+            JsonSerializer.Serialize(collision, options), options));
+
+        Assert.Throws<ArgumentException>(() => new CollisionDetectedEvent(Guid.Empty, offsetTime, 0, 0.5, point));
+        Assert.Throws<ArgumentException>(() => new CollisionDetectedEvent(eventId, default, 0, 0.5, point));
+        Assert.Throws<ArgumentOutOfRangeException>(() => new CollisionDetectedEvent(eventId, offsetTime, -1, 0.5, point));
+        Assert.Throws<ArgumentOutOfRangeException>(() => new CollisionDetectedEvent(eventId, offsetTime, 0, -0.1, point));
+        Assert.Throws<ArgumentOutOfRangeException>(() => new CollisionDetectedEvent(eventId, offsetTime, 0, 1.1, point));
+        Assert.Throws<ArgumentOutOfRangeException>(() => new CollisionDetectedEvent(eventId, offsetTime, 0, double.NaN, point));
+
+        DirectHitRecordedEvent directHit = new(eventId, offsetTime, 0, missileId, shipId, fleetId, 0.0, point, 10);
+        Assert.Equal(TimeSpan.Zero, directHit.OccurredAtUtc.Offset);
+        Assert.Equal(directHit, JsonSerializer.Deserialize<DirectHitRecordedEvent>(
+            JsonSerializer.Serialize(directHit, options), options));
+
+        Assert.Throws<ArgumentException>(() => new DirectHitRecordedEvent(Guid.Empty, offsetTime, 0, missileId, shipId, fleetId, 0.5, point, 10));
+        Assert.Throws<ArgumentException>(() => new DirectHitRecordedEvent(eventId, default, 0, missileId, shipId, fleetId, 0.5, point, 10));
+        Assert.Throws<ArgumentOutOfRangeException>(() => new DirectHitRecordedEvent(eventId, offsetTime, -1, missileId, shipId, fleetId, 0.5, point, 10));
+        Assert.Throws<ArgumentException>(() => new DirectHitRecordedEvent(eventId, offsetTime, 0, default, shipId, fleetId, 0.5, point, 10));
+        Assert.Throws<ArgumentException>(() => new DirectHitRecordedEvent(eventId, offsetTime, 0, missileId, default, fleetId, 0.5, point, 10));
+        Assert.Throws<ArgumentException>(() => new DirectHitRecordedEvent(eventId, offsetTime, 0, missileId, shipId, default, 0.5, point, 10));
+        Assert.Throws<ArgumentOutOfRangeException>(() => new DirectHitRecordedEvent(eventId, offsetTime, 0, missileId, shipId, fleetId, -0.1, point, 10));
+        Assert.Throws<ArgumentOutOfRangeException>(() => new DirectHitRecordedEvent(eventId, offsetTime, 0, missileId, shipId, fleetId, 1.1, point, 10));
+        Assert.Throws<ArgumentOutOfRangeException>(() => new DirectHitRecordedEvent(eventId, offsetTime, 0, missileId, shipId, fleetId, double.NaN, point, 10));
+        Assert.Throws<ArgumentOutOfRangeException>(() => new DirectHitRecordedEvent(eventId, offsetTime, 0, missileId, shipId, fleetId, 0.5, point, 0));
     }
 }

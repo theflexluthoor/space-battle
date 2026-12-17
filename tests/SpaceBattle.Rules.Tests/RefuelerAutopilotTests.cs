@@ -369,10 +369,14 @@ public sealed class RefuelerAutopilotTests
         StubTickPhaseContext approachTimeoutCtx = new(TickPhase.EnvironmentMovement, 7, Arena, [fleet]);
         autopilot.Advance(approachTimeoutCtx);
         Assert.Equal(RefuelerStateKind.Cooldown, activeUnit.StateKind);
-        Assert.Equal(RefuelerAbortReason.ApproachTimeout, Assert.Single(approachTimeoutCtx.RecordedEvents.OfType<RefuelerApproachAbortedEvent>()).Reason);
+        Assert.Equal(2, approachTimeoutCtx.RecordedEvents.Count);
+        Assert.IsType<RefuelerMovedEvent>(approachTimeoutCtx.RecordedEvents[0]);
+        RefuelerApproachAbortedEvent timeoutAbort = Assert.IsType<RefuelerApproachAbortedEvent>(approachTimeoutCtx.RecordedEvents[1]);
+        Assert.Equal(RefuelerAbortReason.ApproachTimeout, timeoutAbort.Reason);
 
-        // 5) Docking abort with OutOfRange when MaxApproachTicks is hit directly in DockingState (MaxApproachTicks = 1).
-        RefuelerConfig strictConfig = RefuelerConfig.Create(20, 6.0, 5.0, 10, 0.6, maxApproachTicks: 1, cooldownTicks: 2).Value;
+        // 5) Docking abort with OutOfRange when MaxApproachTicks is hit directly in DockingState (MaxApproachTicks = 1)
+        //    + verify int.MaxValue CooldownTicks does not wrap negative and bypass HS-8 per-target cooldown.
+        RefuelerConfig strictConfig = RefuelerConfig.Create(20, 6.0, 5.0, 10, 0.6, maxApproachTicks: 1, cooldownTicks: int.MaxValue).Value;
         RefuelerUnit strictUnit = RefuelerUnit.CreateFull(RefuelerId.New(), fleetId, Vector2D.Create(32.0, 50.0).Value, strictConfig, clock).Value;
         RefuelerAutopilot strictAutopilot = new(fuelRegistry, selector);
         Assert.True(strictAutopilot.RegisterUnit(strictUnit).IsSuccess);
@@ -383,6 +387,8 @@ public sealed class RefuelerAutopilotTests
         StubTickPhaseContext dockingOutOfRangeCtx = new(TickPhase.EnvironmentMovement, 9, Arena, [fleet]);
         strictAutopilot.Advance(dockingOutOfRangeCtx);
         Assert.Equal(RefuelerStateKind.Cooldown, strictUnit.StateKind);
+        Assert.True(strictUnit.IsTargetOnCooldown(targetShipId, currentTick: 10));
+        Assert.True(strictUnit.IsTargetOnCooldown(targetShipId, currentTick: int.MaxValue));
         Assert.Equal(RefuelerAbortReason.OutOfRange, Assert.Single(dockingOutOfRangeCtx.RecordedEvents.OfType<RefuelerApproachAbortedEvent>()).Reason);
 
         // 6) Transferring -> target flees out of range right before transfer -> OutOfRange abort (NO transfer occurs!).

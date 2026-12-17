@@ -71,6 +71,7 @@ public static class RefuelerStates
 
             RefuelerUnit unit = stepContext.Unit;
             _ = unit.MoveTowards(targetShip.Position, stepContext.SectorBounds);
+            stepContext.DrainUnitEvents();
 
             double distance = unit.Position.DistanceTo(targetShip.Position);
             if (distance <= unit.Configuration.DockingRadius)

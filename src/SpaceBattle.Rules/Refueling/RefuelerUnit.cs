@@ -16,7 +16,7 @@ namespace SpaceBattle.Rules.Refueling;
 public sealed class RefuelerUnit
 {
     private readonly List<IDomainEvent> _domainEvents = [];
-    private readonly Dictionary<ShipId, int> _targetCooldownUntilTick = [];
+    private readonly Dictionary<ShipId, long> _targetCooldownUntilTick = [];
     private readonly TimeProvider _timeProvider;
     private IRefuelerState _state;
 
@@ -123,7 +123,7 @@ public sealed class RefuelerUnit
 
     public bool IsTargetOnCooldown(ShipId shipId, int currentTick)
     {
-        return _targetCooldownUntilTick.TryGetValue(shipId, out int cooldownUntilTick)
+        return _targetCooldownUntilTick.TryGetValue(shipId, out long cooldownUntilTick)
             && currentTick <= cooldownUntilTick;
     }
 
@@ -266,7 +266,7 @@ public sealed class RefuelerUnit
 
         if (putTargetOnCooldown)
         {
-            _targetCooldownUntilTick[CurrentTargetShipId!.Value] = currentTick + Configuration.CooldownTicks + 1;
+            _targetCooldownUntilTick[CurrentTargetShipId!.Value] = (long)currentTick + Configuration.CooldownTicks + 1L;
             CooldownRemainingTicks = 1;
         }
         else

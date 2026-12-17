@@ -137,6 +137,17 @@ public sealed class RefuelerStepContext
         Unit.AbortCurrentAttempt(TickNumber, putTargetOnCooldown);
     }
 
+    public void DrainUnitEvents()
+    {
+        IReadOnlyList<IDomainEvent> events = Unit.DomainEvents;
+        for (int i = 0; i < events.Count; i++)
+        {
+            _tickContext.RecordDomainEvent(events[i]);
+        }
+
+        Unit.ClearDomainEvents();
+    }
+
     public void DrainTankEvents(ShipFuelTank targetTank)
     {
         IReadOnlyList<IDomainEvent> events = targetTank.DomainEvents;

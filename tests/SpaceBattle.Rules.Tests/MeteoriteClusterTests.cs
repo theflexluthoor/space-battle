@@ -698,6 +698,60 @@ public sealed class MeteoriteClusterTests
         Assert.Single(tieCtx.DeactivatedMissiles);
         Assert.Equal(earlyLowIdMissile, tieCtx.DeactivatedMissiles[0]);
         Assert.Empty(tieCtx.RecordedEvents.OfType<MeteoriteShipCollisionEvent>());
+
+        // 6) Global cross-meteorite chronological ordering:
+        //    rockHighId hits the missile EARLIER (t ~ 0.175) than rockLowId (t ~ 0.775);
+        //    rockHighId must intercept the missile and disintegrate, while rockLowId survives to hit the ship behind!
+        MeteoriteCluster globalOrderCluster = new(clock);
+        MeteoriteId earlyHighIdRock = MeteoriteId.Parse("99999999-0000-0000-0000-000000000009");
+        MeteoriteId lateLowIdRock = MeteoriteId.Parse("11111111-0000-0000-0000-000000000001");
+        Assert.True(globalOrderCluster.AddMeteorite(MeteoriteEntity.Create(
+            earlyHighIdRock, Vector2D.Create(24.0, 50.0).Value, Vector2D.Create(1.0, 0.0).Value, 1.5, 90.0, 0, clock).Value).IsSuccess);
+        Assert.True(globalOrderCluster.AddMeteorite(MeteoriteEntity.Create(
+            lateLowIdRock, Vector2D.Create(49.0, 50.0).Value, Vector2D.Create(5.0, 0.0).Value, 1.5, 90.0, 0, clock).Value).IsSuccess);
+        MeteoriteTickPhaseHook globalOrderHook = new(globalOrderCluster, spawner, destroyOnMissilePolicy);
+        globalOrderHook.OnTickPhase(new StubTickPhaseContext(TickPhase.EnvironmentMovement, 1, Arena, [], [], []));
+
+        ShipId targetBehindId = ShipId.New();
+        FleetAggregate targetBehindFleet = CreateSingleShipFleet(frontFleetId, PlayerId.New(), targetBehindId, Vector2D.Create(54.0, 50.0).Value, clock);
+        MissileId sweepingMissileId = MissileId.New();
+        StubTickPhaseContext globalOrderCtx = new(
+            TickPhase.CollisionResolution,
+            tickNumber: 1,
+            Arena,
+            [targetBehindFleet],
+            [new ShipTickTrajectory(targetBehindId, frontFleetId, SweptCircle.Create(Vector2D.Create(54.0, 50.0).Value, Vector2D.Create(54.0, 50.0).Value, 1.0).Value)],
+            [new MissileTickTrajectory(sweepingMissileId, frontFleetId, SweptCircle.Create(Vector2D.Create(15.0, 50.0).Value, Vector2D.Create(55.0, 50.0).Value, 1.0).Value)]);
+        globalOrderHook.OnTickPhase(globalOrderCtx);
+
+        MeteoriteMissileCollisionEvent interceptedEvt = Assert.Single(globalOrderCtx.RecordedEvents.OfType<MeteoriteMissileCollisionEvent>());
+        Assert.Equal(earlyHighIdRock, interceptedEvt.MeteoriteId);
+        MeteoriteShipCollisionEvent rearShipHitEvt = Assert.Single(globalOrderCtx.RecordedEvents.OfType<MeteoriteShipCollisionEvent>());
+        Assert.Equal(lateLowIdRock, rearShipHitEvt.MeteoriteId);
+        Assert.Equal(targetBehindId, rearShipHitEvt.ShipId);
+
+        // 7) Failed context.DeactivateMissile and context.QueueShipDamage must NOT emit phantom collision events or destroy meteorites.
+        MeteoriteCluster guardCluster = new(clock);
+        MeteoriteId guardRockId = MeteoriteId.New();
+        Assert.True(guardCluster.AddMeteorite(MeteoriteEntity.Create(
+            guardRockId, Vector2D.Create(20.0, 50.0).Value, Vector2D.Create(10.0, 0.0).Value, 1.5, 90.0, 0, clock).Value).IsSuccess);
+        MeteoriteTickPhaseHook guardHook = new(guardCluster, spawner, destroyOnMissilePolicy);
+        guardHook.OnTickPhase(new StubTickPhaseContext(TickPhase.EnvironmentMovement, 1, Arena, [], [], []));
+
+        StubTickPhaseContext failingCtx = new(
+            TickPhase.CollisionResolution,
+            tickNumber: 1,
+            Arena,
+            [frontFleet],
+            [new ShipTickTrajectory(frontShipId, frontFleetId, SweptCircle.Create(Vector2D.Create(25.0, 50.0).Value, Vector2D.Create(25.0, 50.0).Value, 1.0).Value)],
+            [new MissileTickTrajectory(MissileId.New(), frontFleetId, SweptCircle.Create(Vector2D.Create(23.0, 50.0).Value, Vector2D.Create(23.0, 50.0).Value, 1.0).Value)],
+            failDeactivateMissile: true,
+            failQueueShipDamage: true);
+        guardHook.OnTickPhase(failingCtx);
+
+        Assert.Empty(failingCtx.RecordedEvents.OfType<MeteoriteMissileCollisionEvent>());
+        Assert.Empty(failingCtx.RecordedEvents.OfType<MeteoriteShipCollisionEvent>());
+        Assert.True(guardCluster.TryGetActive(guardRockId, out _));
     }
 
     [Fact]
@@ -1321,6 +1375,8 @@ public sealed class MeteoriteClusterTests
     {
         private readonly List<IDomainEvent> _recordedEvents = [];
         private readonly List<MissileId> _deactivatedMissiles = [];
+        private readonly bool _failDeactivateMissile;
+        private readonly bool _failQueueShipDamage;
 
         public StubTickPhaseContext(
             TickPhase phase,
@@ -1328,7 +1384,9 @@ public sealed class MeteoriteClusterTests
             SectorBounds sectorBounds,
             IReadOnlyList<FleetAggregate> fleets,
             IReadOnlyList<ShipTickTrajectory> shipTrajectories,
-            IReadOnlyList<MissileTickTrajectory> missileTrajectories)
+            IReadOnlyList<MissileTickTrajectory> missileTrajectories,
+            bool failDeactivateMissile = false,
+            bool failQueueShipDamage = false)
         {
             SessionId = SessionId.New();
             TickNumber = tickNumber;
@@ -1340,6 +1398,8 @@ public sealed class MeteoriteClusterTests
             Fleets = fleets;
             ShipTrajectories = shipTrajectories;
             MissileTrajectories = missileTrajectories;
+            _failDeactivateMissile = failDeactivateMissile;
+            _failQueueShipDamage = failQueueShipDamage;
         }
 
         public SessionId SessionId { get; }
@@ -1368,11 +1428,18 @@ public sealed class MeteoriteClusterTests
 
         public DomainResult QueueShipDamage(ShipId shipId, int rawDamage)
         {
-            return DomainResult.Success();
+            return _failQueueShipDamage
+                ? DomainResult.Failure("TickPhase.ShipNotAvailable", "Simulated ship damage failure.")
+                : DomainResult.Success();
         }
 
         public DomainResult DeactivateMissile(MissileId missileId, MissileDeactivationReason reason)
         {
+            if (_failDeactivateMissile)
+            {
+                return DomainResult.Failure("TickPhase.MissileNotAvailable", "Simulated missile deactivation failure.");
+            }
+
             _deactivatedMissiles.Add(missileId);
             return DomainResult.Success();
         }

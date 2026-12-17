@@ -2,7 +2,6 @@ using System.Diagnostics.CodeAnalysis;
 
 using SpaceBattle.BattleCore.Entities;
 using SpaceBattle.BattleCore.Extensions;
-using SpaceBattle.Contracts.Events;
 using SpaceBattle.Contracts.Identifiers;
 using SpaceBattle.Contracts.Results;
 using SpaceBattle.Rules.Resources;
@@ -79,14 +78,6 @@ public sealed class RefuelerAutopilot
 
             RefuelerStepContext stepContext = new(context, unit, alliedFleet, FuelRegistry, TargetSelector);
             unit.ExecuteStep(stepContext);
-
-            IReadOnlyList<IDomainEvent> unitEvents = unit.DomainEvents;
-            for (int e = 0; e < unitEvents.Count; e++)
-            {
-                context.RecordDomainEvent(unitEvents[e]);
-            }
-
-            unit.ClearDomainEvents();
         }
     }
 

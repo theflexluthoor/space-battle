@@ -3,13 +3,14 @@ using SpaceBattle.BattleCore.Extensions;
 using SpaceBattle.BattleCore.Physics;
 using SpaceBattle.Contracts.Events;
 using SpaceBattle.Contracts.Identifiers;
+using SpaceBattle.Contracts.Results;
 
 namespace SpaceBattle.Rules.Meteorites;
 
 /// <summary>
 /// Tick phase hook driving meteorite boundary spawning, constant-velocity movement,
 /// continuous collision detection (reusing <see cref="ICollisionDetector"/>), batched ship damage,
-/// missile interception in unified chronological <c>TimeOfImpact</c> order, and out-of-bounds cleanup
+/// missile interception in unified global chronological <c>TimeOfImpact</c> order, and out-of-bounds cleanup
 /// (Flows 4.4, 4.5; OCP + Composition + Polymorphic Dispatch, zero switch).
 /// </summary>
 public sealed class MeteoriteTickPhaseHook : ITickPhaseHook
@@ -78,6 +79,7 @@ public sealed class MeteoriteTickPhaseHook : ITickPhaseHook
 
         Dictionary<ShipId, SpaceShip> shipsById = BuildShipLookup(context.Fleets);
         HashSet<MissileId> interceptedMissiles = [];
+        List<ICollisionCandidate> candidates = [];
 
         for (int i = 0; i < _currentTickTrajectories.Count; i++)
         {
@@ -87,7 +89,23 @@ public sealed class MeteoriteTickPhaseHook : ITickPhaseHook
                 continue;
             }
 
-            ResolveMeteoriteCollisions(context, meteorite, trajectory.Sweep, interceptedMissiles, shipsById);
+            CollectMeteoriteCandidates(context, meteorite, trajectory.Sweep, candidates);
+        }
+
+        if (candidates.Count > 1)
+        {
+            candidates.Sort(CompareCandidates);
+        }
+
+        for (int c = 0; c < candidates.Count; c++)
+        {
+            ICollisionCandidate candidate = candidates[c];
+            if (!candidate.Meteorite.IsActive)
+            {
+                continue;
+            }
+
+            candidate.Apply(context, _cluster, _impactPolicy, interceptedMissiles, shipsById);
         }
 
         _ = _cluster.DeactivateOutOfBounds(context.SectorBounds);
@@ -95,28 +113,20 @@ public sealed class MeteoriteTickPhaseHook : ITickPhaseHook
         _currentTickTrajectories.Clear();
     }
 
-    private void ResolveMeteoriteCollisions(
+    private static void CollectMeteoriteCandidates(
         ITickPhaseContext context,
         MeteoriteEntity meteorite,
         SweptCircle meteoriteSweep,
-        HashSet<MissileId> interceptedMissiles,
-        Dictionary<ShipId, SpaceShip> shipsById)
+        List<ICollisionCandidate> candidates)
     {
-        List<ICollisionCandidate> candidates = [];
-
         IReadOnlyList<MissileTickTrajectory> missiles = context.MissileTrajectories;
         for (int m = 0; m < missiles.Count; m++)
         {
             MissileTickTrajectory missileTrajectory = missiles[m];
-            if (interceptedMissiles.Contains(missileTrajectory.MissileId))
-            {
-                continue;
-            }
-
             CollisionResult hit = context.CollisionDetector.Detect(meteoriteSweep, missileTrajectory.Sweep);
             if (hit.HasCollided)
             {
-                candidates.Add(new MissileCollisionCandidate(missileTrajectory, hit));
+                candidates.Add(new MissileCollisionCandidate(meteorite, missileTrajectory, hit));
             }
         }
 
@@ -127,28 +137,7 @@ public sealed class MeteoriteTickPhaseHook : ITickPhaseHook
             CollisionResult hit = context.CollisionDetector.Detect(meteoriteSweep, shipTrajectory.Sweep);
             if (hit.HasCollided)
             {
-                candidates.Add(new ShipCollisionCandidate(shipTrajectory, hit));
-            }
-        }
-
-        if (candidates.Count > 1)
-        {
-            candidates.Sort(CompareCandidates);
-        }
-
-        for (int c = 0; c < candidates.Count; c++)
-        {
-            bool meteoriteDestroyed = candidates[c].Apply(
-                context,
-                meteorite,
-                _cluster,
-                _impactPolicy,
-                interceptedMissiles,
-                shipsById);
-
-            if (meteoriteDestroyed)
-            {
-                break;
+                candidates.Add(new ShipCollisionCandidate(meteorite, shipTrajectory, hit));
             }
         }
     }
@@ -189,22 +178,29 @@ public sealed class MeteoriteTickPhaseHook : ITickPhaseHook
         }
 
         int kindComparison = left.TieBreakKind.CompareTo(right.TieBreakKind);
-        return kindComparison != 0
-            ? kindComparison
+        if (kindComparison != 0)
+        {
+            return kindComparison;
+        }
+
+        int meteoriteComparison = left.Meteorite.Id.CompareTo(right.Meteorite.Id);
+        return meteoriteComparison != 0
+            ? meteoriteComparison
             : left.TargetId.CompareTo(right.TargetId);
     }
 
     private interface ICollisionCandidate
     {
+        MeteoriteEntity Meteorite { get; }
+
         double TimeOfImpact { get; }
 
         int TieBreakKind { get; }
 
         Guid TargetId { get; }
 
-        bool Apply(
+        void Apply(
             ITickPhaseContext context,
-            MeteoriteEntity meteorite,
             MeteoriteCluster cluster,
             IMeteoriteImpactPolicy impactPolicy,
             HashSet<MissileId> interceptedMissiles,
@@ -212,27 +208,38 @@ public sealed class MeteoriteTickPhaseHook : ITickPhaseHook
     }
 
     private sealed class MissileCollisionCandidate(
+        MeteoriteEntity meteorite,
         MissileTickTrajectory trajectory,
         CollisionResult hit) : ICollisionCandidate
     {
+        public MeteoriteEntity Meteorite => meteorite;
+
         public double TimeOfImpact => hit.TimeOfImpact;
 
         public int TieBreakKind => 0;
 
         public Guid TargetId => trajectory.MissileId.Value;
 
-        public bool Apply(
+        public void Apply(
             ITickPhaseContext context,
-            MeteoriteEntity meteorite,
             MeteoriteCluster cluster,
             IMeteoriteImpactPolicy impactPolicy,
             HashSet<MissileId> interceptedMissiles,
             Dictionary<ShipId, SpaceShip> shipsById)
         {
-            MeteoriteMissileImpactOutcome outcome = impactPolicy.EvaluateMissileImpact(meteorite);
-            _ = context.DeactivateMissile(trajectory.MissileId, MissileDeactivationReason.HitTarget);
-            _ = interceptedMissiles.Add(trajectory.MissileId);
+            if (interceptedMissiles.Contains(trajectory.MissileId))
+            {
+                return;
+            }
 
+            DomainResult deactivation = context.DeactivateMissile(trajectory.MissileId, MissileDeactivationReason.HitTarget);
+            _ = interceptedMissiles.Add(trajectory.MissileId);
+            if (deactivation.IsFailure)
+            {
+                return;
+            }
+
+            MeteoriteMissileImpactOutcome outcome = impactPolicy.EvaluateMissileImpact(meteorite);
             context.RecordDomainEvent(new MeteoriteMissileCollisionEvent(
                 Guid.NewGuid(),
                 context.OccurredAtUtc,
@@ -247,26 +254,25 @@ public sealed class MeteoriteTickPhaseHook : ITickPhaseHook
             if (outcome.DestroyMeteorite)
             {
                 _ = cluster.DeactivateMeteorite(meteorite.Id, MeteoriteDeactivationReason.InterceptedMissile);
-                return true;
             }
-
-            return false;
         }
     }
 
     private sealed class ShipCollisionCandidate(
+        MeteoriteEntity meteorite,
         ShipTickTrajectory trajectory,
         CollisionResult hit) : ICollisionCandidate
     {
+        public MeteoriteEntity Meteorite => meteorite;
+
         public double TimeOfImpact => hit.TimeOfImpact;
 
         public int TieBreakKind => 1;
 
         public Guid TargetId => trajectory.ShipId.Value;
 
-        public bool Apply(
+        public void Apply(
             ITickPhaseContext context,
-            MeteoriteEntity meteorite,
             MeteoriteCluster cluster,
             IMeteoriteImpactPolicy impactPolicy,
             HashSet<MissileId> interceptedMissiles,
@@ -274,11 +280,15 @@ public sealed class MeteoriteTickPhaseHook : ITickPhaseHook
         {
             if (!shipsById.TryGetValue(trajectory.ShipId, out SpaceShip? ship))
             {
-                return false;
+                return;
             }
 
             MeteoriteShipImpactOutcome outcome = impactPolicy.EvaluateShipImpact(meteorite, ship);
-            _ = context.QueueShipDamage(ship.Id, outcome.RawDamage);
+            DomainResult queued = context.QueueShipDamage(ship.Id, outcome.RawDamage);
+            if (queued.IsFailure)
+            {
+                return;
+            }
 
             context.RecordDomainEvent(new MeteoriteShipCollisionEvent(
                 Guid.NewGuid(),
@@ -297,10 +307,7 @@ public sealed class MeteoriteTickPhaseHook : ITickPhaseHook
             if (outcome.DestroyMeteorite)
             {
                 _ = cluster.DeactivateMeteorite(meteorite.Id, MeteoriteDeactivationReason.ImpactedShip);
-                return true;
             }
-
-            return false;
         }
     }
 }

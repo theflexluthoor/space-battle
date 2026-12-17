@@ -64,7 +64,7 @@
 | **08** | `[x]` | Контекст 4 | Шина правил `RuleBus` и порядок плагинов | `4.7`, `HS-9` | Chain of Responsibility, Registry, Builder |
 | **09** | `[x]` | Контекст 4 | Интерцепторы топлива и боекомплекта | `4.1`, `4.2`, `4.3` | Interceptor, Guard, Null Object |
 | **10** | `[x]` | Контекст 4 | Среда боя: метеоритный кластер | `4.4`, `4.5` | Plugin/Hook, Factory, Strategy |
-| **11** | `[ ]` | Контекст 4 | Корабль-заправщик и защита от Deadlock | `4.6`, `HS-8` | State (FSM), Strategy, Mediator |
+| **11** | `[x]` | Контекст 4 | Корабль-заправщик и защита от Deadlock | `4.6`, `HS-8` | State (FSM), Strategy, Mediator |
 | **12** | `[ ]` | Контекст 5 | Профиль, рейтинг, идемпотентность, AB-BA Proxy | `5.1`, `5.3`, `HS-10` | Strategy, Idempotent Receiver, Synchronization Proxy |
 | **13** | `[ ]` | Контекст 5 | Лидерборд, Deadlock-Free Proxy, закрытие сезона | `5.2`, `5.4`, `HS-11` | Synchronization Proxy, CQRS Snapshot, Memento |
 | **14** | `[ ]` | Рантайм | Воркеры потоков и перенос игры на другой поток | Потоковая миграция | Active Object Proxy, State (MoveTo/Stop), Command |
@@ -520,7 +520,7 @@
 ---
 
 #### Шаг 11. Автопилот заправщика и защита от Deadlock (`SpaceBattle.Rules`)
-- **Статус:** `[ ] Не начат`
+- **Статус:** `[x] Выполнен`
 - **Покрытие Event Storming:** Поток `4.6` (Поиск цели, стыковка при `Dist <= R_dock`, перекачка порции топлива); **Hot Spot `HS-8`** (Deadlock стыковки с маневрирующей целью).
 - **Проекты:** `SpaceBattle.Rules`, `tests/SpaceBattle.Rules.Tests`.
 - **Что реализуется:**
@@ -541,10 +541,27 @@
 <details>
 <summary><strong>Отчёт по реализации (для защиты) – Шаг 11</strong></summary>
 
-- **Созданные/изменённые файлы:** _(заполняется после реализации)_
-- **Применённые паттерны и принципы SOLID:** _(заполняется после реализации)_
-- **Закрытые инварианты / риски:** _(заполняется после реализации)_
-- **Тезисы для защиты:** _(заполняется после реализации)_
+- **Созданные/изменённые файлы:**
+  - `src/SpaceBattle.Rules/Refueling/`: `RefuelerId.cs`, `RefuelerStateKind.cs`, `RefuelerAbortReason.cs`, `RefuelerConfig.cs`, `RefuelingTargetCandidate.cs`, `RefuelerTelemetry.cs`, `RefuelerEvents.cs` (`RefuelerTargetAcquiredEvent`, `RefuelerMovedEvent`, `RefuelerDockedEvent`, `RefuelerFuelTransferredEvent`, `RefuelerApproachAbortedEvent`), `IRefuelingTargetSelector.cs`, `LowestFuelTargetSelector.cs`, `IRefuelerState.cs`, `RefuelerStepContext.cs`, `RefuelerStates.cs`, `RefuelerUnit.cs`, `RefuelingServiceMonitor.cs`, `RefuelerJsonConverters.cs` (`RefuelerIdJsonConverter`, `RefuelerConfigJsonConverter`, `RefuelingServiceMonitorJsonConverter`), `RefuelerAutopilot.cs`, `RefuelerTickPhaseHook.cs`, `RefuelerRulePlugin.cs`.
+  - `tests/SpaceBattle.Rules.Tests/`: `RefuelerAutopilotTests.cs` (`7` тестовых наборов: инварианты `Dist <= R_dock`, выбор цели и tie-breaking, все переходы и отмены FSM, JSON round-trip, сквозной цикл дозаправки и сценарий `HS-8` в живой `BattleSession` совместно с `FuelRulePlugin`).
+  - *Контроль OCP по Git-диффу:* ни один продакшен-файл в `SpaceBattle.Contracts`, `SpaceBattle.BattleCore` и ранее завершённых модулях `SpaceBattle.Rules` (`Bus`, `Commands`, `Scoping`, `Transactions`, `Resources`, `Meteorites`) не редактировался; в исполняемом коде `0` `switch`-выражений.
+- **Применённые паттерны и принципы SOLID:**
+  - **Polymorphic State Pattern (`IRefuelerState` + `RefuelerStates`):** конечный автомат `Idle → Approaching → Docking → Transferring → Cooldown` реализован 5 stateless-объектами состояний (`IdleRefuelerState`, `ApproachingRefuelerState`, `DockingRefuelerState`, `TransferringRefuelerState`, `CooldownRefuelerState`) с виртуальным вызовом `_state = _state.Execute(stepContext)` – полностью без `switch` по enum (`LEC05`, `LEC07`).
+  - **Strategy (`IRefuelingTargetSelector`, `LowestFuelTargetSelector`):** детерминированный выбор союзной цели за один проход `O(N)` по приоритету `(FuelRatio ASC, Distance ASC, ShipId ASC)` с исключением «остывающих» целей.
+  - **Mediator (`RefuelerAutopilot` + `RefuelerStepContext`):** координирует `RefuelerUnit` (в каноническом порядке `RefuelerId ASC`), союзную флотилию и `IShipFuelRegistry` (`ShipFuelTank.Refill(...)` + дренирование `FuelRefilledEvent`) без прямой связи с `FuelRulePlugin` (SRP + DIP).
+  - **ISP & Plugin (`RefuelerRulePlugin : IRulePlugin`, `RefuelerTickPhaseHook`):** плагин реализует только `ITickPhaseHook` (`ActionInterceptor == null`, приоритет по умолчанию `40`, `rules.refueler`) с табличной диспетчеризацией фаз (`TickPhase.EnvironmentMovement`), гарантируя отсутствие блокировки манёвров кораблей.
+  - **CQRS Read Model & JSON Round-Trip (`RefuelingServiceMonitor`, `RefuelerTelemetry`, `RefuelerConfig`, `RefuelerJsonConverters`):** неизменяемый канонический снимок состояния службы дозаправки с защитными `Array.AsReadOnly` обёртками, валидацией конструкторов, UTC-нормализацией событий и полной JSON-сериализуемостью (включая `JsonIgnoreCondition.WhenWritingDefault`).
+- **Закрытые инварианты / риски:**
+  - **Поток `4.6` (`Dist <= R_dock` и `FuelReserve >= 0`):** инвариант дистанции проверяется и на уровне конечного автомата (`DockingRefuelerState`, `TransferringRefuelerState`), и жёстко внутри агрегата `RefuelerUnit.TransferFuelTo(...)` (`Refueler.OutOfDockingRange`), исключая перекачку при `Dist > R_dock` и переполнение бака цели.
+  - **Hot Spot `HS-8` (защита от Deadlock и Livelock стыковки):**
+    1. заправщик не блокирует манёвры цели (`ActionInterceptor == null`);
+    2. счётчик неудачных тиков сближения `ApproachTicksElapsed` **не сбрасывается** при срыве стыковки `Docking → Approaching`, исключая бесконечный пинг-понг livelock;
+    3. при достижении `MaxApproachTicks` (или срыве `OutOfRange`) погоня прерывается (`RefuelerApproachAbortedEvent`), цель получает персональный `Cooldown`, и автопилот гарантированно переключается на следующего союзника (доказано в живой `BattleSession` с уклоняющимся перехватчиком и вторым союзником).
+  - **100% Line (`2891/2891`), Branch (`822/822`) & Method (`638/638`) Coverage** (`Release`) по `SpaceBattle.Rules` (`36` тестов), сохранено `100%` по `BattleCore` (`2845/2845`, `101` тест) и `Contracts` (`373/373`, `31` тест), `0` предупреждений в `Release` (`EnforceCodeStyleInBuild=true`), все `14` архитектурных фитнес-тестов зелёные (`183/183` тестов по решению).
+- **Тезисы для защиты:**
+  - *Как в `RefuelerAutopilot` закрыт `HS-8` (и deadlock, и livelock)?* Заправщик не накладывает взаимную блокировку на манёвры цели (`ActionInterceptor == null`), ограничивает погоню `MaxApproachTicks` без сброса счётчика при срыве `Docking → Approaching` (защита от livelock «подпустил и отлетел»), а при таймауте переводит цель в персональный `Cooldown` (`_targetCooldownUntilTick`), позволяя селектору детерминированно переключиться на другого союзника.
+  - *Почему `RefuelerUnit` не взаимодействует напрямую с `FuelRulePlugin`?* Чтобы соблюсти SRP и DIP (паттерн Mediator): оба плагина работают через общий порт `IShipFuelRegistry` / `ShipFuelTank` – подключение или отключение `RefuelerRulePlugin` не требует правок ни в `BattleCore`, ни в `FuelRulePlugin`.
+  - *Зачем конечный автомат сделан через `IRefuelerState`, а не через `switch (StateKind)`?* Для соблюдения OCP и требований курса (`LEC05`, `LEC07`): каждое состояние инкапсулировано в отдельном классе со своей зоной ответственности, а добавление нового состояния (например, возврата на базу за топливом) не требует переписывать существующие состояния.
 
 </details>
 

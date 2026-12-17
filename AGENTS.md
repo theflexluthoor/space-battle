@@ -8,7 +8,7 @@
 
 - `SpaceBattle.Contracts` – не зависит ни от одного доменного проекта и от `SpaceBattle.App`.
 - `SpaceBattle.BattleCore` (Контекст 3) – зависит **только** от `SpaceBattle.Contracts` (запрещены `Rules`, `Tournament`, `App`).
-- `SpaceBattle.Rules` (Контекст 4) – зависит от `SpaceBattle.Contracts` и абстракций `SpaceBattle.BattleCore` (запрещены `Tournament`, `App`).
+- `SpaceBattle.Rules` (Контекст 4) – зависит от `SpaceBattle.Contracts` и абстракций `SpaceBattle.BattleCore` (запрещены `Tournament`, `App`, а также прямая зависимость на `SpaceBattle.BattleCore.Session`).
 - `SpaceBattle.Tournament` (Контекст 5) – зависит **только** от `SpaceBattle.Contracts` (полная изоляция от `BattleCore`, `Rules`, `App`).
 - `SpaceBattle.App` – Composition Root, адаптеры границ `1, 2, 6` и демонстрация.
 - Во всех доменных проектах и `Contracts` запрещена зависимость от `System.Console`.
@@ -30,17 +30,17 @@
    - Углы курса (`DiscreteAngle`) представляются рациональной дробью `Direction / DirectionsNumber` в кольце вычетов `Z_N` (`N >= 2`).
    - Корабль хранит дискретный угол и скалярный модуль скорости, а вектор скорости вычисляет заново на каждом шаге (ошибка округления `O(1)`, никогда не накапливается).
 6. **Конвенции событий и ошибок:**
-   - Все классы `IDomainEvent` и `IIntegrationEvent` обязаны быть `sealed`, оканчиваться на суффикс `Event` и не иметь публичных мутабельных сеттеров (`get;` / `init;`).
+   - Все классы `IDomainEvent` и `IIntegrationEvent` обязаны быть `sealed`, оканчиваться на суффикс `Event`, быть полностью иммутабельными (без публичных мутабельных сеттеров и полей), валидировать инварианты в конструкторе (`EventId != Guid.Empty`, `OccurredAtUtc != default`, `Enum.IsDefined`) и нормализовать `OccurredAtUtc` в UTC.
    - Ожидаемые бизнес-отказы возвращаются через `DomainResult` / `DomainResult<T>`, а не через исключения.
-   - В домене запрещены `DateTime.Now` и `Random.Shared` – используются `TimeProvider` и `IRandomSource`.
+   - В домене и контрактах запрещены `DateTime.Now`, `DateTime.UtcNow`, `DateTimeOffset.Now`, `DateTimeOffset.UtcNow`, `Random.Shared` и `new Random()` без `seed` (проверяется IL-сканером `DomainConventionsTests`) – используются `TimeProvider` и `IRandomSource`.
 7. **JSON-сериализуемость и однопоточность домена:**
-   - Value Objects, агрегаты и команды не содержат несериализуемых инфраструктурных ссылок.
+   - Value Objects, Strongly Typed ID, конфиги, телеметрия, Read Models, команды и события не содержат несериализуемых инфраструктурных ссылок и обязаны поддерживать валидируемый JSON round-trip через `System.Text.Json` (включая `JsonIgnoreCondition.WhenWritingDefault`); внутренние коллекции и `DomainEvents` возвращаются через защитные read-only обёртки (`Array.AsReadOnly`).
    - Агрегаты и внутренние очереди игр остаются однопоточными (Thread Confinement); многопоточность и перенос между потоками инкапсулируются в Deadlock-Free Proxy и воркерах.
 
 ## 3. Стандарты сборки, тестов и Git
 
-- **Конфигурация сборки:** `net10.0`, `Nullable=enable`, `AnalysisLevel=latest-recommended`, `TreatWarningsAsErrors=true`, `.editorconfig`. Сборка в `Release` обязана проходить с `0` предупреждений.
-- **Покрытие кода:** CI требует строго **100% Line Coverage и 100% Branch Coverage** для каждого модуля (`scripts/coverage.cmd` на Windows, `./scripts/coverage.sh` на Linux/macOS).
+- **Конфигурация сборки:** `net10.0`, `Nullable=enable`, `AnalysisLevel=latest-recommended`, `EnforceCodeStyleInBuild=true`, `TreatWarningsAsErrors=true`, `.editorconfig`. Сборка в `Release` обязана проходить с `0` предупреждений.
+- **Покрытие кода:** CI требует строго **100% Line Coverage и 100% Branch Coverage** для каждого модуля в конфигурации `Release` (`scripts/coverage.cmd` на Windows, `./scripts/coverage.sh` на Linux/macOS; скрипты сами выполняют проверку гейта 100%).
 - **Процесс коммитов (OCP-дисциплина):**
   - 1 шаг плана = 1 атомарный коммит по **Conventional Commits**.
   - Предпочитать добавление новых файлов редактированию существующих.

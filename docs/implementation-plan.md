@@ -527,12 +527,12 @@
   - Агрегат `RefuelerUnit` (запас топлива на борту, радиус стыковки `R_dock`, размер порции перекачки, состояние конечного автомата).
   - Стратегия выбора цели `IRefuelingTargetSelector` (поиск союзного корабля с низким уровнем топлива, исключая временно «остывающие» цели).
   - `RefuelerAutopilot` и плагин `RefuelerRulePlugin` (`ITickPhaseHook`):
-    - Конечный автомат состояний: `Idle → Approaching → Docking → Transferring → Cooldown`.
+    - Конечный автомат состояний `Idle → Approaching → Docking → Transferring → Cooldown` реализуется полиморфно через **State Pattern (`IRefuelerState`)** без ручных `switch` по enum-состояниям (`LEC05`, `LEC07`);
     - **Решение `HS-8` (защита от Deadlock):**
       - заправщик не блокирует манёвры цели (отсутствует взаимный lock);
       - если за `MaxApproachTicks` дистанция не сокращается до `R_dock` (цель активно маневрирует), попытка стыковки прерывается с переводом цели в короткий `Cooldown` и переключением на следующего кандидата;
       - детерминированный tie-breaking при равном приоритете целей (по `ShipId`).
-  - Read Model: `RefuelingServiceMonitor`.
+  - Read Model `RefuelingServiceMonitor`, конфиги и доменные события заправщика с валидацией инвариантов, нормализацией UTC и полным JSON round-trip (`System.Text.Json`).
   - Unit-тесты: успешный цикл дозаправки, запрет перекачки при `Dist > R_dock`, выход из бесконечной погони за маневрирующим кораблём (`HS-8`).
 - **Принципы и паттерны:** **State Pattern (Finite State Machine)**, **Strategy**, **Mediator** (координация `RefuelerUnit` и `ShipFuelTank`), **SRP**.
 - **Критерий приёмки:** доказано тестами, что стыковка работает при `Dist <= R_dock` и не зависает на уклоняющейся цели (`HS-8`).
@@ -558,7 +558,8 @@
 - **Проекты:** `SpaceBattle.Tournament`, `tests/SpaceBattle.Tournament.Tests`.
 - **Что реализуется:**
   - Value Object `Rating` (жёсткий инвариант `Value >= 100` с безопасным клампингом нижней границы).
-  - Агрегат `PlayerProfile` (статус `Active` / `DeactivationRequested` / `Deactivated`, заморозка очков, история матчей, доменные события `PlayerRatingUpdated`, `DeactivationRequested`, `PlayerProfileDeactivated`).
+  - Агрегат `PlayerProfile` (полиморфные переходы состояний `Active` / `DeactivationRequested` / `Deactivated` без ручных `switch`, заморозка очков, история матчей, валидируемые доменные события `PlayerRatingUpdatedEvent`, `DeactivationRequestedEvent`, `PlayerProfileDeactivatedEvent`).
+  - Полный JSON round-trip (`System.Text.Json`) для `Rating`, `PlayerProfile`, `PlayerRatedMatchHistory` и доменных событий турнира.
   - Стратегия расчёта рейтинга `IRatingCalculator` + `EloRatingCalculator` (поддержка победы, поражения и ничьей).
   - Политика противодействия сговору `IAntiWinTradingPolicy` + `SlidingWindowAntiWinTradingPolicy` (**решение `HS-10`**: деградация коэффициента прироста при частых повторных боях одной пары оппонентов в окне времени и при подозрительно коротких «сливах» ниже порога тактов).
   - Порты репозиториев и адаптеры в памяти: `IPlayerProfileRepository`, `IProcessedSessionStore`, `IActiveBattleChecker` (порт границы с Контекстом 2/3).
@@ -596,7 +597,7 @@
     - **Lock-free чтения (`CQRS` в памяти):** читатели `Top-100 Leaderboard` получают неизменяемый снимок (`ImmutableArray` snapshot) через `Volatile.Read` за `O(1)` без блокировок;
     - **Плоский `System.Threading.Lock` (.NET 10) без вложенности:** на запись берётся ровно один короткий lock без рекурсивных захватов;
     - **Запрет внешних вызовов под блокировкой:** публикация событий и вызов `IAnalyticsExporter` (`ClickHouse`) выполняются строго *после* освобождения блокировки (исключает обратные вызовы и дедлоки с внешними сервисами).
-  - Завершение сезона (`CloseSeason(SeasonId)`): создание неизменяемого снимка итоговых рангов (`SeasonFinalStandings` – Memento/Snapshot), публикация `SeasonClosedEvent`, запрет дальнейших обновлений в закрытом сезоне.
+  - Завершение сезона (`CloseSeason(SeasonId)`): создание неизменяемого JSON-сериализуемого снимка итоговых рангов (`SeasonFinalStandings` – Memento/Snapshot), публикация валидируемого `SeasonClosedEvent`, запрет дальнейших обновлений в закрытом сезоне.
   - Порт внешней аналитики `IAnalyticsExporter` (абстракция `ClickHouse Analytics` с `InMemoryAnalyticsExporter`).
   - Конкурентный стресс-тест с жёстким таймаутом: `N` параллельных `Task`-ов одновременно завершают матчи и читают `Top-100` → ни одно обновление не потеряно, дедлоков нет, закрытый сезон полностью иммутабелен.
 - **Принципы и паттерны:** **Synchronization & Caching Proxy (Deadlock-Free)**, **CQRS (Immutable Read Model Snapshot)**, **Memento / Snapshot**, **Ports & Adapters**, **SRP**, **LSP**.
@@ -619,21 +620,23 @@
 
 #### Шаг 14. Воркеры исполнения, паттерн State и перенос игры на другой поток (`SpaceBattle.BattleCore` / `Execution`)
 - **Статус:** `[ ] Не начат`
-- **Покрытие Event Storming:** требование архитектуры – бесшовный перенос активной игровой сессии (`BattleSession` + `RuleBus`) на другой поток во время боя без потери тиков, гонок данных и дедлоков.
-- **Проекты:** `SpaceBattle.BattleCore` (пространство имён `Execution`, либо отдельный слой исполнения), `tests/SpaceBattle.BattleCore.Tests`.
+- **Покрытие Event Storming:** требование архитектуры – бесшовный перенос активной игровой сессии (`BattleSession` + подключённый через DIP `IRuleExecutionPipeline`) на другой поток во время боя без потери тиков, гонок данных и дедлоков.
+- **Проекты:** `SpaceBattle.BattleCore` (пространство имён `Execution`, строго через абстракции `BattleCore` без зависимости на `SpaceBattle.Rules` – проверяется `Architecture.Tests`), `tests/SpaceBattle.BattleCore.Tests`.
 - **Что реализуется:**
-  - Интерфейс `IBattleSessionRunner` и выделенный рабочий поток `BattleWorker` с потокобезопасной очередью задач (`BlockingCollection<IWorkerTask>` / `Channel<IWorkerTask>`).
-  - **Паттерн State (`IWorkerState`)** для цикла рабочего потока:
+  - Разделённые узкие ISP-интерфейсы очередей (`IMessageQueueWriter<T>` только на запись для Endpoint и `IMessageQueueReader<T>` только на чтение для воркера, `LEC05`), при этом внутренние очереди игр – обычные непотокобезопасные `Queue<T>`.
+  - Интерфейс `IBattleSessionRunner`, обёртка игры как актора-команды с квантом времени / бюджетом сообщений за слот планировщика (`LEC04`, `LEC05`, `PRAC05`) и выделенный рабочий поток `BattleWorker` с потокобезопасной входной очередью (`BlockingCollection<IWorkerTask>` / `Channel<IWorkerTask>`).
+  - **Паттерн State (`IWorkerState`)** для цикла рабочего потока (без `switch`):
     - `RunningState` – штатное исполнение тиков/команд сессии на своём потоке (`Environment.CurrentManagedThreadId`);
     - `MoveToState` – перенаправление задач мигрируемой сессии в очередь целевого `BattleWorker`;
-    - `SoftStopState` – корректная остановка после доработки очереди;
+    - `SoftStopState` – корректная остановка после доработки очереди и дренажа (в т.ч. при динамическом **уменьшении** числа рабочих потоков – эвакуация всех игр потока на оставшиеся воркеры);
     - `HardStopState` – немедленная остановка рабочего потока.
   - **Active Object / Deadlock-Free Proxy (`BattleSessionExecutionProxy : IBattleSessionRunner`):**
-    - все операции (`StepTickAsync`, `SubmitCommandAsync`, `GetSnapshotAsync`, `MigrateToAsync(targetWorker)`) ставятся в очередь текущего потока-владельца (принцип *Thread Confinement* – внутренние очереди игр обычные, НЕ потокобезопасные, никаких вложенных `lock` внутри `BattleCore`/`Rules`, дедлок и livelock исключены);
-    - `MigrateToAsync(targetWorker)` помещает в очередь `WorkerA` барьерную команду переноса → `WorkerA` дорабатывает текущий такт, атомарно передаёт владение на `WorkerB` (с гарантией happens-before через потокобезопасную очередь), оставляет временный `GameProxy` для пересылки долетающих сообщений с проверкой серверного номера тика/поколения и фиксирует событие `BattleSessionMigratedEvent(SessionId, FromThreadId, ToThreadId, AtTick)`.
+    - все операции (`StepTickAsync`, `SubmitCommandAsync`, `GetSnapshotAsync`, `MigrateToAsync(targetWorker)`) ставятся в очередь текущего потока-владельца (принцип *Thread Confinement* – никаких вложенных `lock` внутри `BattleCore`/`Rules`, дедлок и livelock исключены);
+    - `MigrateToAsync(targetWorker)` помещает в очередь `WorkerA` барьерную команду переноса → `WorkerA` дорабатывает текущий такт, атомарно передаёт владение на `WorkerB` (с гарантией happens-before через потокобезопасную очередь), оставляет временный `GameProxy` с явной защитой от deadlock/livelock при переполненных очередях и встречной миграции `WorkerA ↔ WorkerB` (неблокирующая пересылка / буфер-ретранслятор + проверка серверного номера тика/поколения и лимит хопов / обновление маршрута) и фиксирует событие `BattleSessionMigratedEvent(SessionId, FromThreadId, ToThreadId, AtTick)`.
   - **Требования акторного сервера из курса ООАиП (`LEC04`, `LEC05`, `PRAC03`, `PRAC05`, `PRAC06`):**
-    - справедливый кооперативный планировщик (`Scheduler`: разделение активных и ожидающих игр, пачечная вычитка входной очереди, таймаут закрытия сиротливых игр);
-    - сериализация/десериализация состояния сервера и игр в **JSON-снимок** (включая очереди) для восстановления после перезапуска и холодной/горячей межпроцессной миграции;
+    - справедливый кооперативный планировщик (`Scheduler`: разделение активных и ожидающих игр, пачечная вычитка входной очереди не 1-к-1 с запуском игры, таймаут закрытия сиротливых игр);
+    - динамическое масштабирование рабочих потоков **вверх и вниз** (добавление воркера и эвакуация игр со снимаемого воркера без потери сообщений);
+    - корректный останов и **JSON-снимок состояния сервера и игр** (Endpoint отбрасывает пользовательские сообщения, пропуская служебную команду «снять JSON-снимок и остановиться»; в снимок сохраняются состояния игр **и необработанные сообщения из очередей**; сквозной тест восстановления нового экземпляра сервера из JSON с идентичным финалом боя);
     - нагрузочный тест (1 поток vs несколько потоков с активной миграцией и прокси).
   - Автоматические многопоточные тесты:
     - доказанная смена `ManagedThreadId` до и после миграции;
@@ -662,8 +665,8 @@
 - **Покрытие Event Storming:** сквозная интеграция Контекстов `3 + 4 + 5`, перенос потока на лету, демонстрационные адаптеры границ `1, 2, 6` (без `Moq`).
 - **Проекты:** `Directory.Packages.props`, `SpaceBattle.App`, `tests/SpaceBattle.Architecture.Tests` (интеграционная проверка), `docs/adr/`.
 - **Что реализуется:**
-  - Подключение `Microsoft.Extensions.DependencyInjection` и/или собственного IoC со скоупами и адаптерами (`PRAC02`, `PRAC04`) в `SpaceBattle.App` (единый **Composition Root** – без классического GoF Singleton).
-  - **Endpoint и интеграционная проверка по курсу (`LEC05`, `PRAC03`, `PRAC06`):** O(1)-роутинг входящих сообщений по `SessionId` + Rate Limiting + синтетический нагрузочный тест Endpoint; сквозной интеграционный тест всей игры через детерминированных Proxy-агентов; поддержание актуальности `AGENTS.md` и `docs/adr/`.
+  - Подключение `Microsoft.Extensions.DependencyInjection` и/или собственного IoC со скоупами (`ScopedRuleContainer` из Шага 8) и адаптерами (`PRAC02`, `PRAC04`) в `SpaceBattle.App` (единый **Composition Root** – без классического GoF Singleton); за IoC-стратегиями спрятаны как маршрутизация `SessionId → IMessageQueueWriter`, так и восстановление команд/игр из JSON-снимка (`LEC05`).
+  - **Endpoint и интеграционная проверка по курсу (`LEC05`, `PRAC03`, `PRAC06`):** O(1)-роутинг входящих сообщений по `SessionId` + Rate Limiting + переключение Endpoint на отбрасывание пользовательских сообщений при служебном останове + синтетический нагрузочный тест Endpoint; сквозной интеграционный тест всей игры через детерминированных Proxy-агентов; поддержание актуальности `AGENTS.md` и `docs/adr/`.
   - Реализация `InMemoryIntegrationEventBus` в `App` – связывает `BattleSessionCompletedEvent` из `BattleCore` с `BattleSessionCompletedHandler` в `Tournament` без прямых зависимостей между модулями.
   - Живые демонстрационные адаптеры (без `Moq`):
     - Встроенные ИИ-стратегии (`HunterBot`, `KiterBot`, `SniperBot` – реализации `IBotCommandSource`) и опциональный `KeyboardBotCommandSource` (управление кораблём с клавиатуры – демонстрация **LSP + Adapter**).
@@ -672,8 +675,9 @@
     1. Живой 2D-бой «Бот vs Бот» с переносом потока на лету (`Worker-1 → Worker-2`).
     2. Сравнение **OCP**: один и тот же бой с одинаковым `seed` без плагинов (`BattleCore`) и со всеми плагинами `RuleBus` (`Fuel`, `Ammo`, `Meteorites`, `Refueler`).
     3. Сквозной мини-турнир (включая параллельный финиш матчей через `OrderedLockProfileRepositoryProxy` и `DeadlockFreeLeaderboardProxy`): таблица `Top-100`, демонстрация идемпотентности по `SessionId`, добровольная деактивация игрока (`5.3`) и закрытие сезона с фиксацией рангов (`5.4`).
-    4. *(Опционально)* Интерактивный бой «Человек vs Бот».
-  - Краткие ADR-документы в `docs/adr/` по ключевым решениям (`HS-6`–`HS-11`, выбор модульного монолита, Deadlock-Free Proxy и миграция потока).
+    4. Живая демонстрация **JSON-снимка → рестарта → продолжения боя** с того же тика (`LEC05`).
+    5. *(Опционально)* Интерактивный бой «Человек vs Бот».
+  - Краткие ADR-документы в `docs/adr/` по ключевым решениям (`HS-6`–`HS-11`, выбор модульного монолита, Deadlock-Free Proxy, миграция потока) и **сводная матрица «Паттерны GoF / принципы SOLID → конкретные классы проекта»** для быстрых ответов на защите (`PRAC05`, `PRAC06`, `LEC07`).
   - Финальная проверка `dotnet build`, `dotnet test`, `dotnet run --project src/SpaceBattle.App`.
 - **Принципы и паттерны:** **Composition Root**, **Dependency Injection**, **Adapter**, **Facade**, **Event-Driven Modular Monolith**.
 - **Критерий приёмки:** `dotnet run --project src/SpaceBattle.App` наглядно демонстрирует живой 2D-бой, перенос потока в реальном времени, работу плагинов и турнирный лидерборд; все unit- и архитектурные тесты зелёные.

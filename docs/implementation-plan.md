@@ -65,7 +65,7 @@
 | **09** | `[x]` | Контекст 4 | Интерцепторы топлива и боекомплекта | `4.1`, `4.2`, `4.3` | Interceptor, Guard, Null Object |
 | **10** | `[x]` | Контекст 4 | Среда боя: метеоритный кластер | `4.4`, `4.5` | Plugin/Hook, Factory, Strategy |
 | **11** | `[x]` | Контекст 4 | Корабль-заправщик и защита от Deadlock | `4.6`, `HS-8` | State (FSM), Strategy, Mediator |
-| **12** | `[ ]` | Контекст 5 | Профиль, рейтинг, идемпотентность, AB-BA Proxy | `5.1`, `5.3`, `HS-10` | Strategy, Idempotent Receiver, Synchronization Proxy |
+| **12** | `[x]` | Контекст 5 | Профиль, рейтинг, идемпотентность, AB-BA Proxy | `5.1`, `5.3`, `HS-10` | Strategy, Idempotent Receiver, Synchronization Proxy |
 | **13** | `[ ]` | Контекст 5 | Лидерборд, Deadlock-Free Proxy, закрытие сезона | `5.2`, `5.4`, `HS-11` | Synchronization Proxy, CQRS Snapshot, Memento |
 | **14** | `[ ]` | Рантайм | Воркеры потоков и перенос игры на другой поток | Потоковая миграция | Active Object Proxy, State (MoveTo/Stop), Command |
 | **15** | `[ ]` | Интеграция | Composition Root, живая 2D-демо, турнир и ADR | Сквозной сценарий | Composition Root, DI, Adapter, Facade |
@@ -570,7 +570,7 @@
 ### Фаза 3. Контекст 5 – Турниры, рейтинг и лидерборд (`SpaceBattle.Tournament`)
 
 #### Шаг 12. Профиль игрока, расчёт рейтинга, идемпотентность, анти-win-trading и `OrderedLock` Proxy (`SpaceBattle.Tournament`)
-- **Статус:** `[ ] Не начат`
+- **Статус:** `[x] Выполнен`
 - **Покрытие Event Storming:** Потоки `5.1` (Расчёт и применение рейтингов), `5.3` (Добровольная деактивация профиля); инварианты `R >= 100`, идемпотентность по `SessionId`, заморозка очков при выходе; **Hot Spot `HS-10`** (Win-trading и сговор).
 - **Проекты:** `SpaceBattle.Tournament`, `tests/SpaceBattle.Tournament.Tests`.
 - **Что реализуется:**
@@ -595,10 +595,31 @@
 <details>
 <summary><strong>Отчёт по реализации (для защиты) – Шаг 12</strong></summary>
 
-- **Созданные/изменённые файлы:** _(заполняется после реализации)_
-- **Применённые паттерны и принципы SOLID:** _(заполняется после реализации)_
-- **Закрытые инварианты / риски:** _(заполняется после реализации)_
-- **Тезисы для защиты:** _(заполняется после реализации)_
+- **Созданные/изменённые файлы:**
+  - `src/SpaceBattle.Tournament/Profiles/`: `Rating.cs`, `PlayerProfileStatus.cs`, `PlayerMatchOutcome.cs`, `PlayerRatedMatchEntry.cs`, `ProfileEvents.cs` (`PlayerRatingUpdatedEvent`, `DeactivationRequestedEvent`, `PlayerProfileDeactivatedEvent`), `IPlayerProfileState.cs`, `PlayerProfileStates.cs`, `PlayerProfile.cs`, `PlayerRatedMatchHistory.cs`, `ProfileJsonConverters.cs` (`RatingJsonConverter`, `PlayerProfileJsonConverter`, `PlayerRatedMatchHistoryJsonConverter`).
+  - `src/SpaceBattle.Tournament/RatingSystem/`: `EloRatingConfig.cs`, `RatingCalculationModels.cs` (`RatingCalculationRequest`, `RatingCalculationResult`), `IRatingCalculator.cs`, `EloRatingCalculator.cs`, `AntiWinTradingConfig.cs`, `AntiWinTradingPolicy.cs` (`AntiWinTradingContext`, `AntiWinTradingEvaluation`, `IAntiWinTradingPolicy`, `SlidingWindowAntiWinTradingPolicy`), `RatingSystemJsonConverters.cs` (`EloRatingConfigJsonConverter`, `AntiWinTradingConfigJsonConverter`, `RatingCalculationRequestJsonConverter`).
+  - `src/SpaceBattle.Tournament/Persistence/`: `IPlayerProfileRepository.cs`, `InMemoryPlayerProfileRepository.cs`, `OrderedLockProfileRepositoryProxy.cs`, `IProcessedSessionStore.cs`, `InMemoryProcessedSessionStore.cs`, `IActiveBattleChecker.cs`, `InMemoryActiveBattleChecker.cs`.
+  - `src/SpaceBattle.Tournament/Services/`: `BattleSessionProcessingOutcome.cs`, `BattleSessionProcessingReport.cs`, `BattleSessionCompletedHandler.cs`, `PlayerDeactivationService.cs` (`PlayerDeactivationReport`, `PlayerDeactivationService`).
+  - `tests/SpaceBattle.Tournament.Tests/`: `FixedTimeProvider.cs`, `PlayerProfileAndRatingTests.cs`, `RatingAndAntiWinTradingTests.cs`, `PersistenceAndOrderedLockProxyTests.cs`, `TournamentServicesTests.cs` (`16` тестовых наборов, включая JSON round-trip с `JsonIgnoreCondition.WhenWritingDefault` и многопоточные AB-BA стресс-тесты с таймаутом).
+  - Удалены шаблонные файлы `src/SpaceBattle.Tournament/Class1.cs` и `tests/SpaceBattle.Tournament.Tests/UnitTest1.cs`.
+  - *Контроль OCP и границ контекстов:* ни один продакшен-файл в `SpaceBattle.Contracts`, `SpaceBattle.BattleCore`, `SpaceBattle.Rules` и `SpaceBattle.App` не редактировался; `SpaceBattle.Tournament` зависит строго только от `SpaceBattle.Contracts`; в коде `0` `switch`-выражений.
+- **Применённые паттерны и принципы SOLID:**
+  - **Value Object + Invariant Protection (`Rating`, `EloRatingConfig`, `AntiWinTradingConfig`):** `Rating` гарантирует нижнюю границу `Value >= 100`, защищён от 32-битного переполнения в `ApplyDelta` через `long`-арифметику и отклоняет неинициализированное `default(Rating)` при вычислениях и JSON-сериализации.
+  - **Polymorphic State Pattern (`IPlayerProfileState`, `PlayerProfileStates`, `PlayerProfile`):** жизненный цикл `Active → DeactivationRequested → Deactivated` (включая валидацию восстанавливаемых инвариантов `Restore`) реализован stateless-объектами состояний и словарём `ByStatus` без единого `switch`; в состоянии `Deactivated` рейтинг заморожен (`FrozenRating == CurrentRating`), а любые попытки обновления рейтинга или повторной деактивации возвращают `DomainResult.Failure`.
+  - **Strategy (`IRatingCalculator` / `EloRatingCalculator`, `IAntiWinTradingPolicy` / `SlidingWindowAntiWinTradingPolicy`):** расчёт Эло (победа, поражение, ничья через словарь `OutcomeScorers` без `switch` с защитой от `NaN`/`Infinity` на экстремальных разрывах рейтингов) и политика анти-сговора `HS-10` изолированы за узкими интерфейсами и легко заменяемы без правки обработчика (**OCP**, **DIP**).
+  - **Deadlock-Free Synchronization Proxy (`OrderedLockProfileRepositoryProxy : IPlayerProfileRepository`):** оборачивает чистый однопоточный `InMemoryPlayerProfileRepository` (**SRP**, **LSP**) и при обновлении пары игроков `(A, B)` всегда захватывает `.NET 10` `System.Threading.Lock` в строгом каноническом порядке `min(PlayerId) → max(PlayerId)` с листовым `_storageLock` строго ниже уровня блокировок игроков; внутренний `ScopedLockedRepository` запрещает доступ к незаблокированным игрокам и вложенные `ExecuteAtomic`/`ExecutePairAtomic`, математически разрушая 4-е условие Коффмана (*Circular Wait*).
+  - **Idempotent Receiver + Ports & Adapters (`BattleSessionCompletedHandler`, `PlayerDeactivationService`, `IProcessedSessionStore`, `IActiveBattleChecker`):** двойная проверка идемпотентности по `SessionId` (fast-path вне лока + атомарная проверка истории профиля и `TryMarkProcessed` под каноническим локом пары); `PlayerDeactivationService` опрашивает внешний порт `IActiveBattleChecker` строго *вне* блокировки репозитория, исключая обратные вызовы под локом.
+  - **CQRS Read Model & JSON Round-Trip (`PlayerRatedMatchHistory`, `ProfileJsonConverters`, `RatingSystemJsonConverters`):** канонически упорядоченная проекция `(OccurredAtUtc ASC, SessionId ASC)` с подсчётом `Wins`/`Losses`/`Draws`, защитными `Array.AsReadOnly(...)` обёртками, UTC-нормализацией событий и полным валидируемым JSON round-trip (включая `JsonIgnoreCondition.WhenWritingDefault`).
+- **Закрытые инварианты / риски:**
+  - **Поток `5.1` (`R >= 100` и идемпотентность):** рейтинг не опускается ниже `100` при любом отрицательном дельта-шаге; повторная доставка `BattleSessionCompletedEvent` с тем же `SessionId` (включая конкурентные дубли и холодный `IProcessedSessionStore`) строго идемпотентна; нерейтинговые бои пропускаются без побочных эффектов.
+  - **Hot Spot `HS-10` (Win-trading и сговор):** `SlidingWindowAntiWinTradingPolicy` применяет ступенчатую экспоненциальную деградацию коэффициента прироста (`1.0 → 0.5 → 0.25 → ... → 0.0`) при превышении лимита повторных боёв пары в скользящем окне (с автоматическим сбросом после выхода старых матчей из окна) и штрафует подозрительно короткие «сливы» (`TotalTicks < MinimumCredibleTicks`), мультипликативно комбинируя оба фактора.
+  - **Поток `5.3` (Добровольная деактивация и заморозка очков):** при отсутствии активного боя профиль сразу переходит в `Deactivated` с заморозкой `FrozenRating`; при наличии активного боя переходит в `DeactivationRequested`, позволяет корректно рассчитать текущий бой и финализирует деактивацию после его окончания; замороженный профиль не изменяется при поздних событиях.
+  - **AB-BA Deadlock Freedom:** доказано двумя многопоточными стресс-тестами с `Barrier` и жёстким таймаутом (`10 с`) – конкурентные пары `(A, B)` и `(B, A)`, параллельные `(C, D)`, чтения `GetAll()` и дублирующие доставки `BattleSessionCompletedEvent` завершаются без дедлоков, потерь матчей и нарушений идемпотентности.
+  - **100% Line (`1464/1464`), Branch (`436/436`) & Method (`259/259`) Coverage** (`Release`) по `SpaceBattle.Tournament` (`16` тестов); сохранено `100%` по `Contracts` (`373/373`, `31` тест), `BattleCore` (`3374/3374`, `108` тестов) и `Rules` (`3264/3264`, `37` тестов), `0` предупреждений в `Release`, все `14` архитектурных фитнес-тестов зелёные (`206/206` тестов по решению).
+- **Тезисы для защиты:**
+  - *Как `OrderedLockProfileRepositoryProxy` математически гарантирует отсутствие AB-BA deadlock?* Все блокировки выстроены в строгий глобальный порядок `PlayerLock(min(A, B)) < PlayerLock(max(A, B)) < _storageLock`, а `ScopedLockedRepository` программно запрещает вложенные `ExecuteAtomic`/`ExecutePairAtomic` и обращение к незаблокированным игрокам – граф ожидания ацикличен (нарушено 4-е условие Коффмана *Circular Wait*), при этом `InMemoryPlayerProfileRepository` остаётся однопоточным (**SRP**).
+  - *Как решён `HS-10` без отдельного изменяемого кэша истории пар?* `SlidingWindowAntiWinTradingPolicy` является полностью stateless-стратегией, читающей историю матчей прямо из уже заблокированного `PlayerProfile.MatchHistory`: внутри скользящего окна `WindowDuration` подсчитываются матчи конкретной пары оппонентов (с симметричной разностью времени для устойчивости к рассинхронизации доставки), что исключает утечки памяти, рассинхрон состояния и дополнительные блокировки.
+  - *Почему `PlayerDeactivationService` вызывает `IActiveBattleChecker.HasActiveBattle(...)` до входа в `ExecuteAtomic`?* Чтобы не удерживать блокировки репозитория Контекста 5 во время вызова внешнего граничного порта Контекста 2/3 – это базовое правило deadlock-free проектирования, исключающее инверсию порядка блокировок между контекстами.
 
 </details>
 

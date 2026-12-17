@@ -127,77 +127,93 @@ public sealed class PersistenceAndOrderedLockProxyTests
         const int iterationsPerWorker = 200;
         using Barrier startBarrier = new(4);
 
-        Task abWorker = Task.Run(() =>
-        {
-            startBarrier.SignalAndWait();
-            for (int i = 0; i < iterationsPerWorker; i++)
+        Task abWorker = Task.Factory.StartNew(
+            () =>
             {
-                proxy.ExecutePairAtomic(playerA, playerB, scoped =>
+                startBarrier.SignalAndWait();
+                for (int i = 0; i < iterationsPerWorker; i++)
                 {
-                    PlayerProfile a = scoped.FindById(playerA)!;
-                    PlayerProfile b = scoped.FindById(playerB)!;
-                    SessionId session = SessionId.New();
-                    _ = a.ApplyRatedMatch(session, seasonId, playerB, PlayerMatchOutcome.Win, 1, 1.0, 20, BaseUtc.AddSeconds(i));
-                    _ = b.ApplyRatedMatch(session, seasonId, playerA, PlayerMatchOutcome.Loss, -1, 1.0, 20, BaseUtc.AddSeconds(i));
-                    _ = a.DrainDomainEvents();
-                    _ = b.DrainDomainEvents();
-                    scoped.Save(a);
-                    scoped.Save(b);
-                    return 0;
-                });
-            }
-        });
+                    proxy.ExecutePairAtomic(playerA, playerB, scoped =>
+                    {
+                        PlayerProfile a = scoped.FindById(playerA)!;
+                        PlayerProfile b = scoped.FindById(playerB)!;
+                        SessionId session = SessionId.New();
+                        _ = a.ApplyRatedMatch(session, seasonId, playerB, PlayerMatchOutcome.Win, 1, 1.0, 20, BaseUtc.AddSeconds(i));
+                        _ = b.ApplyRatedMatch(session, seasonId, playerA, PlayerMatchOutcome.Loss, -1, 1.0, 20, BaseUtc.AddSeconds(i));
+                        _ = a.DrainDomainEvents();
+                        _ = b.DrainDomainEvents();
+                        scoped.Save(a);
+                        scoped.Save(b);
+                        return 0;
+                    });
+                }
+            },
+            CancellationToken.None,
+            TaskCreationOptions.LongRunning,
+            TaskScheduler.Default);
 
-        Task baWorker = Task.Run(() =>
-        {
-            startBarrier.SignalAndWait();
-            for (int i = 0; i < iterationsPerWorker; i++)
+        Task baWorker = Task.Factory.StartNew(
+            () =>
             {
-                proxy.ExecutePairAtomic(playerB, playerA, scoped =>
+                startBarrier.SignalAndWait();
+                for (int i = 0; i < iterationsPerWorker; i++)
                 {
-                    PlayerProfile b = scoped.FindById(playerB)!;
-                    PlayerProfile a = scoped.FindById(playerA)!;
-                    SessionId session = SessionId.New();
-                    _ = b.ApplyRatedMatch(session, seasonId, playerA, PlayerMatchOutcome.Win, 1, 1.0, 20, BaseUtc.AddSeconds(i));
-                    _ = a.ApplyRatedMatch(session, seasonId, playerB, PlayerMatchOutcome.Loss, -1, 1.0, 20, BaseUtc.AddSeconds(i));
-                    _ = a.DrainDomainEvents();
-                    _ = b.DrainDomainEvents();
-                    scoped.Save(b);
-                    scoped.Save(a);
-                    return 0;
-                });
-            }
-        });
+                    proxy.ExecutePairAtomic(playerB, playerA, scoped =>
+                    {
+                        PlayerProfile b = scoped.FindById(playerB)!;
+                        PlayerProfile a = scoped.FindById(playerA)!;
+                        SessionId session = SessionId.New();
+                        _ = b.ApplyRatedMatch(session, seasonId, playerA, PlayerMatchOutcome.Win, 1, 1.0, 20, BaseUtc.AddSeconds(i));
+                        _ = a.ApplyRatedMatch(session, seasonId, playerB, PlayerMatchOutcome.Loss, -1, 1.0, 20, BaseUtc.AddSeconds(i));
+                        _ = a.DrainDomainEvents();
+                        _ = b.DrainDomainEvents();
+                        scoped.Save(b);
+                        scoped.Save(a);
+                        return 0;
+                    });
+                }
+            },
+            CancellationToken.None,
+            TaskCreationOptions.LongRunning,
+            TaskScheduler.Default);
 
-        Task cdWorker = Task.Run(() =>
-        {
-            startBarrier.SignalAndWait();
-            for (int i = 0; i < iterationsPerWorker; i++)
+        Task cdWorker = Task.Factory.StartNew(
+            () =>
             {
-                proxy.ExecutePairAtomic(playerC, playerD, scoped =>
+                startBarrier.SignalAndWait();
+                for (int i = 0; i < iterationsPerWorker; i++)
                 {
-                    PlayerProfile c = scoped.FindById(playerC)!;
-                    PlayerProfile d = scoped.FindById(playerD)!;
-                    SessionId session = SessionId.New();
-                    _ = c.ApplyRatedMatch(session, seasonId, playerD, PlayerMatchOutcome.Draw, 0, 1.0, 20, BaseUtc.AddSeconds(i));
-                    _ = d.ApplyRatedMatch(session, seasonId, playerC, PlayerMatchOutcome.Draw, 0, 1.0, 20, BaseUtc.AddSeconds(i));
-                    _ = c.DrainDomainEvents();
-                    _ = d.DrainDomainEvents();
-                    scoped.Save(c);
-                    scoped.Save(d);
-                    return 0;
-                });
-            }
-        });
+                    proxy.ExecutePairAtomic(playerC, playerD, scoped =>
+                    {
+                        PlayerProfile c = scoped.FindById(playerC)!;
+                        PlayerProfile d = scoped.FindById(playerD)!;
+                        SessionId session = SessionId.New();
+                        _ = c.ApplyRatedMatch(session, seasonId, playerD, PlayerMatchOutcome.Draw, 0, 1.0, 20, BaseUtc.AddSeconds(i));
+                        _ = d.ApplyRatedMatch(session, seasonId, playerC, PlayerMatchOutcome.Draw, 0, 1.0, 20, BaseUtc.AddSeconds(i));
+                        _ = c.DrainDomainEvents();
+                        _ = d.DrainDomainEvents();
+                        scoped.Save(c);
+                        scoped.Save(d);
+                        return 0;
+                    });
+                }
+            },
+            CancellationToken.None,
+            TaskCreationOptions.LongRunning,
+            TaskScheduler.Default);
 
-        Task readerWorker = Task.Run(() =>
-        {
-            startBarrier.SignalAndWait();
-            for (int i = 0; i < iterationsPerWorker; i++)
+        Task readerWorker = Task.Factory.StartNew(
+            () =>
             {
-                Assert.Equal(4, proxy.GetAll().Count);
-            }
-        });
+                startBarrier.SignalAndWait();
+                for (int i = 0; i < iterationsPerWorker; i++)
+                {
+                    Assert.Equal(4, proxy.GetAll().Count);
+                }
+            },
+            CancellationToken.None,
+            TaskCreationOptions.LongRunning,
+            TaskScheduler.Default);
 
         await Task.WhenAll(abWorker, baWorker, cdWorker, readerWorker).WaitAsync(TimeSpan.FromSeconds(10));
 

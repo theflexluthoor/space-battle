@@ -374,38 +374,54 @@ public sealed class TournamentServicesTests
 
         // Deliver every match twice concurrently from opposite directions (tests both AB-BA lock order and idempotency).
         using Barrier startBarrier = new(4);
-        Task t1 = Task.Run(() =>
-        {
-            startBarrier.SignalAndWait();
-            foreach (BattleSessionCompletedEvent e in abEvents)
+        Task t1 = Task.Factory.StartNew(
+            () =>
             {
-                _ = handler.Process(e);
-            }
-        });
-        Task t2 = Task.Run(() =>
-        {
-            startBarrier.SignalAndWait();
-            foreach (BattleSessionCompletedEvent e in baEvents)
+                startBarrier.SignalAndWait();
+                foreach (BattleSessionCompletedEvent e in abEvents)
+                {
+                    _ = handler.Process(e);
+                }
+            },
+            CancellationToken.None,
+            TaskCreationOptions.LongRunning,
+            TaskScheduler.Default);
+        Task t2 = Task.Factory.StartNew(
+            () =>
             {
-                _ = handler.Process(e);
-            }
-        });
-        Task t3 = Task.Run(() =>
-        {
-            startBarrier.SignalAndWait();
-            foreach (BattleSessionCompletedEvent e in abEvents)
+                startBarrier.SignalAndWait();
+                foreach (BattleSessionCompletedEvent e in baEvents)
+                {
+                    _ = handler.Process(e);
+                }
+            },
+            CancellationToken.None,
+            TaskCreationOptions.LongRunning,
+            TaskScheduler.Default);
+        Task t3 = Task.Factory.StartNew(
+            () =>
             {
-                _ = handler.Process(e);
-            }
-        });
-        Task t4 = Task.Run(() =>
-        {
-            startBarrier.SignalAndWait();
-            foreach (BattleSessionCompletedEvent e in baEvents)
+                startBarrier.SignalAndWait();
+                foreach (BattleSessionCompletedEvent e in abEvents)
+                {
+                    _ = handler.Process(e);
+                }
+            },
+            CancellationToken.None,
+            TaskCreationOptions.LongRunning,
+            TaskScheduler.Default);
+        Task t4 = Task.Factory.StartNew(
+            () =>
             {
-                _ = handler.Process(e);
-            }
-        });
+                startBarrier.SignalAndWait();
+                foreach (BattleSessionCompletedEvent e in baEvents)
+                {
+                    _ = handler.Process(e);
+                }
+            },
+            CancellationToken.None,
+            TaskCreationOptions.LongRunning,
+            TaskScheduler.Default);
 
         await Task.WhenAll(t1, t2, t3, t4).WaitAsync(TimeSpan.FromSeconds(10));
 

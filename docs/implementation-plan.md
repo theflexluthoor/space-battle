@@ -66,7 +66,7 @@
 | **10** | `[x]` | Контекст 4 | Среда боя: метеоритный кластер | `4.4`, `4.5` | Plugin/Hook, Factory, Strategy |
 | **11** | `[x]` | Контекст 4 | Корабль-заправщик и защита от Deadlock | `4.6`, `HS-8` | State (FSM), Strategy, Mediator |
 | **12** | `[x]` | Контекст 5 | Профиль, рейтинг, идемпотентность, AB-BA Proxy | `5.1`, `5.3`, `HS-10` | Strategy, Idempotent Receiver, Synchronization Proxy |
-| **13** | `[ ]` | Контекст 5 | Лидерборд, Deadlock-Free Proxy, закрытие сезона | `5.2`, `5.4`, `HS-11` | Synchronization Proxy, CQRS Snapshot, Memento |
+| **13** | `[x]` | Контекст 5 | Лидерборд, Deadlock-Free Proxy, закрытие сезона | `5.2`, `5.4`, `HS-11` | Synchronization Proxy, CQRS Snapshot, Memento |
 | **14** | `[ ]` | Рантайм | Воркеры потоков и перенос игры на другой поток | Потоковая миграция | Active Object Proxy, State (MoveTo/Stop), Command |
 | **15** | `[ ]` | Интеграция | Composition Root, живая 2D-демо, турнир и ADR | Сквозной сценарий | Composition Root, DI, Adapter, Facade |
 
@@ -626,7 +626,7 @@
 ---
 
 #### Шаг 13. Сезонный лидерборд, `DeadlockFreeLeaderboardProxy` и закрытие сезона (`SpaceBattle.Tournament`)
-- **Статус:** `[ ] Не начат`
+- **Статус:** `[x] Выполнен`
 - **Покрытие Event Storming:** Потоки `5.2` (Пересчёт турнирной таблицы и `Top-100 Leaderboard`), `5.4` (Завершение сезона администратором и фиксация рангов); **Hot Spot `HS-11`** (конкурентные блокировки лидерборда при массовом финише).
 - **Проекты:** `SpaceBattle.Tournament`, `tests/SpaceBattle.Tournament.Tests`.
 - **Что реализуется:**
@@ -645,10 +645,25 @@
 <details>
 <summary><strong>Отчёт по реализации (для защиты) – Шаг 13</strong></summary>
 
-- **Созданные/изменённые файлы:** _(заполняется после реализации)_
-- **Применённые паттерны и принципы SOLID:** _(заполняется после реализации)_
-- **Закрытые инварианты / риски:** _(заполняется после реализации)_
-- **Тезисы для защиты:** _(заполняется после реализации)_
+- **Созданные/изменённые файлы:**
+  - `src/SpaceBattle.Tournament/Leaderboard/`: `SeasonStatus.cs`, `LeaderboardEntry.cs`, `LeaderboardSnapshot.cs`, `SeasonFinalStandings.cs`, `LeaderboardEvents.cs` (`LeaderboardRecalculatedEvent`, `SeasonClosedEvent`), `LeaderboardJsonConverters.cs` (`LeaderboardSnapshotJsonConverter`, `SeasonFinalStandingsJsonConverter`), `ISeasonLeaderboard.cs`, `ISeasonLeaderboardState.cs`, `SeasonLeaderboardStates.cs`, `SeasonLeaderboard.cs`, `ILeaderboardEventSink.cs`, `InMemoryLeaderboardEventSink.cs`, `DeadlockFreeLeaderboardProxy.cs`.
+  - `src/SpaceBattle.Tournament/Analytics/`: `IAnalyticsExporter.cs`, `InMemoryAnalyticsExporter.cs`.
+  - `tests/SpaceBattle.Tournament.Tests/`: `SeasonLeaderboardTests.cs`, `DeadlockFreeLeaderboardProxyTests.cs` (`6` новых наборов тестов, включая `HS-11` многопоточный стресс-тест, гонку закрытия сезона, re-entrant callback-тест, JSON round-trip и сквозную интеграцию с Шагом 12); в существующих стресс-тестах Шага 12 (`PersistenceAndOrderedLockProxyTests.cs`, `TournamentServicesTests.cs`) `Barrier`-воркеры переведены с `Task.Run` на `TaskCreationOptions.LongRunning` для исключения ThreadPool starvation при параллельном запуске всех наборов тестов.
+  - *Контроль OCP и границ контекстов:* ни один продакшен-файл в `SpaceBattle.Contracts`, `SpaceBattle.BattleCore`, `SpaceBattle.Rules`, `SpaceBattle.App` и ранее завершённых модулях Шага 12 (`Profiles`, `RatingSystem`, `Persistence`, `Services`) не редактировался; `SpaceBattle.Tournament` зависит строго только от `SpaceBattle.Contracts`; в коде `0` `switch`-выражений.
+- **Применённые паттерны и принципы SOLID:**
+  - **Single-Threaded Aggregate + Polymorphic State (`SeasonLeaderboard : ISeasonLeaderboard`, `ISeasonLeaderboardState`, `SeasonLeaderboardStates`):** чистый однопоточный агрегат без единого `lock`/`Volatile` внутри (**SRP**), управляющий жизненным циклом `Open → Closed` через stateless-объекты состояний без `switch`; поддерживает детерминированную сортировку `(Rating DESC, PlayerId ASC)` и заморозку рангов деактивированных игроков (`FreezeDeactivatedPlayer` + запрет перезаписи `SeasonLeaderboard.PlayerRatingFrozen`).
+  - **Deadlock-Free Synchronization & Caching Proxy (`DeadlockFreeLeaderboardProxy : ISeasonLeaderboard`) – решение `HS-11`:** реализует тот же интерфейс `ISeasonLeaderboard` (**LSP**), хранит единый иммутабельный объект `CachedReadState` (`LeaderboardSnapshot` c `ImmutableArray<LeaderboardEntry>`, `AllEntries`, `ImmutableDictionary<PlayerId, LeaderboardEntry>` и `SeasonFinalStandings?`), публикуемый через `Volatile.Write` и читаемый абсолютно без блокировок за `O(1)` через `Volatile.Read`; на запись захватывается ровно один плоский не-вложенный `.NET 10` `System.Threading.Lock`, а вызовы внешних портов `IAnalyticsExporter` и `ILeaderboardEventSink` выполняются строго *после* освобождения блокировки.
+  - **CQRS Read Model & Memento / Snapshot (`LeaderboardSnapshot`, `SeasonFinalStandings`):** `GetTop100Snapshot()` возвращает неизменяемый снимок `Top-100`, а `CloseSeason(SeasonId)` фиксирует неизменяемый JSON-сериализуемый Memento итоговых рангов `SeasonFinalStandings` с валидацией канонического порядка и непрерывности рангов `1..N`.
+  - **Ports & Adapters (`IAnalyticsExporter` / `InMemoryAnalyticsExporter`, `ILeaderboardEventSink` / `InMemoryLeaderboardEventSink`):** абстрагируют внешнюю аналитику (`ClickHouse Analytics`) и публикацию доменных событий с защитными `Array.AsReadOnly(...)` обёртками.
+- **Закрытые инварианты / риски:**
+  - **Поток `5.2` (Детерминированный `Top-100` и заморозка деактивированных):** равенство рейтингов всегда разрешается по `PlayerId ASC`; при `> 100` игроках снимок усекается ровно до `100` с сохранением точного `TotalPlayers`; деактивированный игрок фиксирует очки и не может быть перезаписан активным обновлением.
+  - **Поток `5.4` (Закрытие сезона и полная иммутабельность):** `CloseSeason` проверяет совпадение `SeasonId`, публикует `SeasonClosedEvent` (с валидируемой консистентностью чемпиона при пустом и непустом сезоне), экспортирует `SeasonFinalStandings` и переводит агрегат в `Closed`, отклоняя любые последующие мутации и повторное закрытие (`SeasonLeaderboard.SeasonClosed`, `SeasonLeaderboard.AlreadyClosed`).
+  - **Hot Spot `HS-11` (Массовый финиш и защита от дедлоков):** доказано конкурентным стресс-тестом с `Barrier` (`6` параллельных писателей на `120` игроков + `4` lock-free читателя `Top-100` + конкурентная гонка `CloseSeason` из `4` потоков) и тестом синхронного re-entrant обратного вызова из `IAnalyticsExporter` / `ILeaderboardEventSink` обратно в `DeadlockFreeLeaderboardProxy`: `0` потерянных обновлений (`Version` сходится точно), `0` дедлоков, ровно один успешный `CloseSeason`.
+  - **100% Line (`2111/2111`), Branch (`608/608`) & Method (`382/382`) Coverage** (`Release`) по `SpaceBattle.Tournament` (`22` теста); сохранено `100%` по `Contracts` (`373/373`, `31` тест), `BattleCore` (`3374/3374`, `108` тестов) и `Rules` (`3264/3264`, `37` тестов), `0` предупреждений в `Release`, все `14` архитектурных фитнес-тестов зелёные (`212/212` тестов по решению).
+- **Тезисы для защиты:**
+  - *Почему в `DeadlockFreeLeaderboardProxy` невозможен deadlock даже при синхронных обратных вызовах из `ClickHouse`/`IAnalyticsExporter`?* Блокировка `_writeLock` строго плоская (не вложенная) и охватывает только чистое in-memory обновление `SeasonLeaderboard` и атомарную публикацию ссылки `Volatile.Write(ref _readState, ...)`; вызовы `IAnalyticsExporter` и `ILeaderboardEventSink` происходят *после* выхода из `using (_writeLock.EnterScope())` (доказано re-entrant тестом).
+  - *Как достигается согласованность lock-free чтений без блокировок?* Все читаемые структуры (`Top100Snapshot`, `AllEntries`, `EntriesByPlayer`, `FinalStandings`, а значит и `Status` с `Version`) упакованы в один неизменяемый объект `CachedReadState` и подменяются атомарно через `Volatile.Write`/`Volatile.Read`, поэтому ни один читатель не может увидеть «разорванное» состояние между версией, статусом и списком рангов.
+  - *Зачем разделять `SeasonLeaderboard` и `DeadlockFreeLeaderboardProxy`?* По **SRP** и **LSP**: бизнес-логика сортировки, заморозки деактивированных и закрытия сезона тестируется и развивается в чистом однопоточном агрегате, а конкурентная синхронизация, кэширование `Top-100` и интеграция с внешними портами изолированы в прозрачном Proxy поверх общего интерфейса `ISeasonLeaderboard`.
 
 </details>
 

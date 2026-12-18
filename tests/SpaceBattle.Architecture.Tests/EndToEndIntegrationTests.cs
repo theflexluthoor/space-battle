@@ -1,6 +1,8 @@
 using System.Globalization;
 using System.Net;
 using System.Net.Http;
+using System.Net.WebSockets;
+using System.Text;
 using System.Text.Json;
 
 using SpaceBattle.App.Bots;
@@ -951,6 +953,142 @@ public sealed class EndToEndIntegrationTests
         {
             await host.StopAsync();
         }
+    }
+
+    [Fact]
+    public async Task WebCanvasBattleHost_Package3CoursePractices_ShouldSupportWebSocketTwoProcessMigrationBenchmarkAndHotReload()
+    {
+        using SpaceBattleCompositionRoot root = new();
+        using WebCanvasBattleHost host = new(root, port: 0);
+        await host.StartAsync();
+
+        try
+        {
+            using HttpClient http = new() { BaseAddress = host.BaseUri };
+            using CancellationTokenSource cts = new(TimeSpan.FromSeconds(30));
+
+            // 1. Bidirectional WebSocket (/ws) upgrade, ping/pong, weapon switch, input, command with generation
+            using (ClientWebSocket ws = new())
+            {
+                Uri wsUri = new($"ws://127.0.0.1:{host.Port}/ws");
+                await ws.ConnectAsync(wsUri, cts.Token);
+
+                string initialFrame = await ReceiveWebSocketTextAsync(ws, cts.Token);
+                using (JsonDocument initDoc = JsonDocument.Parse(initialFrame))
+                {
+                    Assert.True(initDoc.RootElement.TryGetProperty("sessionId", out _));
+                }
+
+                await SendWebSocketTextAsync(ws, "{\"type\":\"ping\"}", cts.Token);
+                JsonElement pong = await ReceiveWebSocketByTypeAsync(ws, "pong", cts.Token);
+                Assert.True(pong.GetProperty("wsClients").GetInt32() >= 1);
+
+                await SendWebSocketTextAsync(ws, "{\"type\":\"weapon\",\"id\":\"rt-torpedo\"}", cts.Token);
+                JsonElement weaponAck = await ReceiveWebSocketByTypeAsync(ws, "weaponAck", cts.Token);
+                Assert.True(weaponAck.GetProperty("ok").GetBoolean());
+                Assert.Equal("rt-torpedo", weaponAck.GetProperty("weaponId").GetString());
+
+                await SendWebSocketTextAsync(ws, "{\"type\":\"command\",\"action\":\"move\",\"generation\":0}", cts.Token);
+                JsonElement cmdAck = await ReceiveWebSocketByTypeAsync(ws, "commandAck", cts.Token);
+                Assert.True(cmdAck.GetProperty("routed").GetBoolean());
+
+                await SendWebSocketTextAsync(ws, "{malformed", cts.Token);
+                await SendWebSocketTextAsync(ws, "{\"type\":\"input\",\"thrust\":true,\"left\":false,\"right\":false,\"fire\":false,\"seq\":1}", cts.Token);
+                JsonElement inputAck = await ReceiveWebSocketByTypeAsync(ws, "ack", cts.Token);
+                Assert.True(inputAck.GetProperty("accepted").GetBoolean());
+
+                await ws.CloseAsync(WebSocketCloseStatus.NormalClosure, "test-done", cts.Token);
+            }
+
+            // 2. Synthetic Endpoint Load Benchmark (1W vs 2W + Stale Gen<N rejection)
+            using (JsonDocument benchDoc = await PostJsonAsync(http, "/api/benchmark?messages=400&sessions=4&workers=2", cts.Token))
+            {
+                Assert.True(benchDoc.RootElement.GetProperty("ok").GetBoolean());
+                Assert.True(benchDoc.RootElement.GetProperty("singleWorker").GetProperty("messagesPerSecond").GetDouble() > 0.0);
+                Assert.True(benchDoc.RootElement.GetProperty("multiWorker").GetProperty("messagesPerSecond").GetDouble() > 0.0);
+                Assert.Equal(2, benchDoc.RootElement.GetProperty("staleGenerationMessagesRejected").GetInt32());
+            }
+
+            // 3. Live PRAC01-06 patterns (4-Level IoC HotSwap, ScopedBattleCommand, Bridge O(1) Stop, 2PC Rollback, DynamicAdapter, MacroBuilder)
+            using (JsonDocument patDoc = await PostJsonAsync(http, "/api/ioc/patterns?moveCost=3", cts.Token))
+            {
+                JsonElement el = patDoc.RootElement;
+                Assert.True(el.GetProperty("ok").GetBoolean());
+                Assert.Equal(1, el.GetProperty("hotReloadVersionBefore").GetInt32());
+                Assert.Equal(2, el.GetProperty("hotReloadVersionAfter").GetInt32());
+                Assert.Equal(3, el.GetProperty("fuelMoveCostAfterReload").GetInt32());
+                Assert.True(el.GetProperty("scopedCommandRestoredPreviousScope").GetBoolean());
+                Assert.True(el.GetProperty("bridgeStopCancelledInO1").GetBoolean());
+                Assert.True(el.GetProperty("twoPhaseCommitRolledBackOnFailure").GetBoolean());
+                Assert.Equal(50, el.GetProperty("transactionStoreValueAfterRollback").GetInt32());
+                Assert.Equal("Probe:E=99", el.GetProperty("dynamicAdapterResult").GetString());
+                Assert.Equal(2, el.GetProperty("macroBuilderReplicas").GetInt32());
+                Assert.Equal(2, el.GetProperty("ioCMacroCommandSteps").GetInt32());
+            }
+
+            // 4. Real Two-OS-Process Live Game Migration (Process A -> JSON -> Process B with PID A != PID B & Bit-Exact Match!)
+            using (JsonDocument twoProcDoc = await PostJsonAsync(http, "/api/snapshot/two-process?seed=4242&splitTick=8", cts.Token))
+            {
+                JsonElement el = twoProcDoc.RootElement;
+                Assert.True(el.GetProperty("ok").GetBoolean());
+                Assert.True(el.GetProperty("differentOsProcesses").GetBoolean());
+                Assert.NotEqual(
+                    el.GetProperty("sourceProcessId").GetInt32(),
+                    el.GetProperty("targetProcessId").GetInt32());
+                Assert.True(el.GetProperty("splitRadarMatched").GetBoolean());
+                Assert.True(el.GetProperty("finalBitExactMatch").GetBoolean());
+                Assert.Equal(8, el.GetProperty("splitTick").GetInt32());
+                Assert.True(el.GetProperty("snapshotJsonBytes").GetInt32() > 500);
+            }
+        }
+        finally
+        {
+            await host.StopAsync();
+        }
+    }
+
+    private static async Task SendWebSocketTextAsync(ClientWebSocket ws, string text, CancellationToken cancellationToken)
+    {
+        byte[] bytes = Encoding.UTF8.GetBytes(text);
+        await ws.SendAsync(new ArraySegment<byte>(bytes), WebSocketMessageType.Text, endOfMessage: true, cancellationToken);
+    }
+
+    private static async Task<string> ReceiveWebSocketTextAsync(ClientWebSocket ws, CancellationToken cancellationToken)
+    {
+        byte[] buffer = new byte[16384];
+        using MemoryStream ms = new();
+        while (true)
+        {
+            WebSocketReceiveResult result = await ws.ReceiveAsync(new ArraySegment<byte>(buffer), cancellationToken);
+            if (result.Count > 0)
+            {
+                ms.Write(buffer, 0, result.Count);
+            }
+
+            if (result.EndOfMessage)
+            {
+                return Encoding.UTF8.GetString(ms.ToArray());
+            }
+        }
+    }
+
+    private static async Task<JsonElement> ReceiveWebSocketByTypeAsync(
+        ClientWebSocket ws,
+        string expectedType,
+        CancellationToken cancellationToken)
+    {
+        for (int attempt = 0; attempt < 25; attempt++)
+        {
+            string raw = await ReceiveWebSocketTextAsync(ws, cancellationToken);
+            using JsonDocument doc = JsonDocument.Parse(raw);
+            if (doc.RootElement.TryGetProperty("type", out JsonElement typeProp)
+                && string.Equals(typeProp.GetString(), expectedType, StringComparison.Ordinal))
+            {
+                return doc.RootElement.Clone();
+            }
+        }
+
+        throw new TimeoutException($"Did not receive WebSocket message of type '{expectedType}'.");
     }
 
     private static async Task<JsonDocument> PostJsonAsync(HttpClient http, string relativeUri, CancellationToken cancellationToken)

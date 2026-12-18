@@ -13,3 +13,11 @@ public interface IRuleScope
 
     bool TryGetFactory(string key, [NotNullWhen(true)] out Func<object?[], object>? factory);
 }
+
+/// <summary>
+/// Narrow write-side extension of <see cref="IRuleScope"/> for scopes supporting dynamic strategy registration (ISP, PRAC04).
+/// </summary>
+public interface IMutableRuleScope : IRuleScope
+{
+    void Register(string key, Func<object?[], object> factory);
+}

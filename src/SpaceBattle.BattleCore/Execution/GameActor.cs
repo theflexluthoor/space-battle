@@ -71,9 +71,14 @@ public sealed class GameActor : IGameActorMessageTarget
 
     public bool IsClosed { get; private set; }
 
+    public int RejectedStaleGenerationCount { get; private set; }
+
     internal Action<BattleWorker, long, int>? OwnerUpdatedCallback { get; set; }
 
-    public DomainResult EnqueueFleetCommand(FleetId fleetId, IBattleCommand command)
+    public DomainResult EnqueueFleetCommand(
+        FleetId fleetId,
+        IBattleCommand command,
+        int? expectedTickGeneration = null)
     {
         if (fleetId.IsEmpty)
         {
@@ -88,6 +93,14 @@ public sealed class GameActor : IGameActorMessageTarget
         if (IsClosed)
         {
             return DomainResult.Failure("GameActor.Closed", $"Game '{SessionId}' is closed.");
+        }
+
+        if (expectedTickGeneration is { } generation && generation < Session.CurrentTick)
+        {
+            RejectedStaleGenerationCount++;
+            return DomainResult.Failure(
+                "GameActor.StaleTickGeneration",
+                $"Command tick generation {generation} is stale relative to current tick {Session.CurrentTick}.");
         }
 
         if (!_fleetCommandSources.TryGetValue(fleetId, out QueuedBotCommandSource? source))
@@ -214,9 +227,9 @@ public sealed class GameActor : IGameActorMessageTarget
         IsClosed = true;
     }
 
-    void IGameActorMessageTarget.ApplyFleetCommand(FleetId fleetId, IBattleCommand command)
+    void IGameActorMessageTarget.ApplyFleetCommand(FleetId fleetId, IBattleCommand command, int? expectedTickGeneration)
     {
-        _ = EnqueueFleetCommand(fleetId, command);
+        _ = EnqueueFleetCommand(fleetId, command, expectedTickGeneration);
     }
 
     void IGameActorMessageTarget.ApplyAdvanceTicks(int tickCount)

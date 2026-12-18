@@ -200,6 +200,120 @@ public sealed class ScopedRuleContainerTests
         Assert.Throws<ArgumentNullException>(() => new ScopedBattleCommand(move, container, null!));
     }
 
+    public interface ISampleDynamicTarget
+    {
+        int Speed { get; set; }
+
+        void Reset();
+
+        string Format(string label, int factor);
+    }
+
+    [Fact]
+    public void DynamicAdapterGenerator_And_StandardIoCStrategies_ShouldSupportFullPracticeWorkflowAndGuards()
+    {
+        ConcurrentRuleScope rootScope = new("Root");
+        using ScopedRuleContainer container = new(rootScope);
+
+        Assert.Throws<ArgumentNullException>(() => StandardIoCStrategies.RegisterInto(null!, container));
+        Assert.Throws<ArgumentNullException>(() => StandardIoCStrategies.RegisterInto(rootScope, null!));
+        StandardIoCStrategies.RegisterInto(rootScope, container);
+
+        // Guard tests for DynamicAdapterGenerator
+        Assert.Throws<ArgumentNullException>(() => DynamicAdapterGenerator.Create(null!, container, new object()));
+        Assert.Throws<ArgumentNullException>(() => DynamicAdapterGenerator.Create<ISampleDynamicTarget>(null!, new object()));
+        Assert.Throws<ArgumentNullException>(() => DynamicAdapterGenerator.Create<ISampleDynamicTarget>(container, null!));
+        Assert.Throws<ArgumentException>(() => DynamicAdapterGenerator.Create<string>(container, new object()));
+
+        // Guard tests for StandardIoCStrategies invalid arguments
+        Assert.Throws<ArgumentException>(() => container.Resolve<Action>(StandardIoCStrategies.RegisterKey, "only-key"));
+        Assert.Throws<ArgumentException>(() => container.Resolve<Action>(StandardIoCStrategies.RegisterKey, 123, (Func<object?[], object>)(_ => 1)));
+        Assert.Throws<ArgumentException>(() => container.Resolve<Action>(StandardIoCStrategies.RegisterKey, "k", "not-func"));
+        Assert.Throws<ArgumentException>(() => container.Resolve<DictionaryRuleScope>(StandardIoCStrategies.ScopesNewKey));
+        Assert.Throws<ArgumentException>(() => container.Resolve<DictionaryRuleScope>(StandardIoCStrategies.ScopesNewKey, 999));
+        Assert.Throws<ArgumentException>(() => container.Resolve<Action>(StandardIoCStrategies.ScopesCurrentSetKey));
+        Assert.Throws<ArgumentException>(() => container.Resolve<Action>(StandardIoCStrategies.ScopesCurrentSetKey, "not-scope"));
+        Assert.Throws<ArgumentException>(() => container.Resolve<object>(StandardIoCStrategies.AdapterKey, typeof(ISampleDynamicTarget)));
+        Assert.Throws<ArgumentException>(() => container.Resolve<object>(StandardIoCStrategies.AdapterKey, "not-type", new object()));
+        Assert.Throws<ArgumentException>(() => container.Resolve<object>(StandardIoCStrategies.AdapterKey, typeof(ISampleDynamicTarget), null));
+        Assert.Throws<ArgumentException>(() => container.Resolve<MacroBattleCommand>(StandardIoCStrategies.MacroCommandKey, ShipId.New()));
+        Assert.Throws<ArgumentException>(() => container.Resolve<MacroBattleCommand>(StandardIoCStrategies.MacroCommandKey, "not-ship", (IReadOnlyList<string>)["A"]));
+        Assert.Throws<ArgumentException>(() => container.Resolve<MacroBattleCommand>(StandardIoCStrategies.MacroCommandKey, ShipId.New(), "not-list"));
+
+        // Scopes.Current, Scopes.New (implicit & explicit parent), Scopes.Current.Set
+        Assert.Same(rootScope, container.Resolve<IRuleScope>(StandardIoCStrategies.ScopesCurrentKey).Value);
+        DictionaryRuleScope childScope = container.Resolve<DictionaryRuleScope>(StandardIoCStrategies.ScopesNewKey, "ChildScope").Value;
+        Assert.Same(rootScope, childScope.Parent);
+        DictionaryRuleScope explicitParentScope = container.Resolve<DictionaryRuleScope>(StandardIoCStrategies.ScopesNewKey, "GrandChild", childScope).Value;
+        Assert.Same(childScope, explicitParentScope.Parent);
+
+        // Read-only HotSwapProxyRuleScope rejects IoC.Register
+        HotSwapProxyRuleScope readOnlyProxy = new("ReadOnlyProxy", rootScope);
+        container.Resolve<Action>(StandardIoCStrategies.ScopesCurrentSetKey, readOnlyProxy).Value();
+        Action badReg = container.Resolve<Action>(StandardIoCStrategies.RegisterKey, "X", (Func<object?[], object>)(_ => 1)).Value;
+        Assert.Throws<InvalidOperationException>(badReg);
+
+        // Switch to mutable childScope and register Adapter strategies + command factories via IoC.Register
+        container.Resolve<Action>(StandardIoCStrategies.ScopesCurrentSetKey, childScope).Value();
+        Assert.Same(childScope, container.Resolve<IRuleScope>(StandardIoCStrategies.ScopesCurrentKey).Value);
+
+        string ifacePrefix = typeof(ISampleDynamicTarget).FullName!;
+        Dictionary<string, int> bag = new() { ["speed"] = 10 };
+
+        // Unregistered adapter getter throws descriptive InvalidOperationException
+        ISampleDynamicTarget unconfiguredAdapter = DynamicAdapterGenerator.Create<ISampleDynamicTarget>(container, bag);
+        Assert.Throws<InvalidOperationException>(() => _ = unconfiguredAdapter.Speed);
+
+        container.Resolve<Action>(
+            StandardIoCStrategies.RegisterKey,
+            $"{ifacePrefix}.Speed",
+            (Func<object?[], object>)(args => ((Dictionary<string, int>)args[0]!)["speed"])).Value();
+        container.Resolve<Action>(
+            StandardIoCStrategies.RegisterKey,
+            $"{ifacePrefix}.Speed.Set",
+            (Func<object?[], object>)(args => (Action)(() => ((Dictionary<string, int>)args[0]!)["speed"] = (int)args[1]!))).Value();
+        container.Resolve<Action>(
+            StandardIoCStrategies.RegisterKey,
+            $"{ifacePrefix}.Reset",
+            (Func<object?[], object>)(args => (Action)(() => ((Dictionary<string, int>)args[0]!)["speed"] = 0))).Value();
+        container.Resolve<Action>(
+            StandardIoCStrategies.RegisterKey,
+            $"{ifacePrefix}.Format",
+            (Func<object?[], object>)(args => $"{args[1]}:{((Dictionary<string, int>)args[0]!)["speed"] * (int)args[2]!}")).Value();
+
+        ISampleDynamicTarget adapter = (ISampleDynamicTarget)container
+            .Resolve<object>(StandardIoCStrategies.AdapterKey, typeof(ISampleDynamicTarget), bag)
+            .Value;
+        Assert.Equal(10, adapter.Speed);
+        adapter.Speed = 25;
+        Assert.Equal(25, adapter.Speed);
+        Assert.Equal("V:50", adapter.Format("V", 2));
+        adapter.Reset();
+        Assert.Equal(0, adapter.Speed);
+
+        // Parameterized IoC Commands.Macro assembly + error branches
+        ShipId shipId = ShipId.New();
+        container.Resolve<Action>(
+            StandardIoCStrategies.RegisterKey,
+            "Cmd.Move",
+            (Func<object?[], object>)(args => MoveShipCommand.Create((ShipId)args[0]!).Value)).Value();
+        container.Resolve<Action>(
+            StandardIoCStrategies.RegisterKey,
+            "Cmd.Turn",
+            (Func<object?[], object>)(args => RotateShipCommand.Create((ShipId)args[0]!, RotationDirection.Clockwise, 1).Value)).Value();
+
+        MacroBattleCommand macro = container.Resolve<MacroBattleCommand>(
+            StandardIoCStrategies.MacroCommandKey,
+            shipId,
+            (IReadOnlyList<string>)["Cmd.Turn", "Cmd.Move"]).Value;
+        Assert.Equal(2, macro.Commands.Count);
+
+        Assert.Throws<InvalidOperationException>(() =>
+            container.Resolve<MacroBattleCommand>(StandardIoCStrategies.MacroCommandKey, shipId, (IReadOnlyList<string>)["Cmd.Missing"]));
+        Assert.Throws<InvalidOperationException>(() =>
+            container.Resolve<MacroBattleCommand>(StandardIoCStrategies.MacroCommandKey, shipId, (IReadOnlyList<string>)[]));
+    }
+
     private sealed class DelegateCommand(
         ShipId shipId,
         string commandType,

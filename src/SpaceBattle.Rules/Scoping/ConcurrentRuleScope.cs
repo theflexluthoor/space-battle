@@ -7,7 +7,7 @@ namespace SpaceBattle.Rules.Scoping;
 /// Thread-safe <see cref="IRuleScope"/> backed by <see cref="ConcurrentDictionary{TKey, TValue}"/>
 /// for the shared system root scope accessed across worker threads (PRAC04).
 /// </summary>
-public sealed class ConcurrentRuleScope : IRuleScope
+public sealed class ConcurrentRuleScope : IMutableRuleScope
 {
     private readonly ConcurrentDictionary<string, Func<object?[], object>> _factories = new(StringComparer.Ordinal);
 

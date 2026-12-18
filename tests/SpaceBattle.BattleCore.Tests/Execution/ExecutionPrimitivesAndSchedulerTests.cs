@@ -307,6 +307,51 @@ public sealed class ExecutionPrimitivesAndSchedulerTests
         Assert.Equal(0, scheduler.TotalGameCount);
     }
 
+    [Fact]
+    public void GameActor_And_SubmitFleetCommandMessage_ShouldEnforceStepGenerationNumbers()
+    {
+        SessionId sessionId = SessionId.New();
+        (BattleSession session, Dictionary<FleetId, QueuedBotCommandSource> sources) = CreateTestSession(sessionId);
+        FleetId fleet1 = session.Fleets[0].Id;
+        ShipId ship1 = session.Fleets[0].Ships[0].Id;
+        IBattleCommand move = MoveShipCommand.Create(ship1).Value;
+
+        Assert.Throws<ArgumentOutOfRangeException>(() => new SubmitFleetCommandMessage(fleet1, move, expectedTickGeneration: -1));
+
+        // JSON round-trip with explicit ExpectedTickGeneration and default null
+        SubmitFleetCommandMessage withGen = new(fleet1, move, expectedTickGeneration: 5);
+        Assert.Equal(5, withGen.ExpectedTickGeneration);
+        GameActorMessage? restoredWithGen = JsonSerializer.Deserialize<GameActorMessage>(
+            JsonSerializer.Serialize<GameActorMessage>(withGen));
+        SubmitFleetCommandMessage typedWithGen = Assert.IsType<SubmitFleetCommandMessage>(restoredWithGen);
+        Assert.Equal(5, typedWithGen.ExpectedTickGeneration);
+
+        SubmitFleetCommandMessage noGen = new(fleet1, move);
+        Assert.Null(noGen.ExpectedTickGeneration);
+        GameActorMessage? restoredNoGen = JsonSerializer.Deserialize<GameActorMessage>(
+            JsonSerializer.Serialize<GameActorMessage>(noGen));
+        Assert.Null(Assert.IsType<SubmitFleetCommandMessage>(restoredNoGen).ExpectedTickGeneration);
+
+        GameActor actor = new(session, sources, new DateTimeOffset(2026, 5, 1, 0, 0, 0, TimeSpan.Zero));
+        Assert.True(actor.StepSingleTick().IsSuccess); // CurrentTick == 1
+        Assert.True(actor.StepSingleTick().IsSuccess); // CurrentTick == 2
+
+        // Direct enqueue with stale generation 1 < 2 fails and increments RejectedStaleGenerationCount
+        DomainResult staleRes = actor.EnqueueFleetCommand(fleet1, move, expectedTickGeneration: 1);
+        Assert.True(staleRes.IsFailure);
+        Assert.Equal("GameActor.StaleTickGeneration", staleRes.Error!.Code);
+        Assert.Equal(1, actor.RejectedStaleGenerationCount);
+
+        // Fresh generation 2 >= 2 succeeds
+        Assert.True(actor.EnqueueFleetCommand(fleet1, move, expectedTickGeneration: 2).IsSuccess);
+
+        // Via mailbox message dispatch: stale generation 0 rejected, fresh generation 5 accepted
+        Assert.True(actor.MessageWriter.TryEnqueue(new SubmitFleetCommandMessage(fleet1, move, expectedTickGeneration: 0)));
+        Assert.True(actor.MessageWriter.TryEnqueue(withGen));
+        Assert.Equal(2, actor.ProcessMessageQuantum(4, new DateTimeOffset(2026, 5, 1, 0, 0, 1, TimeSpan.Zero)));
+        Assert.Equal(2, actor.RejectedStaleGenerationCount);
+    }
+
     internal static (BattleSession Session, Dictionary<FleetId, QueuedBotCommandSource> Sources) CreateTestSession(
         SessionId sessionId,
         int maxTicks = 20,

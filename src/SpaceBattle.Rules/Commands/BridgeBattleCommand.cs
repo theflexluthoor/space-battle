@@ -21,9 +21,11 @@ public sealed class BridgeBattleCommand : IBattleCommand
 
     public ShipId ShipId { get; }
 
-    public string CommandType => _innerCommand.CommandType;
+    public string CommandType => Volatile.Read(ref _innerCommand).CommandType;
 
-    public bool IsStopped => _innerCommand is NullBattleCommand;
+    public bool IsStopped => Volatile.Read(ref _innerCommand) is NullBattleCommand;
+
+    public IBattleCommand CurrentCommand => Volatile.Read(ref _innerCommand);
 
     public static DomainResult<BridgeBattleCommand> Create(IBattleCommand initialCommand)
     {
@@ -60,7 +62,7 @@ public sealed class BridgeBattleCommand : IBattleCommand
                 $"Replacement command targets ship '{nextCommand.ShipId}', expected '{ShipId}'.");
         }
 
-        for (IBattleCommand? cursor = nextCommand; cursor is BridgeBattleCommand nested; cursor = nested._innerCommand)
+        for (IBattleCommand? cursor = nextCommand; cursor is BridgeBattleCommand nested; cursor = Volatile.Read(ref nested._innerCommand))
         {
             if (ReferenceEquals(nested, this))
             {
@@ -70,18 +72,18 @@ public sealed class BridgeBattleCommand : IBattleCommand
             }
         }
 
-        _innerCommand = nextCommand;
+        Volatile.Write(ref _innerCommand, nextCommand);
         return DomainResult.Success();
     }
 
     public void Stop()
     {
-        _innerCommand = NullBattleCommand.Create(ShipId).Value;
+        Volatile.Write(ref _innerCommand, NullBattleCommand.Create(ShipId).Value);
     }
 
     public DomainResult Execute(IBattleCommandContext context)
     {
         ArgumentNullException.ThrowIfNull(context);
-        return _innerCommand.Execute(context);
+        return Volatile.Read(ref _innerCommand).Execute(context);
     }
 }

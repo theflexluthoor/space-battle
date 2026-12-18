@@ -3,6 +3,7 @@ using System.Collections.Frozen;
 using System.Globalization;
 using System.Net;
 using System.Net.Sockets;
+using System.Net.WebSockets;
 using System.Text;
 using System.Text.Json;
 using System.Threading.Channels;
@@ -13,9 +14,11 @@ using SpaceBattle.App.Demo;
 using SpaceBattle.App.Endpoint;
 using SpaceBattle.BattleCore.Abstractions;
 using SpaceBattle.BattleCore.Catalogs;
+using SpaceBattle.BattleCore.Commands;
 using SpaceBattle.BattleCore.Entities;
 using SpaceBattle.BattleCore.Execution;
 using SpaceBattle.BattleCore.Policies;
+using SpaceBattle.BattleCore.Primitives;
 using SpaceBattle.BattleCore.Session;
 using SpaceBattle.Contracts.Events;
 using SpaceBattle.Contracts.Identifiers;
@@ -97,8 +100,10 @@ public sealed class WebCanvasBattleHost : IDisposable
     private readonly SemaphoreSlim _sessionGate = new(1, 1);
     private readonly SemaphoreSlim _tournamentGate = new(1, 1);
     private readonly ConcurrentDictionary<long, Channel<string>> _sseChannels = new();
+    private readonly ConcurrentDictionary<long, Channel<string>> _wsChannels = new();
     private readonly Dictionary<string, Action<RealTimePilotCommandSource>> _oneShotHandlers;
     private readonly Dictionary<string, Func<HttpListenerContext, CancellationToken, Task>> _routes;
+    private readonly Dictionary<string, Func<JsonElement, Channel<string>, CancellationToken, Task>> _wsMessageHandlers;
     private readonly CancellationTokenSource _lifetimeCts = new();
     private readonly CountdownEvent _activeRequests = new(1);
     private readonly List<string> _tournamentLogs = [];
@@ -166,6 +171,7 @@ public sealed class WebCanvasBattleHost : IDisposable
             ["/"] = HandleIndexHtmlAsync,
             ["/api/state"] = HandleGetStateAsync,
             ["/api/stream"] = HandleSseStreamAsync,
+            ["/ws"] = HandleWebSocketAsync,
             ["/api/input"] = HandleInputStateAsync,
             ["/api/command"] = HandleOneShotCommandAsync,
             ["/api/weapon"] = HandleSelectWeaponAsync,
@@ -175,6 +181,9 @@ public sealed class WebCanvasBattleHost : IDisposable
             ["/api/workers/scale"] = HandleWorkerScaleAsync,
             ["/api/snapshot/live"] = HandleLiveSnapshotRestoreAsync,
             ["/api/snapshot/demo"] = HandleReferenceSnapshotDemoAsync,
+            ["/api/snapshot/two-process"] = HandleTwoProcessMigrationAsync,
+            ["/api/benchmark"] = HandleEndpointBenchmarkAsync,
+            ["/api/ioc/patterns"] = HandleCoursePatternsAsync,
             ["/api/ocp/compare"] = HandleOcpCompareAsync,
             ["/api/tournament/state"] = HandleTournamentStateAsync,
             ["/api/tournament/mini"] = HandleTournamentMiniAsync,
@@ -185,6 +194,14 @@ public sealed class WebCanvasBattleHost : IDisposable
             ["/api/tournament/deactivate"] = HandleTournamentDeactivateAsync,
             ["/api/tournament/close-season"] = HandleTournamentCloseSeasonAsync,
             ["/api/tournament/reset"] = HandleTournamentResetAsync,
+        };
+
+        _wsMessageHandlers = new Dictionary<string, Func<JsonElement, Channel<string>, CancellationToken, Task>>(StringComparer.OrdinalIgnoreCase)
+        {
+            ["ping"] = HandleWsPingAsync,
+            ["input"] = HandleWsInputAsync,
+            ["command"] = HandleWsCommandAsync,
+            ["weapon"] = HandleWsWeaponAsync,
         };
     }
 
@@ -725,6 +742,299 @@ public sealed class WebCanvasBattleHost : IDisposable
         }
     }
 
+    private async Task HandleWebSocketAsync(HttpListenerContext context, CancellationToken cancellationToken)
+    {
+        if (!context.Request.IsWebSocketRequest)
+        {
+            await WriteTextResponseAsync(context.Response, 400, "text/plain; charset=utf-8", "WebSocket upgrade required.")
+                .ConfigureAwait(false);
+            return;
+        }
+
+        HttpListenerWebSocketContext wsContext = await context
+            .AcceptWebSocketAsync(subProtocol: null)
+            .ConfigureAwait(false);
+        using WebSocket socket = wsContext.WebSocket;
+
+        long clientId = Interlocked.Increment(ref _nextClientId);
+        Channel<string> outbound = Channel.CreateBounded<string>(new BoundedChannelOptions(8)
+        {
+            FullMode = BoundedChannelFullMode.DropOldest,
+            SingleReader = true,
+            SingleWriter = false,
+        });
+        _wsChannels[clientId] = outbound;
+
+        using CancellationTokenSource linkedCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        Task sendLoop = RunWebSocketSendLoopAsync(socket, outbound, linkedCts.Token);
+
+        try
+        {
+            string initialJson = await CaptureSerializedStateAsync(linkedCts.Token).ConfigureAwait(false);
+            _ = outbound.Writer.TryWrite(initialJson);
+
+            byte[] buffer = new byte[4096];
+            while (socket.State == WebSocketState.Open && !linkedCts.IsCancellationRequested)
+            {
+                WebSocketReceiveResult result = await socket
+                    .ReceiveAsync(new ArraySegment<byte>(buffer), linkedCts.Token)
+                    .ConfigureAwait(false);
+
+                if (result.MessageType == WebSocketMessageType.Close)
+                {
+                    if (socket.State == WebSocketState.CloseReceived)
+                    {
+                        await socket.CloseAsync(WebSocketCloseStatus.NormalClosure, "bye", CancellationToken.None)
+                            .ConfigureAwait(false);
+                    }
+
+                    break;
+                }
+
+                if (result.MessageType != WebSocketMessageType.Text || result.Count == 0)
+                {
+                    continue;
+                }
+
+                string rawText = Encoding.UTF8.GetString(buffer, 0, result.Count);
+                await ProcessWebSocketFrameAsync(rawText, outbound, linkedCts.Token).ConfigureAwait(false);
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            // Graceful server shutdown.
+        }
+        catch (WebSocketException)
+        {
+            // Client disconnected abruptly.
+        }
+        finally
+        {
+            if (_wsChannels.TryRemove(clientId, out Channel<string>? removed))
+            {
+                _ = removed.Writer.TryComplete();
+            }
+
+            await linkedCts.CancelAsync().ConfigureAwait(false);
+            try
+            {
+                await sendLoop.ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                // Expected on shutdown.
+            }
+            catch (WebSocketException)
+            {
+                // Ignore closed socket.
+            }
+        }
+    }
+
+    private static async Task RunWebSocketSendLoopAsync(
+        WebSocket socket,
+        Channel<string> outbound,
+        CancellationToken cancellationToken)
+    {
+        while (await outbound.Reader.WaitToReadAsync(cancellationToken).ConfigureAwait(false))
+        {
+            while (outbound.Reader.TryRead(out string? payload))
+            {
+                if (socket.State != WebSocketState.Open)
+                {
+                    return;
+                }
+
+                byte[] bytes = Encoding.UTF8.GetBytes(payload);
+                await socket
+                    .SendAsync(new ArraySegment<byte>(bytes), WebSocketMessageType.Text, endOfMessage: true, cancellationToken)
+                    .ConfigureAwait(false);
+            }
+        }
+    }
+
+    private async Task ProcessWebSocketFrameAsync(
+        string rawJson,
+        Channel<string> outbound,
+        CancellationToken cancellationToken)
+    {
+        try
+        {
+            using JsonDocument doc = JsonDocument.Parse(rawJson);
+            if (doc.RootElement.ValueKind == JsonValueKind.Object
+                && doc.RootElement.TryGetProperty("type", out JsonElement typeProp)
+                && typeProp.GetString() is { } msgType
+                && _wsMessageHandlers.TryGetValue(msgType, out Func<JsonElement, Channel<string>, CancellationToken, Task>? handler))
+            {
+                await handler(doc.RootElement, outbound, cancellationToken).ConfigureAwait(false);
+            }
+        }
+        catch (JsonException)
+        {
+            // Ignore malformed client frames cleanly without terminating the WebSocket.
+        }
+    }
+
+    private async Task HandleWsPingAsync(JsonElement frame, Channel<string> outbound, CancellationToken cancellationToken)
+    {
+        _ = frame;
+        int tick = 0;
+        await _sessionGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            tick = _latestRadar?.TickNumber ?? 0;
+        }
+        finally
+        {
+            _ = _sessionGate.Release();
+        }
+
+        string pong = JsonSerializer.Serialize(new { type = "pong", tick, wsClients = _wsChannels.Count }, WebJsonOptions);
+        _ = outbound.Writer.TryWrite(pong);
+    }
+
+    private async Task HandleWsInputAsync(JsonElement frame, Channel<string> outbound, CancellationToken cancellationToken)
+    {
+        bool thrust = frame.TryGetProperty("thrust", out JsonElement t) && t.ValueKind == JsonValueKind.True;
+        bool left = frame.TryGetProperty("left", out JsonElement l) && l.ValueKind == JsonValueKind.True;
+        bool right = frame.TryGetProperty("right", out JsonElement r) && r.ValueKind == JsonValueKind.True;
+        bool fire = frame.TryGetProperty("fire", out JsonElement f) && f.ValueKind == JsonValueKind.True;
+        string client = frame.TryGetProperty("client", out JsonElement c) && c.ValueKind == JsonValueKind.String
+            ? c.GetString() ?? "ws"
+            : "ws";
+        long? seq = frame.TryGetProperty("seq", out JsonElement s) && s.TryGetInt64(out long parsedSeq)
+            ? parsedSeq
+            : null;
+
+        RealTimePilotIntent intent = new(thrust, left, right, fire);
+        RealTimePilotCommandSource? fastPilot = Volatile.Read(ref _humanPilot);
+        bool accepted = Volatile.Read(ref _humanControlled)
+            && fastPilot is not null
+            && fastPilot.TryUpdateSequencedIntent(client, seq, intent);
+
+        if (accepted && (thrust || left || right || fire) && Volatile.Read(ref _waitingFirstInput))
+        {
+            (string? broadcastJson, BattleSessionCompletedEvent? completedEvent) = (null, null);
+            await _sessionGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+            try
+            {
+                if (_humanControlled && _waitingFirstInput && ReferenceEquals(_humanPilot, fastPilot))
+                {
+                    Volatile.Write(ref _waitingFirstInput, false);
+                    (broadcastJson, completedEvent) = await StepSingleTickUnderLockAsync(cancellationToken).ConfigureAwait(false);
+                }
+            }
+            finally
+            {
+                _ = _sessionGate.Release();
+            }
+
+            await FinalizeStepBroadcastAndAutoPublishAsync(broadcastJson, completedEvent, cancellationToken).ConfigureAwait(false);
+        }
+
+        _ = outbound.Writer.TryWrite(JsonSerializer.Serialize(new { type = "ack", accepted }, WebJsonOptions));
+    }
+
+    private async Task HandleWsCommandAsync(JsonElement frame, Channel<string> outbound, CancellationToken cancellationToken)
+    {
+        string action = frame.TryGetProperty("action", out JsonElement a) && a.ValueKind == JsonValueKind.String
+            ? a.GetString() ?? string.Empty
+            : string.Empty;
+        int? generation = frame.TryGetProperty("generation", out JsonElement g) && g.TryGetInt32(out int parsedGen) && parsedGen >= 0
+            ? parsedGen
+            : null;
+
+        bool routed = false;
+        await _sessionGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            if (_setup is not null && _endpointGateway is not null)
+            {
+                IBattleCommand? command = CreateOneShotBattleCommand(action, _setup.FirstFlagshipId, _activeWeaponId);
+                if (command is not null)
+                {
+                    DomainResult submit = _endpointGateway.SubmitUserMessage(
+                        "ws-pilot",
+                        _setup.Session.Id,
+                        new SubmitFleetCommandMessage(_setup.FirstFleetId, command, generation));
+                    routed = submit.IsSuccess;
+                }
+            }
+        }
+        finally
+        {
+            _ = _sessionGate.Release();
+        }
+
+        _ = outbound.Writer.TryWrite(JsonSerializer.Serialize(new { type = "commandAck", action, routed, generation }, WebJsonOptions));
+    }
+
+    private async Task HandleWsWeaponAsync(JsonElement frame, Channel<string> outbound, CancellationToken cancellationToken)
+    {
+        string rawId = frame.TryGetProperty("id", out JsonElement idProp) && idProp.ValueKind == JsonValueKind.String
+            ? idProp.GetString() ?? string.Empty
+            : string.Empty;
+        bool ok = false;
+        string? broadcastJson = null;
+
+        await _sessionGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            if (WebWeaponMap.TryGetValue(rawId, out WeaponTypeId weaponId)
+                && _root.WeaponCatalog.TryGet(weaponId, out WeaponType? weapon))
+            {
+                _activeWeaponId = weapon.Id;
+                _humanPilot?.SetActiveWeapon(weapon.Id, weapon.CooldownTicks);
+                ok = true;
+                if (_latestRadar is not null)
+                {
+                    broadcastJson = JsonSerializer.Serialize(BuildStatePayload(_latestRadar, []), WebJsonOptions);
+                }
+            }
+        }
+        finally
+        {
+            _ = _sessionGate.Release();
+        }
+
+        if (broadcastJson is not null)
+        {
+            BroadcastSseJson(broadcastJson);
+        }
+
+        _ = outbound.Writer.TryWrite(JsonSerializer.Serialize(new { type = "weaponAck", ok, weaponId = _activeWeaponId.Value }, WebJsonOptions));
+    }
+
+    private static IBattleCommand? CreateOneShotBattleCommand(string action, ShipId shipId, WeaponTypeId activeWeapon)
+    {
+        if (string.Equals(action, "move", StringComparison.OrdinalIgnoreCase))
+        {
+            return MoveShipCommand.Create(shipId).Value;
+        }
+
+        if (string.Equals(action, "left", StringComparison.OrdinalIgnoreCase))
+        {
+            return RotateShipCommand.Create(shipId, RotationDirection.CounterClockwise, 1).Value;
+        }
+
+        if (string.Equals(action, "right", StringComparison.OrdinalIgnoreCase))
+        {
+            return RotateShipCommand.Create(shipId, RotationDirection.Clockwise, 1).Value;
+        }
+
+        if (string.Equals(action, "fire", StringComparison.OrdinalIgnoreCase))
+        {
+            return LaunchMissileCommand.Create(shipId, activeWeapon).Value;
+        }
+
+        if (string.Equals(action, "hold", StringComparison.OrdinalIgnoreCase))
+        {
+            return NullBattleCommand.Create(shipId).Value;
+        }
+
+        return null;
+    }
+
     private async Task HandleInputStateAsync(HttpListenerContext context, CancellationToken cancellationToken)
     {
         bool thrust = string.Equals(context.Request.QueryString["thrust"], "1", StringComparison.Ordinal);
@@ -1225,6 +1535,99 @@ public sealed class WebCanvasBattleHost : IDisposable
                 bitExactMatch,
                 jsonBytes = snapshotJsonLength,
                 log = logWriter.ToString().Trim(),
+            },
+            WebJsonOptions);
+
+        await WriteTextResponseAsync(context.Response, 200, "application/json; charset=utf-8", json)
+            .ConfigureAwait(false);
+    }
+
+    private async Task HandleTwoProcessMigrationAsync(HttpListenerContext context, CancellationToken cancellationToken)
+    {
+        int seed = ParseIntOrDefault(context.Request.QueryString["seed"], defaultValue: 4242, minValue: 1, maxValue: 999999);
+        int splitTick = ParseIntOrDefault(context.Request.QueryString["splitTick"], defaultValue: 10, minValue: 1, maxValue: 20);
+        CrossProcessMigrationVerification verification = await CrossProcessMigrationRunner
+            .SpawnTwoProcessMigrationDemoAsync(seed, splitTick, maxTicks: 24, cancellationToken)
+            .ConfigureAwait(false);
+
+        string json = JsonSerializer.Serialize(
+            new
+            {
+                ok = true,
+                sourceProcessId = verification.SourceProcessId,
+                targetProcessId = verification.TargetProcessId,
+                differentOsProcesses = verification.DifferentOsProcesses,
+                seed = verification.Seed,
+                splitTick = verification.SplitTick,
+                finalTick = verification.FinalTick,
+                finalOutcome = verification.FinalOutcome,
+                snapshotJsonBytes = verification.SnapshotJsonBytes,
+                splitRadarMatched = verification.SplitRadarMatched,
+                finalBitExactMatch = verification.FinalBitExactMatch,
+                finalRadarSha256 = verification.FinalRadarSha256,
+            },
+            WebJsonOptions);
+
+        await WriteTextResponseAsync(context.Response, 200, "application/json; charset=utf-8", json)
+            .ConfigureAwait(false);
+    }
+
+    private async Task HandleEndpointBenchmarkAsync(HttpListenerContext context, CancellationToken cancellationToken)
+    {
+        int messages = ParseIntOrDefault(context.Request.QueryString["messages"], defaultValue: 1200, minValue: 100, maxValue: 10000);
+        int sessions = ParseIntOrDefault(context.Request.QueryString["sessions"], defaultValue: 8, minValue: 2, maxValue: 16);
+        int workers = ParseIntOrDefault(context.Request.QueryString["workers"], defaultValue: 3, minValue: 2, maxValue: 8);
+
+        EndpointBenchmarkReport report = await EndpointLoadBenchmark
+            .RunAsync(messages, sessions, workers, cancellationToken)
+            .ConfigureAwait(false);
+
+        string json = JsonSerializer.Serialize(
+            new
+            {
+                ok = true,
+                singleWorker = report.SingleWorker,
+                multiWorker = report.MultiWorker,
+                throughputRatio = report.ThroughputRatio,
+                staleGenerationMessagesRejected = report.StaleGenerationMessagesRejected,
+                summary = report.Summary,
+            },
+            WebJsonOptions);
+
+        await WriteTextResponseAsync(context.Response, 200, "application/json; charset=utf-8", json)
+            .ConfigureAwait(false);
+    }
+
+    private async Task HandleCoursePatternsAsync(HttpListenerContext context, CancellationToken cancellationToken)
+    {
+        int moveCost = ParseIntOrDefault(context.Request.QueryString["moveCost"], defaultValue: 3, minValue: 1, maxValue: 10);
+        CoursePatternsReport report;
+
+        await _sessionGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            report = CoursePatternsShowcase.ExecuteLiveVerification(_root, moveCost);
+        }
+        finally
+        {
+            _ = _sessionGate.Release();
+        }
+
+        string json = JsonSerializer.Serialize(
+            new
+            {
+                ok = true,
+                hotReloadVersionBefore = report.HotReloadVersionBefore,
+                hotReloadVersionAfter = report.HotReloadVersionAfter,
+                fuelMoveCostAfterReload = report.FuelMoveCostAfterReload,
+                scopedCommandRestoredPreviousScope = report.ScopedCommandRestoredPreviousScope,
+                bridgeStopCancelledInO1 = report.BridgeStopCancelledInO1,
+                twoPhaseCommitRolledBackOnFailure = report.TwoPhaseCommitRolledBackOnFailure,
+                transactionStoreValueAfterRollback = report.TransactionStoreValueAfterRollback,
+                dynamicAdapterResult = report.DynamicAdapterResult,
+                macroBuilderReplicas = report.MacroBuilderReplicas,
+                ioCMacroCommandSteps = report.IoCMacroCommandSteps,
+                summary = report.Summary,
             },
             WebJsonOptions);
 
@@ -2205,6 +2608,11 @@ public sealed class WebCanvasBattleHost : IDisposable
         {
             _ = entry.Value.Writer.TryWrite(json);
         }
+
+        foreach (KeyValuePair<long, Channel<string>> entry in _wsChannels)
+        {
+            _ = entry.Value.Writer.TryWrite(json);
+        }
     }
 
     private void CompleteAllSseChannels()
@@ -2212,6 +2620,14 @@ public sealed class WebCanvasBattleHost : IDisposable
         foreach (long key in _sseChannels.Keys)
         {
             if (_sseChannels.TryRemove(key, out Channel<string>? channel))
+            {
+                _ = channel.Writer.TryComplete();
+            }
+        }
+
+        foreach (long key in _wsChannels.Keys)
+        {
+            if (_wsChannels.TryRemove(key, out Channel<string>? channel))
             {
                 _ = channel.Writer.TryComplete();
             }
@@ -3397,6 +3813,29 @@ public sealed class WebCanvasBattleHost : IDisposable
           <div class="kpi-row" id="snap-demo-kpis"></div>
           <div class="section-title">Лог эталонного прогона</div>
           <pre class="json-pre" id="snap-demo-log" style="max-height:260px">Эталонный тест ещё не запускался.</pre>
+        </div>
+      </div>
+
+      <div class="grid-2">
+        <div class="defense-card">
+          <div class="defense-bar">
+            <div class="section-title" style="margin:0;color:#fbbf24">PRAC03 + LEC05: Межпроцессная миграция (2 процесса ОС) и Бенчмарк Endpoint</div>
+            <div class="defense-actions">
+              <button tabindex="-1" class="gold sm" onclick="runTwoProcessMigration(this)">🚀 2-Process OS Migration</button>
+              <button tabindex="-1" class="primary sm" onclick="runEndpointBenchmark(this)">⚡ Бенчмарк (1W vs 3W)</button>
+            </div>
+          </div>
+          <div class="banner" id="prac3-banner" style="margin-top:8px">Запусти реальную миграцию игры между двумя отдельными процессами ОС (<code style="color:#fff">PID A != PID B</code>) или синтетический бенчмарк пропускной способности Endpoint (req/s + отбрасывание устаревших поколений шага <code style="color:#fff">N</code>).</div>
+          <div class="kpi-row" id="prac3-kpis"></div>
+        </div>
+
+        <div class="defense-card">
+          <div class="defense-bar">
+            <div class="section-title" style="margin:0;color:#2dd4bf">PRAC01–06 + LEC06–07: 4-Уровневый IoC HotReload, Bridge O(1), 2PC, Adapter, MacroBuilder &amp; WS</div>
+            <button tabindex="-1" class="accent sm" onclick="runCoursePatterns(this)">🔥 Запустить проверку</button>
+          </div>
+          <div class="banner" id="prac-patterns-banner" style="margin-top:8px">Двусторонний WebSocket доступен по <code style="color:#5eead4">/ws</code>. Нажми кнопку, чтобы выполнить живой <code style="color:#fff">HotSwapProxyRuleScope</code>, <code style="color:#fff">ScopedBattleCommand</code>, <code style="color:#fff">BridgeBattleCommand.Stop()</code>, откат 2PC (<code style="color:#fff">TransactionalStateStore</code>), runtime <code style="color:#fff">DynamicAdapterGenerator</code> и <code style="color:#fff">MacroBuilder</code>.</div>
+          <div class="kpi-row" id="prac-patterns-kpis"></div>
         </div>
       </div>
     </div>
@@ -5889,6 +6328,79 @@ async function runReferenceSnapshotDemo(btn) {
     if (logEl) logEl.textContent = data.log || '';
   } catch (e) {
     if (banner) banner.textContent = 'Ошибка при запуске эталонного теста.';
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
+async function runTwoProcessMigration(btn) {
+  if (btn) { btn.blur(); btn.disabled = true; }
+  const banner = document.getElementById('prac3-banner');
+  if (banner) banner.textContent = 'Запуск Process A (--export-snapshot) -> JSON файл -> Process B (--import-snapshot)...';
+  try {
+    const res = await fetch('/api/snapshot/two-process', { method: 'POST' });
+    const d = await res.json();
+    if (banner) {
+      banner.textContent = `2-Process OS Migration завершена: PID ${d.sourceProcessId} -> PID ${d.targetProcessId} (Разные ОС-процессы: ${d.differentOsProcesses ? 'ДА' : 'НЕТ'}) | Тики ${d.splitTick} -> ${d.finalTick} | Bit-Exact: ${d.finalBitExactMatch ? '100% ДА' : 'НЕТ'}!`;
+    }
+    const kpis = document.getElementById('prac3-kpis');
+    if (kpis) {
+      kpis.innerHTML =
+        `<div class="kpi"><span>OS PID A -> B</span><strong class="${d.differentOsProcesses ? 'ok' : 'bad'}">${d.sourceProcessId} -> ${d.targetProcessId}</strong></div>` +
+        `<div class="kpi"><span>Split / Final Tick</span><strong>${d.splitTick} -> ${d.finalTick}</strong></div>` +
+        `<div class="kpi"><span>JSON Payload</span><strong>${d.snapshotJsonBytes} B</strong></div>` +
+        `<div class="kpi"><span>Bit-Exact Match</span><strong class="${d.finalBitExactMatch ? 'ok' : 'bad'}">${d.finalBitExactMatch ? '100% EXACT' : 'DIFF'}</strong></div>` +
+        `<div class="kpi"><span>SHA-256</span><strong>${escapeHtml((d.finalRadarSha256 || '').slice(0, 12))}</strong></div>`;
+    }
+  } catch (e) {
+    if (banner) banner.textContent = 'Ошибка запуска 2-Process Migration.';
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
+async function runEndpointBenchmark(btn) {
+  if (btn) { btn.blur(); btn.disabled = true; }
+  const banner = document.getElementById('prac3-banner');
+  if (banner) banner.textContent = 'Запуск синтетического бенчмарка Endpoint (1200 команд, 8 боёв, 1W vs 3W)...';
+  try {
+    const res = await fetch('/api/benchmark?messages=1200&sessions=8&workers=3', { method: 'POST' });
+    const d = await res.json();
+    if (banner) banner.textContent = d.summary || 'Бенчмарк завершён.';
+    const kpis = document.getElementById('prac3-kpis');
+    if (kpis && d.singleWorker && d.multiWorker) {
+      kpis.innerHTML =
+        `<div class="kpi"><span>1 Worker</span><strong>${d.singleWorker.messagesPerSecond} req/s</strong></div>` +
+        `<div class="kpi"><span>3 Workers</span><strong class="ok">${d.multiWorker.messagesPerSecond} req/s</strong></div>` +
+        `<div class="kpi"><span>Ускорение</span><strong class="ok">×${d.throughputRatio}</strong></div>` +
+        `<div class="kpi"><span>Отброшено Gen&lt;N</span><strong class="warn">${d.staleGenerationMessagesRejected}</strong></div>`;
+    }
+  } catch (e) {
+    if (banner) banner.textContent = 'Ошибка бенчмарка Endpoint.';
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
+async function runCoursePatterns(btn) {
+  if (btn) { btn.blur(); btn.disabled = true; }
+  const banner = document.getElementById('prac-patterns-banner');
+  if (banner) banner.textContent = 'Выполняется HotSwapProxyRuleScope, Bridge O(1), 2PC Rollback, DynamicAdapter и MacroBuilder...';
+  try {
+    const res = await fetch('/api/ioc/patterns?moveCost=3', { method: 'POST' });
+    const d = await res.json();
+    if (banner) banner.textContent = d.summary || 'Паттерны проверены.';
+    const kpis = document.getElementById('prac-patterns-kpis');
+    if (kpis) {
+      kpis.innerHTML =
+        `<div class="kpi"><span>HotReload IoC</span><strong class="ok">v${d.hotReloadVersionBefore} -> v${d.hotReloadVersionAfter} (cost=${d.fuelMoveCostAfterReload})</strong></div>` +
+        `<div class="kpi"><span>Bridge O(1) Stop</span><strong class="${d.bridgeStopCancelledInO1 ? 'ok' : 'bad'}">${d.bridgeStopCancelledInO1 ? 'OK' : 'FAIL'}</strong></div>` +
+        `<div class="kpi"><span>2PC Rollback</span><strong class="${d.twoPhaseCommitRolledBackOnFailure ? 'ok' : 'bad'}">${d.twoPhaseCommitRolledBackOnFailure ? 'ROLLED BACK (' + d.transactionStoreValueAfterRollback + ')' : 'FAIL'}</strong></div>` +
+        `<div class="kpi"><span>DynamicAdapter</span><strong class="ok">${escapeHtml(d.dynamicAdapterResult)}</strong></div>` +
+        `<div class="kpi"><span>MacroBuilder / IoC Macro</span><strong>${d.macroBuilderReplicas} / ${d.ioCMacroCommandSteps}</strong></div>`;
+    }
+  } catch (e) {
+    if (banner) banner.textContent = 'Ошибка проверки паттернов PRAC01–06.';
   } finally {
     if (btn) btn.disabled = false;
   }

@@ -221,6 +221,63 @@ public sealed class BridgeAndTransactionsTests
         Assert.False(store.TryGetValue(tempKey, out _));
     }
 
+    [Fact]
+    public void BridgeCurrentCommand_And_TransactionalBattleCommand_ShouldCommitOrRollbackAtomically()
+    {
+        ShipId shipId = ShipId.New();
+        MoveShipCommand move = MoveShipCommand.Create(shipId).Value;
+        BridgeBattleCommand bridge = BridgeBattleCommand.Create(move).Value;
+        Assert.Same(move, bridge.CurrentCommand);
+        bridge.Stop();
+        Assert.IsType<NullBattleCommand>(bridge.CurrentCommand);
+
+        TransactionalStateStore<int> store = new();
+        RuleStateKey key = RuleStateKey.Create(shipId, "fuel").Value;
+        Assert.True(store.SetValue(key, 100).IsSuccess);
+
+        Assert.Throws<ArgumentNullException>(() => new TransactionalBattleCommand<int>(null!, store));
+        Assert.Throws<ArgumentNullException>(() => new TransactionalBattleCommand<int>(move, null!));
+
+        // 1. Failing command triggers automatic 2PC rollback
+        DelegateStateCommand failingStep = new(shipId, "Test.Fail", () =>
+        {
+            _ = store.SetValue(key, 25);
+            return DomainResult.Failure("Step.Failed", "Simulated failure.");
+        });
+        TransactionalBattleCommand<int> failingTx = new(failingStep, store);
+        Assert.Equal(shipId, failingTx.ShipId);
+        Assert.Equal("Test.Fail", failingTx.CommandType);
+        Assert.Throws<ArgumentNullException>(() => failingTx.Execute(null!));
+
+        DomainResult failResult = failingTx.Execute(new RecordingCommandContext());
+        Assert.True(failResult.IsFailure);
+        Assert.True(store.TryGetValue(key, out int afterRollback));
+        Assert.Equal(100, afterRollback);
+
+        // 2. Succeeding command commits atomically
+        DelegateStateCommand succeedingStep = new(shipId, "Test.Commit", () =>
+        {
+            _ = store.SetValue(key, 70);
+            return DomainResult.Success();
+        });
+        TransactionalBattleCommand<int> commitTx = new(succeedingStep, store);
+        Assert.True(commitTx.Execute(new RecordingCommandContext()).IsSuccess);
+        Assert.True(store.TryGetValue(key, out int afterCommit));
+        Assert.Equal(70, afterCommit);
+    }
+
+    private sealed class DelegateStateCommand(ShipId shipId, string commandType, Func<DomainResult> action) : IBattleCommand
+    {
+        public ShipId ShipId => shipId;
+
+        public string CommandType => commandType;
+
+        public DomainResult Execute(IBattleCommandContext context)
+        {
+            return action();
+        }
+    }
+
     private sealed class EmptyShipIdCommand : IBattleCommand
     {
         public ShipId ShipId => default;

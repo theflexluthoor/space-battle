@@ -9,6 +9,7 @@ using SpaceBattle.App.Endpoint;
 using SpaceBattle.App.Events;
 using SpaceBattle.BattleCore.Abstractions;
 using SpaceBattle.BattleCore.Catalogs;
+using SpaceBattle.BattleCore.Commands;
 using SpaceBattle.BattleCore.Damage;
 using SpaceBattle.BattleCore.Entities;
 using SpaceBattle.BattleCore.Execution;
@@ -18,10 +19,12 @@ using SpaceBattle.BattleCore.Primitives;
 using SpaceBattle.BattleCore.Session;
 using SpaceBattle.Contracts.Identifiers;
 using SpaceBattle.Rules.Bus;
+using SpaceBattle.Rules.Commands;
 using SpaceBattle.Rules.Meteorites;
 using SpaceBattle.Rules.Refueling;
 using SpaceBattle.Rules.Resources;
 using SpaceBattle.Rules.Scoping;
+using SpaceBattle.Rules.Transactions;
 using SpaceBattle.Tournament.Analytics;
 using SpaceBattle.Tournament.Leaderboard;
 using SpaceBattle.Tournament.Persistence;
@@ -324,7 +327,8 @@ public sealed class AssembledBattleSetup
         FleetId secondFleetId,
         PlayerId firstPlayerId,
         PlayerId secondPlayerId,
-        BattleSessionBlueprint blueprint)
+        BattleSessionBlueprint blueprint,
+        DictionaryRuleScope? sessionScope = null)
     {
         Session = session;
         FleetCommandSources = fleetCommandSources;
@@ -336,6 +340,7 @@ public sealed class AssembledBattleSetup
         FirstPlayerId = firstPlayerId;
         SecondPlayerId = secondPlayerId;
         Blueprint = blueprint;
+        SessionScope = sessionScope;
     }
 
     public BattleSession Session { get; }
@@ -357,6 +362,8 @@ public sealed class AssembledBattleSetup
     public PlayerId SecondPlayerId { get; }
 
     public BattleSessionBlueprint Blueprint { get; }
+
+    public DictionaryRuleScope? SessionScope { get; }
 }
 
 /// <summary>
@@ -417,6 +424,9 @@ public sealed class SpaceBattleCompositionRoot : IDisposable
     public const string EventBusIoCKey = "Events.IntegrationBus";
     public const string LeaderboardIoCKey = "Tournament.Leaderboard";
     public const string BlueprintRegistryIoCKey = "Execution.BlueprintRegistry";
+    public const string DefaultFuelConfigIoCKey = "Rules.DefaultFuelConfig";
+    public const string DefaultMeteoriteConfigIoCKey = "Rules.DefaultMeteoriteConfig";
+    public const string DefaultRefuelerConfigIoCKey = "Rules.DefaultRefuelerConfig";
 
     public const int RealTimeDirectionsNumber = 48;
 
@@ -451,12 +461,15 @@ public sealed class SpaceBattleCompositionRoot : IDisposable
     };
 
     private readonly ConcurrentRuleScope _rootScope;
+    private readonly DictionaryRuleScope _initialBaseRulesScope;
+    private readonly HotSwapProxyRuleScope _hotSwapScope;
     private readonly ShipClass _interceptorClass;
     private readonly ShipClass _cruiserClass;
     private readonly ShipClass _starfighterClass;
     private readonly ConcurrentDictionary<PlayerId, string> _playerCallsigns = new();
     private IDisposable? _tournamentSubscription;
     private int _seasonCounter = 1;
+    private int _hotReloadVersion = 1;
     private int _disposed;
 
     public SpaceBattleCompositionRoot(
@@ -569,6 +582,9 @@ public sealed class SpaceBattleCompositionRoot : IDisposable
         BlueprintRegistry = new InMemorySessionBlueprintRegistry();
         RateLimiter = new SlidingWindowRateLimiter(endpointRateLimitPerSecond, TimeSpan.FromSeconds(1), TimeProvider);
 
+        // 4-Level IoC Scope Hierarchy (PRAC04):
+        // Level 1: ConcurrentRuleScope (root) -> Level 2: DictionaryRuleScope (base rules)
+        // -> Level 3: HotSwapProxyRuleScope (atomic Copy-on-Write Hot Reload) -> Level 4: per-session DictionaryRuleScope.
         _rootScope = new ConcurrentRuleScope("RootCompositionScope");
         InitializeTournamentSeason(SeasonId);
 
@@ -578,8 +594,19 @@ public sealed class SpaceBattleCompositionRoot : IDisposable
         _rootScope.Register(BlueprintRegistryIoCKey, _ => BlueprintRegistry);
         _rootScope.Register(RuleBundleFactoryIoCKey, args => BuildRuleBundleFromIoC(args));
         _rootScope.Register(SnapshotRestorerIoCKey, _ => CreateSnapshotRestorerStrategy());
+        _rootScope.Register("Commands.Move", static args => MoveShipCommand.Create((ShipId)args[0]!).Value);
+        _rootScope.Register("Commands.RotateLeft", static args => RotateShipCommand.Create((ShipId)args[0]!, RotationDirection.CounterClockwise, 1).Value);
+        _rootScope.Register("Commands.RotateRight", static args => RotateShipCommand.Create((ShipId)args[0]!, RotationDirection.Clockwise, 1).Value);
 
+        _initialBaseRulesScope = new DictionaryRuleScope("BaseGameRulesScope-v1", _rootScope);
+        _initialBaseRulesScope.Register(DefaultFuelConfigIoCKey, static _ => FuelConsumptionConfig.Standard);
+        _initialBaseRulesScope.Register(DefaultMeteoriteConfigIoCKey, static _ => MeteoriteSpawnConfig.Standard);
+        _initialBaseRulesScope.Register(DefaultRefuelerConfigIoCKey, static _ => RefuelerConfig.Standard);
+
+        _hotSwapScope = new HotSwapProxyRuleScope("HotReloadProxyScope", _initialBaseRulesScope);
         Container = new ScopedRuleContainer(_rootScope);
+        StandardIoCStrategies.RegisterInto(_rootScope, Container);
+        _ = Container.SetCurrentScope(_hotSwapScope);
     }
 
     public TimeProvider TimeProvider { get; }
@@ -587,6 +614,10 @@ public sealed class SpaceBattleCompositionRoot : IDisposable
     public SeasonId SeasonId { get; private set; }
 
     public ScopedRuleContainer Container { get; }
+
+    public HotSwapProxyRuleScope HotSwapScope => _hotSwapScope;
+
+    public int HotReloadVersion => Volatile.Read(ref _hotReloadVersion);
 
     public ShipClassCatalog ShipClassCatalog { get; }
 
@@ -676,7 +707,7 @@ public sealed class SpaceBattleCompositionRoot : IDisposable
 
     public DictionaryRuleScope CreateSessionScope(SessionId sessionId)
     {
-        return new DictionaryRuleScope($"Session-{sessionId.Value:N}", _rootScope);
+        return new DictionaryRuleScope($"Session-{sessionId.Value:N}", _hotSwapScope);
     }
 
     public PlayerId CreateNamedPlayerId(string callsign)
@@ -1037,9 +1068,18 @@ public sealed class SpaceBattleCompositionRoot : IDisposable
         ArgumentNullException.ThrowIfNull(compositions);
 
         RulePluginSelection selection = pluginSelection ?? RulePluginSelection.All;
-        FuelConsumptionConfig resolvedFuel = fuelConfig ?? FuelConsumptionConfig.Standard;
-        MeteoriteSpawnConfig resolvedMeteor = meteoriteConfig ?? MeteoriteSpawnConfig.Standard;
-        RefuelerConfig resolvedRefueler = refuelerConfig ?? RefuelerConfig.Standard;
+        FuelConsumptionConfig resolvedFuel = fuelConfig
+            ?? (Container.Resolve<FuelConsumptionConfig>(DefaultFuelConfigIoCKey).IsSuccess
+                ? Container.Resolve<FuelConsumptionConfig>(DefaultFuelConfigIoCKey).Value
+                : FuelConsumptionConfig.Standard);
+        MeteoriteSpawnConfig resolvedMeteor = meteoriteConfig
+            ?? (Container.Resolve<MeteoriteSpawnConfig>(DefaultMeteoriteConfigIoCKey).IsSuccess
+                ? Container.Resolve<MeteoriteSpawnConfig>(DefaultMeteoriteConfigIoCKey).Value
+                : MeteoriteSpawnConfig.Standard);
+        RefuelerConfig resolvedRefueler = refuelerConfig
+            ?? (Container.Resolve<RefuelerConfig>(DefaultRefuelerConfigIoCKey).IsSuccess
+                ? Container.Resolve<RefuelerConfig>(DefaultRefuelerConfigIoCKey).Value
+                : RefuelerConfig.Standard);
 
         ShipFuelRegistry fuelRegistry = ShipFuelRegistry.CreateForCompositions(compositions, TimeProvider).Value;
         ShipAmmoRegistry ammoRegistry = ShipAmmoRegistry.CreateForCompositions(compositions, TimeProvider).Value;
@@ -1113,6 +1153,34 @@ public sealed class SpaceBattleCompositionRoot : IDisposable
         return new BattleRuleTelemetryBundle(ruleBus, observerPlugin, resolvedRefueler.DockingRadius);
     }
 
+    /// <summary>
+    /// Atomically hot-reloads shared Context 4 default rule configurations for all existing and future session scopes
+    /// using Copy-on-Write swap on <see cref="HotSwapProxyRuleScope"/> (PRAC04, zero locks, zero server restart).
+    /// </summary>
+    public int HotSwapDefaultRuleConfigs(
+        FuelConsumptionConfig? fuelConfig = null,
+        MeteoriteSpawnConfig? meteoriteConfig = null,
+        RefuelerConfig? refuelerConfig = null)
+    {
+        int nextVersion = Interlocked.Increment(ref _hotReloadVersion);
+        IRuleScope previousLayer = _hotSwapScope.Parent;
+
+        FuelConsumptionConfig effectiveFuel = fuelConfig
+            ?? (ResolveFromScopeOrDefault(previousLayer, DefaultFuelConfigIoCKey, FuelConsumptionConfig.Standard));
+        MeteoriteSpawnConfig effectiveMeteor = meteoriteConfig
+            ?? (ResolveFromScopeOrDefault(previousLayer, DefaultMeteoriteConfigIoCKey, MeteoriteSpawnConfig.Standard));
+        RefuelerConfig effectiveRefueler = refuelerConfig
+            ?? (ResolveFromScopeOrDefault(previousLayer, DefaultRefuelerConfigIoCKey, RefuelerConfig.Standard));
+
+        DictionaryRuleScope nextLayer = new($"BaseGameRulesScope-v{nextVersion}", _rootScope);
+        nextLayer.Register(DefaultFuelConfigIoCKey, _ => effectiveFuel);
+        nextLayer.Register(DefaultMeteoriteConfigIoCKey, _ => effectiveMeteor);
+        nextLayer.Register(DefaultRefuelerConfigIoCKey, _ => effectiveRefueler);
+
+        _hotSwapScope.SwapTarget(nextLayer);
+        return nextVersion;
+    }
+
     public void Dispose()
     {
         if (Interlocked.Exchange(ref _disposed, 1) != 0)
@@ -1132,6 +1200,9 @@ public sealed class SpaceBattleCompositionRoot : IDisposable
     {
         BlueprintRegistry.Register(blueprint);
 
+        DictionaryRuleScope sessionScope = CreateSessionScope(blueprint.SessionId);
+        IRuleScope previousScope = Container.SetCurrentScope(sessionScope);
+
         QueuedBotCommandSource firstQueuedSource = new(blueprint.FirstBotFactory());
         QueuedBotCommandSource secondQueuedSource = new(blueprint.SecondBotFactory());
 
@@ -1139,20 +1210,27 @@ public sealed class SpaceBattleCompositionRoot : IDisposable
         IRuleExecutionPipeline pipeline = new NoOpRuleExecutionPipeline();
         RulePluginSelection selection = blueprint.PluginSelection
             ?? (blueprint.WithRulePlugins ? RulePluginSelection.All : RulePluginSelection.None);
-        if (blueprint.WithRulePlugins && selection.AnyEnabled)
+        try
         {
-            FleetComposition[] compositions = [blueprint.FirstComposition, blueprint.SecondComposition];
-            ruleBundle = Container.Resolve<BattleRuleTelemetryBundle>(
-                RuleBundleFactoryIoCKey,
-                compositions,
-                blueprint.FirstComposition.SectorBounds,
-                blueprint.CustomFuelConfig,
-                blueprint.CustomMeteoriteConfig,
-                blueprint.CustomRefuelerConfig,
-                blueprint.LogCaptureIntervalTicks,
-                blueprint.TrimRuleBusLog,
-                selection).Value;
-            pipeline = ruleBundle.RuleBus;
+            if (blueprint.WithRulePlugins && selection.AnyEnabled)
+            {
+                FleetComposition[] compositions = [blueprint.FirstComposition, blueprint.SecondComposition];
+                ruleBundle = Container.Resolve<BattleRuleTelemetryBundle>(
+                    RuleBundleFactoryIoCKey,
+                    compositions,
+                    blueprint.FirstComposition.SectorBounds,
+                    blueprint.CustomFuelConfig,
+                    blueprint.CustomMeteoriteConfig,
+                    blueprint.CustomRefuelerConfig,
+                    blueprint.LogCaptureIntervalTicks,
+                    blueprint.TrimRuleBusLog,
+                    selection).Value;
+                pipeline = ruleBundle.RuleBus;
+            }
+        }
+        finally
+        {
+            _ = Container.SetCurrentScope(previousScope);
         }
 
         BattleSessionConfig config = BattleSessionConfig.Create(
@@ -1198,7 +1276,18 @@ public sealed class SpaceBattleCompositionRoot : IDisposable
             blueprint.SecondComposition.FleetId,
             blueprint.FirstComposition.PlayerId,
             blueprint.SecondComposition.PlayerId,
-            blueprint);
+            blueprint,
+            sessionScope);
+    }
+
+    private static TValue ResolveFromScopeOrDefault<TValue>(IRuleScope scope, string key, TValue fallback)
+    {
+        if (scope.TryGetFactory(key, out Func<object?[], object>? factory) && factory([]) is TValue typed)
+        {
+            return typed;
+        }
+
+        return fallback;
     }
 
     private BattleRuleTelemetryBundle BuildRuleBundleFromIoC(object?[] args)

@@ -6,7 +6,7 @@ namespace SpaceBattle.Rules.Scoping;
 /// Single-threaded dictionary-backed <see cref="IRuleScope"/> designed for per-battle-session scopes
 /// and Copy-on-Write shared rule layers without OS synchronization overhead (PRAC04).
 /// </summary>
-public sealed class DictionaryRuleScope : IRuleScope
+public sealed class DictionaryRuleScope : IMutableRuleScope
 {
     private readonly Dictionary<string, Func<object?[], object>> _factories;
 

@@ -34,7 +34,7 @@ public sealed record QueuedFleetCommand
 /// </summary>
 internal interface IGameActorMessageTarget
 {
-    void ApplyFleetCommand(FleetId fleetId, IBattleCommand command);
+    void ApplyFleetCommand(FleetId fleetId, IBattleCommand command, int? expectedTickGeneration);
 
     void ApplyAdvanceTicks(int tickCount);
 }
@@ -62,7 +62,7 @@ public sealed record SubmitFleetCommandMessage : GameActorMessage
     public const string CanonicalType = "game.submit_command";
 
     [JsonConstructor]
-    public SubmitFleetCommandMessage(FleetId fleetId, IBattleCommand command)
+    public SubmitFleetCommandMessage(FleetId fleetId, IBattleCommand command, int? expectedTickGeneration = null)
     {
         if (fleetId.IsEmpty)
         {
@@ -71,20 +71,31 @@ public sealed record SubmitFleetCommandMessage : GameActorMessage
 
         ArgumentNullException.ThrowIfNull(command);
 
+        if (expectedTickGeneration is < 0)
+        {
+            throw new ArgumentOutOfRangeException(
+                nameof(expectedTickGeneration),
+                expectedTickGeneration,
+                "ExpectedTickGeneration cannot be negative.");
+        }
+
         FleetId = fleetId;
         Command = command;
+        ExpectedTickGeneration = expectedTickGeneration;
     }
 
     public FleetId FleetId { get; }
 
     public IBattleCommand Command { get; }
 
+    public int? ExpectedTickGeneration { get; }
+
     [JsonIgnore]
     public override string MessageType => CanonicalType;
 
     internal override void Apply(IGameActorMessageTarget target)
     {
-        target.ApplyFleetCommand(FleetId, Command);
+        target.ApplyFleetCommand(FleetId, Command, ExpectedTickGeneration);
     }
 }
 

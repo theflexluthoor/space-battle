@@ -328,6 +328,34 @@ public sealed class RuleBusTests
     }
 
     [Fact]
+    public void MacroRuleBusBuilder_ShouldForwardPluginsToAllInnerBuildersWithoutBuildMethod()
+    {
+        FixedTimeProvider clock = new(BaseTimestamp);
+        Assert.Throws<ArgumentNullException>(() => new MacroRuleBusBuilder(null!));
+        Assert.Throws<ArgumentException>(() => new MacroRuleBusBuilder([]));
+        Assert.Throws<ArgumentException>(() => new MacroRuleBusBuilder([new RuleBusBuilder(clock), null!]));
+
+        RuleBusBuilder first = new(clock);
+        RuleBusBuilder second = new(clock);
+        MacroRuleBusBuilder macro = new([first, second]);
+        Assert.Equal(2, macro.BuilderCount);
+
+        RulePlugin plugin = RulePlugin.Create(
+            RuleId.Create("rules.macro-probe"),
+            priority: 10,
+            actionInterceptor: new TickConditionalBlocker(blockOnTick: 99)).Value;
+
+        Assert.Same(macro, macro.AddPlugin(plugin));
+
+        RuleBus bus1 = first.Build().Value;
+        RuleBus bus2 = second.Build().Value;
+        Assert.Single(bus1.Plugins);
+        Assert.Single(bus2.Plugins);
+        Assert.Equal(plugin.Id, bus1.Plugins[0].Id);
+        Assert.Equal(plugin.Id, bus2.Plugins[0].Id);
+    }
+
+    [Fact]
     public void RuleBus_IntegratedIntoBattleSession_ShouldBlockBeforeStateMutationAndRecordEvents_OCP()
     {
         FixedTimeProvider clock = new(BaseTimestamp);

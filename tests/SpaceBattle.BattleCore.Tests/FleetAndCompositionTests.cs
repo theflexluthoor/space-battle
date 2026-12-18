@@ -307,6 +307,39 @@ public sealed class FleetAndCompositionTests
         Assert.Equal("FleetComposition.OverlappingShipsAcrossFleets", FleetComposition.ValidateArenaReadiness(first, overlapping).Error!.Code);
     }
 
+    [Fact]
+    public void MacroFleetCompositionBuilder_ShouldForwardConfigurationToAllInnerBuildersWithoutBuildMethod()
+    {
+        SectorBounds bounds = SectorBounds.CreateFromSize(100.0, 100.0).Value;
+        ShipClass shipClass = CreatePublishedShipClass(hitboxRadius: 4.0);
+        FleetId fleetId = FleetId.New();
+        PlayerId playerId = PlayerId.New();
+        ShipId shipId = ShipId.New();
+        Vector2D pos = Vector2D.Create(30.0, 40.0).Value;
+        DiscreteAngle heading = DiscreteAngle.Create(2).Value;
+
+        Assert.Throws<ArgumentNullException>(() => new MacroFleetCompositionBuilder(null!));
+        Assert.Throws<ArgumentException>(() => new MacroFleetCompositionBuilder([]));
+        Assert.Throws<ArgumentException>(() => new MacroFleetCompositionBuilder([new FleetCompositionBuilder(), null!]));
+
+        FleetCompositionBuilder first = new();
+        FleetCompositionBuilder second = new();
+        MacroFleetCompositionBuilder macro = new([first, second]);
+        Assert.Equal(2, macro.BuilderCount);
+
+        IFleetCompositionBuilder chained = macro
+            .ForFleet(fleetId, playerId)
+            .WithinBounds(bounds)
+            .AddShip(shipId, shipClass, pos, heading);
+        Assert.Same(macro, chained);
+
+        FleetComposition c1 = first.Build().Value;
+        FleetComposition c2 = second.Build().Value;
+        Assert.Equal(c1.FleetId, c2.FleetId);
+        Assert.Equal(c1.PlayerId, c2.PlayerId);
+        Assert.Equal(c1.Placements[0].ShipId, c2.Placements[0].ShipId);
+    }
+
     private static FleetComposition BuildSingle(
         FleetId fleetId,
         PlayerId playerId,

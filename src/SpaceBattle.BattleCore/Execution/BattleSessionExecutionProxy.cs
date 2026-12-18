@@ -63,7 +63,13 @@ public sealed class BattleSessionExecutionProxy : IBattleSessionRunner
         return DispatchResultOperation(
             static (actor, context) =>
             {
-                actor.MarkActivity(context.TimeProvider.GetUtcNow());
+                DateTimeOffset nowUtc = context.TimeProvider.GetUtcNow();
+                if (!context.Worker.IsGameSchedulingSuspended && actor.HasPendingMessages)
+                {
+                    _ = actor.ProcessMessageQuantum(context.Options.MaxMessagesPerGameQuantum, nowUtc);
+                }
+
+                actor.MarkActivity(nowUtc);
                 return actor.StepSingleTick();
             },
             static (code, reason) => DomainResult.Failure<TickExecutionReport>(code, reason),

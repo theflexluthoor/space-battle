@@ -14,6 +14,7 @@ public sealed class WorkerScheduler
     private readonly Dictionary<SessionId, GameActor> _allGames = [];
     private readonly Queue<GameActor> _activeQueue = [];
     private readonly HashSet<SessionId> _activeSet = [];
+    private readonly HashSet<SessionId> _queuedActiveIds = [];
     private readonly Dictionary<SessionId, GameActor> _waitingGames = [];
 
     public WorkerScheduler(int maxMessagesPerQuantum, TimeSpan orphanIdleTimeout)
@@ -59,8 +60,8 @@ public sealed class WorkerScheduler
 
         if (actor.HasPendingMessages)
         {
-            _activeQueue.Enqueue(actor);
-            _activeSet.Add(actor.SessionId);
+            _ = _activeSet.Add(actor.SessionId);
+            EnqueueActiveUnique(actor);
         }
         else
         {
@@ -97,7 +98,7 @@ public sealed class WorkerScheduler
         if (_waitingGames.Remove(actor.SessionId))
         {
             _ = _activeSet.Add(actor.SessionId);
-            _activeQueue.Enqueue(actor);
+            EnqueueActiveUnique(actor);
         }
     }
 
@@ -105,6 +106,8 @@ public sealed class WorkerScheduler
     {
         while (_activeQueue.TryDequeue(out GameActor? actor))
         {
+            _ = _queuedActiveIds.Remove(actor.SessionId);
+
             if (!_allGames.ContainsKey(actor.SessionId))
             {
                 continue;
@@ -114,7 +117,7 @@ public sealed class WorkerScheduler
 
             if (actor.HasPendingMessages)
             {
-                _activeQueue.Enqueue(actor);
+                EnqueueActiveUnique(actor);
             }
             else
             {
@@ -126,6 +129,14 @@ public sealed class WorkerScheduler
         }
 
         return false;
+    }
+
+    private void EnqueueActiveUnique(GameActor actor)
+    {
+        if (_queuedActiveIds.Add(actor.SessionId))
+        {
+            _activeQueue.Enqueue(actor);
+        }
     }
 
     public IReadOnlyList<SessionId> SweepOrphanedGames(DateTimeOffset nowUtc)

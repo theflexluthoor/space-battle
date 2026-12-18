@@ -1006,6 +1006,12 @@ public sealed class RefuelerAutopilotTests
 
         public List<IDomainEvent> RecordedEvents => _recordedEvents;
 
+        public bool TryGetScheduledMissileImpactTime(MissileId missileId, out double timeOfImpact)
+        {
+            timeOfImpact = default;
+            return false;
+        }
+
         public DomainResult QueueShipDamage(ShipId shipId, int rawDamage)
         {
             return DomainResult.Success();

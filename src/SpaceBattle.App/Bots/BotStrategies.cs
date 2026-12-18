@@ -426,12 +426,39 @@ public readonly record struct RealTimePilotIntent(
 /// Thread-safe real-time pilot adapter combining simultaneous turn + thrust + fire inputs into
 /// <see cref="MacroBattleCommand"/> on every simulation tick while respecting weapon cooldowns (Adapter + LSP).
 /// </summary>
+/// <summary>
+/// Deterministic idle fallback <see cref="IBotCommandSource"/> emitting no-op commands when no external
+/// user commands were queued through <c>BattleEndpointGateway</c> for the current tick.
+/// </summary>
+public sealed class IdleBotCommandSource : IBotCommandSource
+{
+    public IReadOnlyList<IBattleCommand> GetCommands(BotDecisionContext context)
+    {
+        ArgumentNullException.ThrowIfNull(context);
+        List<IBattleCommand> commands = new(context.FriendlyShips.Count);
+        for (int index = 0; index < context.FriendlyShips.Count; index++)
+        {
+            ShipTelemetry ship = context.FriendlyShips[index];
+            if (ship.Status == ShipStatus.Alive)
+            {
+                commands.Add(NullBattleCommand.Create(ship.Id).Value);
+            }
+        }
+
+        return Array.AsReadOnly(commands.ToArray());
+    }
+}
+
+/// <summary>
+/// Thread-safe lock-free real-time pilot state combining held keys/buttons (W/A/D/Space) with
+/// rising-edge one-shot latches so short taps never drop and commands can be submitted via
+/// <c>BattleEndpointGateway</c> or consumed directly as an <see cref="IBotCommandSource"/>.
+/// </summary>
 public sealed class RealTimePilotCommandSource : IBotCommandSource
 {
     private readonly WeaponTypeId _weaponTypeId;
     private readonly int _weaponCooldownTicks;
     private readonly Lock _sequenceLock = new();
-    private readonly Dictionary<int, IReadOnlyList<IBattleCommand>> _recordedByTick = [];
     private string _lastClientId = string.Empty;
     private long _lastSequence;
     private int _packedIntent;
@@ -439,7 +466,6 @@ public sealed class RealTimePilotCommandSource : IBotCommandSource
     private int _oneShotTurnDelta;
     private int _oneShotThrustPending;
     private int _nextWeaponReadyTick;
-    private int _replayUntilTick;
 
     public RealTimePilotCommandSource(WeaponTypeId weaponTypeId, int weaponCooldownTicks = 2)
     {
@@ -538,23 +564,12 @@ public sealed class RealTimePilotCommandSource : IBotCommandSource
         _ = Interlocked.Exchange(ref _oneShotFirePending, 1);
     }
 
-    public void PrepareDeterministicReplay(int replayUpToTick)
-    {
-        lock (_sequenceLock)
-        {
-            _replayUntilTick = Math.Max(0, replayUpToTick);
-            Volatile.Write(ref _nextWeaponReadyTick, 0);
-        }
-    }
-
     public void Reset()
     {
         lock (_sequenceLock)
         {
             _lastClientId = string.Empty;
             _lastSequence = 0;
-            _recordedByTick.Clear();
-            _replayUntilTick = 0;
             Volatile.Write(ref _packedIntent, 0);
             _ = Interlocked.Exchange(ref _oneShotFirePending, 0);
             _ = Interlocked.Exchange(ref _oneShotTurnDelta, 0);
@@ -563,37 +578,12 @@ public sealed class RealTimePilotCommandSource : IBotCommandSource
         }
     }
 
-    public IReadOnlyList<IBattleCommand> GetCommands(BotDecisionContext context)
+    public IReadOnlyList<IBattleCommand> ConsumeIntentCommandsForTick(
+        IReadOnlyList<ShipTelemetry> friendlyShips,
+        int tickNumber,
+        bool includeIdleHold = false)
     {
-        ArgumentNullException.ThrowIfNull(context);
-
-        int replayUntil = Volatile.Read(ref _replayUntilTick);
-        if (replayUntil > 0 && context.TickNumber <= replayUntil)
-        {
-            IReadOnlyList<IBattleCommand>? replayed = null;
-            lock (_sequenceLock)
-            {
-                _ = _recordedByTick.TryGetValue(context.TickNumber, out replayed);
-                if (context.TickNumber >= _replayUntilTick)
-                {
-                    _replayUntilTick = 0;
-                }
-            }
-
-            if (replayed is not null)
-            {
-                for (int idx = 0; idx < replayed.Count; idx++)
-                {
-                    if (replayed[idx] is LaunchMissileCommand)
-                    {
-                        Volatile.Write(ref _nextWeaponReadyTick, context.TickNumber + _weaponCooldownTicks + 1);
-                        break;
-                    }
-                }
-
-                return replayed;
-            }
-        }
+        ArgumentNullException.ThrowIfNull(friendlyShips);
 
         int bits = Volatile.Read(ref _packedIntent);
         // Drain one-shot latches unconditionally before combining with held bits so releasing a held key never fires a phantom tick.
@@ -621,13 +611,13 @@ public sealed class RealTimePilotCommandSource : IBotCommandSource
         }
 
         int readyTick = Volatile.Read(ref _nextWeaponReadyTick);
-        bool canFireNow = fireRequested && context.TickNumber >= readyTick;
+        bool canFireNow = fireRequested && tickNumber >= readyTick;
         bool firedAny = false;
 
-        List<IBattleCommand> commands = new(context.FriendlyShips.Count);
-        for (int index = 0; index < context.FriendlyShips.Count; index++)
+        List<IBattleCommand> commands = new(friendlyShips.Count);
+        for (int index = 0; index < friendlyShips.Count; index++)
         {
-            ShipTelemetry ship = context.FriendlyShips[index];
+            ShipTelemetry ship = friendlyShips[index];
             if (ship.Status != ShipStatus.Alive)
             {
                 continue;
@@ -655,7 +645,7 @@ public sealed class RealTimePilotCommandSource : IBotCommandSource
                 commands.Add(LaunchMissileCommand.Create(ship.Id, _weaponTypeId).Value);
                 firedAny = true;
             }
-            else if (moveActions.Count == 0)
+            else if (includeIdleHold && moveActions.Count == 0)
             {
                 commands.Add(NullBattleCommand.Create(ship.Id).Value);
             }
@@ -663,16 +653,16 @@ public sealed class RealTimePilotCommandSource : IBotCommandSource
 
         if (firedAny)
         {
-            Volatile.Write(ref _nextWeaponReadyTick, context.TickNumber + _weaponCooldownTicks + 1);
+            Volatile.Write(ref _nextWeaponReadyTick, tickNumber + _weaponCooldownTicks + 1);
         }
 
-        IReadOnlyList<IBattleCommand> result = Array.AsReadOnly(commands.ToArray());
-        lock (_sequenceLock)
-        {
-            _recordedByTick[context.TickNumber] = result;
-        }
+        return Array.AsReadOnly(commands.ToArray());
+    }
 
-        return result;
+    public IReadOnlyList<IBattleCommand> GetCommands(BotDecisionContext context)
+    {
+        ArgumentNullException.ThrowIfNull(context);
+        return ConsumeIntentCommandsForTick(context.FriendlyShips, context.TickNumber, includeIdleHold: true);
     }
 }
 

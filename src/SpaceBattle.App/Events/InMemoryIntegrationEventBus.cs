@@ -126,13 +126,20 @@ public sealed class TournamentRatingAndLeaderboardConsumer : IIntegrationEventCo
     private readonly BattleSessionCompletedHandler _ratingHandler;
     private readonly IPlayerProfileRepository _profileRepository;
     private readonly ISeasonLeaderboard _leaderboard;
+    private readonly IActiveBattleChecker? _activeBattleChecker;
+    private readonly PlayerDeactivationService? _deactivationService;
     private readonly Lock _projectionLock = new();
     private readonly ConcurrentQueue<BattleSessionProcessingReport> _reports = new();
+    private int _skippedWrongSeasonCount;
+    private int _skippedClosedSeasonCount;
+    private int _completedPendingDeactivationsCount;
 
     public TournamentRatingAndLeaderboardConsumer(
         BattleSessionCompletedHandler ratingHandler,
         IPlayerProfileRepository profileRepository,
-        ISeasonLeaderboard leaderboard)
+        ISeasonLeaderboard leaderboard,
+        IActiveBattleChecker? activeBattleChecker = null,
+        PlayerDeactivationService? deactivationService = null)
     {
         ArgumentNullException.ThrowIfNull(ratingHandler);
         ArgumentNullException.ThrowIfNull(profileRepository);
@@ -141,20 +148,44 @@ public sealed class TournamentRatingAndLeaderboardConsumer : IIntegrationEventCo
         _ratingHandler = ratingHandler;
         _profileRepository = profileRepository;
         _leaderboard = leaderboard;
+        _activeBattleChecker = activeBattleChecker;
+        _deactivationService = deactivationService;
     }
 
     public IReadOnlyList<BattleSessionProcessingReport> Reports => Array.AsReadOnly(_reports.ToArray());
+
+    public int SkippedWrongSeasonCount => Volatile.Read(ref _skippedWrongSeasonCount);
+
+    public int SkippedClosedSeasonCount => Volatile.Read(ref _skippedClosedSeasonCount);
+
+    public int CompletedPendingDeactivationsCount => Volatile.Read(ref _completedPendingDeactivationsCount);
 
     public Task HandleAsync(BattleSessionCompletedEvent integrationEvent, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(integrationEvent);
         cancellationToken.ThrowIfCancellationRequested();
 
+        if (integrationEvent.SeasonId != _leaderboard.SeasonId)
+        {
+            Interlocked.Increment(ref _skippedWrongSeasonCount);
+            return Task.CompletedTask;
+        }
+
+        if (_leaderboard.Status == SeasonStatus.Closed)
+        {
+            Interlocked.Increment(ref _skippedClosedSeasonCount);
+            return Task.CompletedTask;
+        }
+
         BattleSessionProcessingReport report = _ratingHandler.Process(integrationEvent);
         _reports.Enqueue(report);
 
         if (report.Outcome == BattleSessionProcessingOutcome.Processed)
         {
+            // Auto-complete any deferred Flow 5.3 deactivation once the participant has no remaining active battles.
+            TryCompletePendingDeactivation(integrationEvent.FirstPlayerId);
+            TryCompletePendingDeactivation(integrationEvent.SecondPlayerId);
+
             // Flat projection lock guarantees the last thread finishing a player's concurrent matches
             // always projects the latest committed profile rating into the leaderboard (no TOCTOU stale write).
             using (_projectionLock.EnterScope())
@@ -165,6 +196,27 @@ public sealed class TournamentRatingAndLeaderboardConsumer : IIntegrationEventCo
         }
 
         return Task.CompletedTask;
+    }
+
+    private void TryCompletePendingDeactivation(PlayerId playerId)
+    {
+        if (_deactivationService is null || _activeBattleChecker is null || _activeBattleChecker.HasActiveBattle(playerId))
+        {
+            return;
+        }
+
+        PlayerProfile? profile = _profileRepository.FindById(playerId);
+        if (profile is null || profile.Status != PlayerProfileStatus.DeactivationRequested)
+        {
+            return;
+        }
+
+        Contracts.Results.DomainResult<PlayerDeactivationReport> completed =
+            _deactivationService.CompletePendingDeactivation(playerId);
+        if (completed.IsSuccess)
+        {
+            Interlocked.Increment(ref _completedPendingDeactivationsCount);
+        }
     }
 
     private void SyncPlayerToLeaderboard(PlayerId playerId, DateTimeOffset occurredAtUtc)

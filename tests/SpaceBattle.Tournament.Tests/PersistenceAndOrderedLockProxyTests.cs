@@ -250,8 +250,12 @@ public sealed class PersistenceAndOrderedLockProxyTests
         Assert.Throws<ArgumentException>(() => checker.MarkBattleEnded(default));
 
         Assert.False(checker.HasActiveBattle(playerId));
+        checker.MarkBattleEnded(playerId); // No-op when not active.
         checker.MarkBattleStarted(playerId);
+        checker.MarkBattleStarted(playerId); // Concurrent second match.
         Assert.True(checker.HasActiveBattle(playerId));
+        checker.MarkBattleEnded(playerId);
+        Assert.True(checker.HasActiveBattle(playerId)); // Still active in second match!
         checker.MarkBattleEnded(playerId);
         Assert.False(checker.HasActiveBattle(playerId));
     }

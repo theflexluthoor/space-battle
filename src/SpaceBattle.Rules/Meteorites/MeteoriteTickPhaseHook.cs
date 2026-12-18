@@ -124,7 +124,9 @@ public sealed class MeteoriteTickPhaseHook : ITickPhaseHook
         {
             MissileTickTrajectory missileTrajectory = missiles[m];
             CollisionResult hit = context.CollisionDetector.Detect(meteoriteSweep, missileTrajectory.Sweep);
-            if (hit.HasCollided)
+            if (hit.HasCollided
+                && (!context.TryGetScheduledMissileImpactTime(missileTrajectory.MissileId, out double shipImpactTime)
+                    || hit.TimeOfImpact <= shipImpactTime))
             {
                 candidates.Add(new MissileCollisionCandidate(meteorite, missileTrajectory, hit));
             }

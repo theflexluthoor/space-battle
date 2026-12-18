@@ -35,6 +35,8 @@ public interface ITickPhaseContext
 
     IReadOnlyList<MissileTickTrajectory> MissileTrajectories { get; }
 
+    bool TryGetScheduledMissileImpactTime(MissileId missileId, out double timeOfImpact);
+
     DomainResult QueueShipDamage(ShipId shipId, int rawDamage);
 
     DomainResult DeactivateMissile(MissileId missileId, MissileDeactivationReason reason);

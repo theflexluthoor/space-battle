@@ -69,8 +69,8 @@ public sealed class WebCanvasBattleHost : IDisposable
     private readonly CountdownEvent _activeRequests = new(1);
     private readonly List<string> _tournamentLogs = [];
 
-    private SpaceBattleCompositionRoot _tournamentRoot;
     private BattleExecutionServer? _server;
+    private BattleEndpointGateway? _endpointGateway;
     private RoutedSessionHandle? _routedHandle;
     private BattleSessionExecutionProxy? _proxy;
     private AssembledBattleSetup? _setup;
@@ -103,7 +103,7 @@ public sealed class WebCanvasBattleHost : IDisposable
     {
         ArgumentNullException.ThrowIfNull(root);
         _root = root;
-        _tournamentRoot = CreateTournamentRoot(_tournamentSeasonNumber);
+        RegisterDefaultCallsigns(_root);
 
         Port = port > 0 ? port : FindAvailableLoopbackPort();
         BaseUri = new Uri(string.Create(CultureInfo.InvariantCulture, $"http://127.0.0.1:{Port}/"));
@@ -213,7 +213,6 @@ public sealed class WebCanvasBattleHost : IDisposable
         StopAsync().GetAwaiter().GetResult();
         _listener.Close();
         _activeRequests.Dispose();
-        _tournamentRoot.Dispose();
         _tournamentGate.Dispose();
         _sessionGate.Dispose();
         _lifetimeCts.Dispose();
@@ -244,6 +243,7 @@ public sealed class WebCanvasBattleHost : IDisposable
         WorkerOptions workerOptions = CreateArenaWorkerOptions();
 
         _server = new BattleExecutionServer(_root.TimeProvider, workerOptions, initialWorkerCount: 2);
+        _endpointGateway = _root.CreateEndpointGateway(_server);
         _activeWorkerId = "worker-1";
         _nextWorkerNumber = 2;
         _realTimeRunning = true;
@@ -256,13 +256,14 @@ public sealed class WebCanvasBattleHost : IDisposable
         Volatile.Write(ref _humanPilot, pilot);
 
         SessionId sessionId = SessionId.New();
+        // Human pilot commands flow strictly through BattleEndpointGateway (O(1) routing + Rate Limiter + JSON ExecutedCommands).
         _setup = _root.CreateRealTimeArenaSetup(
             sessionId,
             _seed,
             maxTicks: MaxTicksPerMatch,
             withRulePlugins: _withRulePlugins,
             humanControlled: _humanControlled,
-            humanPilot: pilot,
+            humanPilot: null,
             isRated: true);
 
         _routedHandle = await _root
@@ -300,7 +301,7 @@ public sealed class WebCanvasBattleHost : IDisposable
 
     private async Task StepTickIfRealTimeActiveAsync(CancellationToken cancellationToken)
     {
-        string? broadcastJson = null;
+        (string? broadcastJson, BattleSessionCompletedEvent? completedEvent) = (null, null);
 
         await _sessionGate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
@@ -320,24 +321,42 @@ public sealed class WebCanvasBattleHost : IDisposable
                 return;
             }
 
-            broadcastJson = await StepSingleTickUnderLockAsync(cancellationToken).ConfigureAwait(false);
+            (broadcastJson, completedEvent) = await StepSingleTickUnderLockAsync(cancellationToken).ConfigureAwait(false);
         }
         finally
         {
             _ = _sessionGate.Release();
         }
 
-        if (broadcastJson is not null)
-        {
-            BroadcastSseJson(broadcastJson);
-        }
+        await FinalizeStepBroadcastAndAutoPublishAsync(broadcastJson, completedEvent, cancellationToken).ConfigureAwait(false);
     }
 
-    private async Task<string?> StepSingleTickUnderLockAsync(CancellationToken cancellationToken)
+    private async Task<(string? BroadcastJson, BattleSessionCompletedEvent? CompletedEvent)> StepSingleTickUnderLockAsync(
+        CancellationToken cancellationToken)
     {
         if (_proxy is null || _latestRadar is null || _latestRadar.Status != BattleSessionStatus.Running)
         {
-            return null;
+            return (null, null);
+        }
+
+        // Route every live human pilot command through BattleEndpointGateway (O(1) IoC router + SlidingWindowRateLimiter + ExecutedCommands).
+        if (_humanControlled
+            && _humanPilot is not null
+            && _endpointGateway is not null
+            && _setup is not null
+            && _latestRadar.Fleets.Count > 0)
+        {
+            IReadOnlyList<IBattleCommand> humanCommands = _humanPilot.ConsumeIntentCommandsForTick(
+                _latestRadar.Fleets[0].Ships,
+                _latestRadar.TickNumber + 1,
+                includeIdleHold: false);
+            for (int idx = 0; idx < humanCommands.Count; idx++)
+            {
+                _ = _endpointGateway.SubmitUserMessage(
+                    "web-pilot",
+                    _setup.Session.Id,
+                    new SubmitFleetCommandMessage(_setup.FirstFleetId, humanCommands[idx]));
+            }
         }
 
         DomainResult<TickExecutionReport> stepResult = await _proxy
@@ -346,26 +365,105 @@ public sealed class WebCanvasBattleHost : IDisposable
 
         if (stepResult.IsFailure)
         {
-            return null;
+            return (null, null);
         }
 
         _latestRadar = stepResult.Value.RadarSnapshot;
         _latestTickEvents = stepResult.Value.TickEvents;
         _lastStepTimestamp = _root.TimeProvider.GetTimestamp();
 
+        BattleSessionCompletedEvent? completedEvent = null;
         if (stepResult.Value.Status == BattleSessionStatus.Completed)
         {
-            _lastCompletedArenaEvent = stepResult.Value.CompletedEvent;
+            completedEvent = stepResult.Value.CompletedEvent;
+            _lastCompletedArenaEvent = completedEvent;
+
+            // Immediately release ActiveBattleChecker & route so Flow 5.3 pending deactivation can auto-complete!
+            _routedHandle?.Dispose();
+            _routedHandle = null;
+
             string summary = stepResult.Value.Outcome.Status == VictoryEvaluationStatus.Victory
                 && stepResult.Value.Outcome.WinnerPlayerId is { } winId
                     ? string.Create(CultureInfo.InvariantCulture, $"Победитель: {_root.ResolvePlayerCallsign(winId)}")
                     : "Ничья";
             _lastBanner = string.Create(
                 CultureInfo.InvariantCulture,
-                $"Бой завершён на тике {stepResult.Value.TickNumber} – {summary}! Можно опубликовать в Турнир (Контекст 5).");
+                $"Бой завершён на тике {stepResult.Value.TickNumber} – {summary}! Результат автоматически отправлен в Турнир (Контекст 5).");
         }
 
-        return JsonSerializer.Serialize(BuildStatePayload(_latestRadar, _latestTickEvents), WebJsonOptions);
+        string json = JsonSerializer.Serialize(BuildStatePayload(_latestRadar, _latestTickEvents), WebJsonOptions);
+        return (json, completedEvent);
+    }
+
+    private async Task FinalizeStepBroadcastAndAutoPublishAsync(
+        string? broadcastJson,
+        BattleSessionCompletedEvent? completedEvent,
+        CancellationToken cancellationToken)
+    {
+        if (broadcastJson is not null)
+        {
+            BroadcastSseJson(broadcastJson);
+        }
+
+        if (completedEvent is null)
+        {
+            return;
+        }
+
+        bool published = false;
+        await _tournamentGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            if (_root.Leaderboard.Status == SeasonStatus.Open && completedEvent.SeasonId == _root.SeasonId)
+            {
+                int reportsBefore = _root.TournamentConsumer.Reports.Count;
+                int pendingBefore = _root.TournamentConsumer.CompletedPendingDeactivationsCount;
+                await _root.EventBus.PublishAsync(completedEvent, cancellationToken).ConfigureAwait(false);
+                _lastTournamentEvent = completedEvent;
+
+                if (_root.TournamentConsumer.Reports.Count > reportsBefore)
+                {
+                    BattleSessionProcessingReport report = _root.TournamentConsumer.Reports[reportsBefore];
+                    string p1 = _root.ResolvePlayerCallsign(completedEvent.FirstPlayerId);
+                    string p2 = _root.ResolvePlayerCallsign(completedEvent.SecondPlayerId);
+                    int autoCompleted = _root.TournamentConsumer.CompletedPendingDeactivationsCount - pendingBefore;
+                    string deactNote = autoCompleted > 0
+                        ? $" | Flow 5.3: автозавершено отложенных деактиваций: {autoCompleted}"
+                        : string.Empty;
+                    AppendTournamentLog(string.Create(
+                        CultureInfo.InvariantCulture,
+                        $"Автопубликация Арены (3 -> 5): {p1} vs {p2} -> {report.Outcome}{deactNote}."));
+                    published = true;
+                }
+            }
+        }
+        finally
+        {
+            _ = _tournamentGate.Release();
+        }
+
+        if (published)
+        {
+            string? updatedJson = null;
+            await _sessionGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+            try
+            {
+                _arenaMatchPublished = true;
+                if (_latestRadar is not null)
+                {
+                    updatedJson = JsonSerializer.Serialize(BuildStatePayload(_latestRadar, []), WebJsonOptions);
+                }
+            }
+            finally
+            {
+                _ = _sessionGate.Release();
+            }
+
+            if (updatedJson is not null)
+            {
+                BroadcastSseJson(updatedJson);
+            }
+        }
     }
 
     private async Task AcceptHttpLoopAsync(CancellationToken cancellationToken)
@@ -553,7 +651,7 @@ public sealed class WebCanvasBattleHost : IDisposable
             accepted = fastPilot.TryUpdateSequencedIntent(inputClient, hasSeq ? seq : null, intent);
         }
 
-        string? broadcastJson = null;
+        (string? broadcastJson, BattleSessionCompletedEvent? completedEvent) = (null, null);
         if (accepted && anyPressed && Volatile.Read(ref _waitingFirstInput))
         {
             await _sessionGate.WaitAsync(cancellationToken).ConfigureAwait(false);
@@ -563,7 +661,7 @@ public sealed class WebCanvasBattleHost : IDisposable
                 {
                     Volatile.Write(ref _waitingFirstInput, false);
                     _lastBanner = "Полёт начат! Маневрируй (W/A/D или Ц/Ф/В) и стреляй (Space/А) на ходу!";
-                    broadcastJson = await StepSingleTickUnderLockAsync(cancellationToken).ConfigureAwait(false);
+                    (broadcastJson, completedEvent) = await StepSingleTickUnderLockAsync(cancellationToken).ConfigureAwait(false);
                 }
             }
             finally
@@ -572,10 +670,7 @@ public sealed class WebCanvasBattleHost : IDisposable
             }
         }
 
-        if (broadcastJson is not null)
-        {
-            BroadcastSseJson(broadcastJson);
-        }
+        await FinalizeStepBroadcastAndAutoPublishAsync(broadcastJson, completedEvent, cancellationToken).ConfigureAwait(false);
 
         await WriteTextResponseAsync(context.Response, 200, "application/json; charset=utf-8", "{\"ok\":true}")
             .ConfigureAwait(false);
@@ -585,7 +680,7 @@ public sealed class WebCanvasBattleHost : IDisposable
     {
         string action = context.Request.QueryString["action"] ?? string.Empty;
         bool accepted = false;
-        string? broadcastJson = null;
+        (string? broadcastJson, BattleSessionCompletedEvent? completedEvent) = (null, null);
 
         await _sessionGate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
@@ -604,7 +699,7 @@ public sealed class WebCanvasBattleHost : IDisposable
 
                 if (!_realTimeRunning)
                 {
-                    broadcastJson = await StepSingleTickUnderLockAsync(cancellationToken).ConfigureAwait(false);
+                    (broadcastJson, completedEvent) = await StepSingleTickUnderLockAsync(cancellationToken).ConfigureAwait(false);
                 }
             }
         }
@@ -613,10 +708,7 @@ public sealed class WebCanvasBattleHost : IDisposable
             _ = _sessionGate.Release();
         }
 
-        if (broadcastJson is not null)
-        {
-            BroadcastSseJson(broadcastJson);
-        }
+        await FinalizeStepBroadcastAndAutoPublishAsync(broadcastJson, completedEvent, cancellationToken).ConfigureAwait(false);
 
         string responseJson = JsonSerializer.Serialize(new { accepted, action }, WebJsonOptions);
         await WriteTextResponseAsync(context.Response, 200, "application/json; charset=utf-8", responseJson)
@@ -855,7 +947,7 @@ public sealed class WebCanvasBattleHost : IDisposable
                 SessionId sessionId = _setup.Session.Id;
                 BattleSessionBlueprint blueprint = _setup.Blueprint;
 
-                BattleEndpointGateway endpoint = _root.CreateEndpointGateway(_server);
+                BattleEndpointGateway endpoint = _endpointGateway ?? _root.CreateEndpointGateway(_server);
                 ServerExecutionSnapshot capturedSnapshot = await endpoint
                     .ExecuteGracefulShutdownAndSnapshotAsync(cancellationToken)
                     .ConfigureAwait(false);
@@ -869,11 +961,6 @@ public sealed class WebCanvasBattleHost : IDisposable
                 string prettyJson = JsonSerializer.Serialize(capturedSnapshot, PrettyJsonOptions);
                 ServerExecutionSnapshot deserialized = JsonSerializer.Deserialize<ServerExecutionSnapshot>(compactJson)
                     ?? throw new InvalidOperationException("Failed to deserialize live server snapshot.");
-
-                if (_humanControlled && _humanPilot is not null)
-                {
-                    _humanPilot.PrepareDeterministicReplay(capturedTick);
-                }
 
                 AssembledBattleSetup? rebuiltSetup = null;
                 RestoredBattleSessionRegistration Restorer(GameExecutionSnapshot gameSnap)
@@ -905,9 +992,12 @@ public sealed class WebCanvasBattleHost : IDisposable
                 }
 
                 _server = restoredServer;
+                _endpointGateway = _root.CreateEndpointGateway(restoredServer);
                 _setup = rebuiltSetup;
                 _proxy = restoredProxy;
-                _routedHandle = _root.BindRestoredRoutedSession(restoredProxy, rebuiltSetup);
+                _routedHandle = radarBefore.Status == BattleSessionStatus.Running
+                    ? _root.BindRestoredRoutedSession(restoredProxy, rebuiltSetup, restoredServer)
+                    : null;
                 _activeWorkerId = restoredProxy.CurrentWorkerId;
                 _serverInstance++;
 
@@ -1085,7 +1175,7 @@ public sealed class WebCanvasBattleHost : IDisposable
         await _tournamentGate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
-            if (_tournamentRoot.Leaderboard.Status == SeasonStatus.Closed)
+            if (_root.Leaderboard.Status == SeasonStatus.Closed)
             {
                 ResetTournamentStateUnderLock();
                 AppendTournamentLog("Предыдущий сезон был закрыт -> автоматически открыт новый сезон.");
@@ -1093,10 +1183,10 @@ public sealed class WebCanvasBattleHost : IDisposable
 
             PlayerId[] players =
             [
-                _tournamentRoot.CreateNamedPlayerId("ace-vega"),
-                _tournamentRoot.CreateNamedPlayerId("cmdr-orion"),
-                _tournamentRoot.CreateNamedPlayerId("pilot-lyra"),
-                _tournamentRoot.CreateNamedPlayerId("admiral-cygnus"),
+                _root.CreateNamedPlayerId("ace-vega"),
+                _root.CreateNamedPlayerId("cmdr-orion"),
+                _root.CreateNamedPlayerId("pilot-lyra"),
+                _root.CreateNamedPlayerId("admiral-cygnus"),
             ];
 
             (int First, int Second, int Seed)[] fixtures =
@@ -1109,7 +1199,7 @@ public sealed class WebCanvasBattleHost : IDisposable
                 (1, 2, 1006),
             ];
 
-            using BattleExecutionServer tournamentServer = new(_tournamentRoot.TimeProvider, initialWorkerCount: 2);
+            using BattleExecutionServer tournamentServer = new(_root.TimeProvider, initialWorkerCount: 2);
             List<BattleSessionCompletedEvent> completedEvents = [];
 
             for (int index = 0; index < fixtures.Length; index++)
@@ -1119,7 +1209,7 @@ public sealed class WebCanvasBattleHost : IDisposable
                     ? static () => new KiterBot(SpaceBattleCompositionRoot.PulseLaserId)
                     : static () => new SniperBot(SpaceBattleCompositionRoot.PlasmaTorpedoId);
 
-                AssembledBattleSetup setup = _tournamentRoot.CreateStandardDuelSetup(
+                AssembledBattleSetup setup = _root.CreateStandardDuelSetup(
                     SessionId.New(),
                     matchSeed + (_tournamentSeasonNumber * 100),
                     maxTicks: 45,
@@ -1130,7 +1220,7 @@ public sealed class WebCanvasBattleHost : IDisposable
                     secondBotFactory: secondFactory,
                     isRated: true);
 
-                using RoutedSessionHandle handle = await _tournamentRoot
+                using RoutedSessionHandle handle = await _root
                     .RegisterRoutedGameAsync(tournamentServer, setup, cancellationToken: cancellationToken)
                     .ConfigureAwait(false);
 
@@ -1159,7 +1249,7 @@ public sealed class WebCanvasBattleHost : IDisposable
             }
 
             Task[] publishTasks = completedEvents
-                .Select(evt => Task.Run(() => _tournamentRoot.EventBus.PublishAsync(evt, cancellationToken), cancellationToken))
+                .Select(evt => Task.Run(() => _root.EventBus.PublishAsync(evt, cancellationToken), cancellationToken))
                 .ToArray();
             await Task.WhenAll(publishTasks).ConfigureAwait(false);
 
@@ -1167,10 +1257,10 @@ public sealed class WebCanvasBattleHost : IDisposable
             if (completedEvents.Count > 0)
             {
                 _lastTournamentEvent = completedEvents[0];
-                int reportsBeforeDuplicate = _tournamentRoot.TournamentConsumer.Reports.Count;
-                await _tournamentRoot.EventBus.PublishAsync(completedEvents[0], cancellationToken).ConfigureAwait(false);
-                if (_tournamentRoot.TournamentConsumer.Reports.Count > reportsBeforeDuplicate
-                    && _tournamentRoot.TournamentConsumer.Reports[reportsBeforeDuplicate].Outcome == BattleSessionProcessingOutcome.SkippedDuplicateSession)
+                int reportsBeforeDuplicate = _root.TournamentConsumer.Reports.Count;
+                await _root.EventBus.PublishAsync(completedEvents[0], cancellationToken).ConfigureAwait(false);
+                if (_root.TournamentConsumer.Reports.Count > reportsBeforeDuplicate
+                    && _root.TournamentConsumer.Reports[reportsBeforeDuplicate].Outcome == BattleSessionProcessingOutcome.SkippedDuplicateSession)
                 {
                     duplicatesInRun = 1;
                     _tournamentDuplicatesSkipped++;
@@ -1231,7 +1321,7 @@ public sealed class WebCanvasBattleHost : IDisposable
                     state = BuildTournamentStatePayloadUnderLock(false, false, null),
                 };
             }
-            else if (_tournamentRoot.Leaderboard.Status == SeasonStatus.Closed)
+            else if (_root.Leaderboard.Status == SeasonStatus.Closed)
             {
                 payload = new
                 {
@@ -1240,13 +1330,27 @@ public sealed class WebCanvasBattleHost : IDisposable
                     state = BuildTournamentStatePayloadUnderLock(true, _arenaMatchPublished, arenaSummary),
                 };
             }
+            else if (arenaEvent.SeasonId != _root.SeasonId)
+            {
+                AppendTournamentLog(string.Create(
+                    CultureInfo.InvariantCulture,
+                    $"Проверка SeasonId: бой Арены ({arenaEvent.SeasonId.Value}) не относится к текущему сезону ({_root.SeasonId.Value}) – отклонён."));
+                payload = new
+                {
+                    ok = false,
+                    message = string.Create(
+                        CultureInfo.InvariantCulture,
+                        $"Бой Арены принадлежит сезону {arenaEvent.SeasonId.Value}, а сейчас открыт {_root.SeasonId.Value}. Начни новый бой Арены!"),
+                    state = BuildTournamentStatePayloadUnderLock(true, _arenaMatchPublished, arenaSummary),
+                };
+            }
             else
             {
-                int reportsBefore = _tournamentRoot.TournamentConsumer.Reports.Count;
-                await _tournamentRoot.EventBus.PublishAsync(arenaEvent, cancellationToken).ConfigureAwait(false);
+                int reportsBefore = _root.TournamentConsumer.Reports.Count;
+                await _root.EventBus.PublishAsync(arenaEvent, cancellationToken).ConfigureAwait(false);
                 _lastTournamentEvent = arenaEvent;
 
-                BattleSessionProcessingReport report = _tournamentRoot.TournamentConsumer.Reports[reportsBefore];
+                BattleSessionProcessingReport report = _root.TournamentConsumer.Reports[reportsBefore];
                 if (report.Outcome == BattleSessionProcessingOutcome.SkippedDuplicateSession)
                 {
                     _tournamentDuplicatesSkipped++;
@@ -1264,8 +1368,8 @@ public sealed class WebCanvasBattleHost : IDisposable
                 else
                 {
                     markPublished = true;
-                    string firstName = _tournamentRoot.ResolvePlayerCallsign(arenaEvent.FirstPlayerId);
-                    string secondName = _tournamentRoot.ResolvePlayerCallsign(arenaEvent.SecondPlayerId);
+                    string firstName = _root.ResolvePlayerCallsign(arenaEvent.FirstPlayerId);
+                    string secondName = _root.ResolvePlayerCallsign(arenaEvent.SecondPlayerId);
                     AppendTournamentLog(string.Create(
                         CultureInfo.InvariantCulture,
                         $"Бой Арены ({firstName} vs {secondName}) учтён в Контексте 5 -> {report.Outcome}."));
@@ -1334,26 +1438,38 @@ public sealed class WebCanvasBattleHost : IDisposable
             }
             else
             {
-                int reportsBefore = _tournamentRoot.TournamentConsumer.Reports.Count;
-                await _tournamentRoot.EventBus.PublishAsync(_lastTournamentEvent, cancellationToken).ConfigureAwait(false);
-                BattleSessionProcessingReport report = _tournamentRoot.TournamentConsumer.Reports[reportsBefore];
-                if (report.Outcome == BattleSessionProcessingOutcome.SkippedDuplicateSession)
+                int reportsBefore = _root.TournamentConsumer.Reports.Count;
+                await _root.EventBus.PublishAsync(_lastTournamentEvent, cancellationToken).ConfigureAwait(false);
+                if (_root.TournamentConsumer.Reports.Count > reportsBefore)
                 {
-                    _tournamentDuplicatesSkipped++;
-                }
+                    BattleSessionProcessingReport report = _root.TournamentConsumer.Reports[reportsBefore];
+                    if (report.Outcome == BattleSessionProcessingOutcome.SkippedDuplicateSession)
+                    {
+                        _tournamentDuplicatesSkipped++;
+                    }
 
-                AppendTournamentLog(string.Create(
-                    CultureInfo.InvariantCulture,
-                    $"Проверка идемпотентности (SessionId {_lastTournamentEvent.SessionId.Value.ToString("N")[..8]}): {report.Outcome}."));
-                payload = new
-                {
-                    ok = true,
-                    outcome = report.Outcome.ToString(),
-                    message = string.Create(
+                    AppendTournamentLog(string.Create(
                         CultureInfo.InvariantCulture,
-                        $"Повторная доставка BattleSessionCompletedEvent -> {report.Outcome} (рейтинг не искажён!)."),
-                    state = BuildTournamentStatePayloadUnderLock(hasCompleted, published, arenaSummary),
-                };
+                        $"Проверка идемпотентности (SessionId {_lastTournamentEvent.SessionId.Value.ToString("N")[..8]}): {report.Outcome}."));
+                    payload = new
+                    {
+                        ok = true,
+                        outcome = report.Outcome.ToString(),
+                        message = string.Create(
+                            CultureInfo.InvariantCulture,
+                            $"Повторная доставка BattleSessionCompletedEvent -> {report.Outcome} (рейтинг не искажён!)."),
+                        state = BuildTournamentStatePayloadUnderLock(hasCompleted, published, arenaSummary),
+                    };
+                }
+                else
+                {
+                    payload = new
+                    {
+                        ok = false,
+                        message = "Событие отклонено проверкой сезона (сезон закрыт или сменён).",
+                        state = BuildTournamentStatePayloadUnderLock(hasCompleted, published, arenaSummary),
+                    };
+                }
             }
         }
         finally
@@ -1388,8 +1504,8 @@ public sealed class WebCanvasBattleHost : IDisposable
             else
             {
                 PlayerId playerId = PlayerId.From(parsedGuid);
-                string callsign = _tournamentRoot.ResolvePlayerCallsign(playerId);
-                DomainResult<PlayerDeactivationReport> result = _tournamentRoot.DeactivationService.RequestDeactivation(playerId);
+                string callsign = _root.ResolvePlayerCallsign(playerId);
+                DomainResult<PlayerDeactivationReport> result = _root.DeactivationService.RequestDeactivation(playerId);
 
                 if (result.IsFailure)
                 {
@@ -1405,26 +1521,26 @@ public sealed class WebCanvasBattleHost : IDisposable
                 }
                 else
                 {
-                    if (result.Value.FrozenRating is { } frozen && _tournamentRoot.Leaderboard.Status == SeasonStatus.Open)
+                    if (result.Value.FrozenRating is { } frozen && _root.Leaderboard.Status == SeasonStatus.Open)
                     {
-                        _ = _tournamentRoot.Leaderboard.FreezeDeactivatedPlayer(
+                        _ = _root.Leaderboard.FreezeDeactivatedPlayer(
                             playerId,
                             frozen,
-                            _tournamentRoot.TimeProvider.GetUtcNow());
+                            _root.TimeProvider.GetUtcNow());
                     }
 
-                    AppendTournamentLog(string.Create(
-                        CultureInfo.InvariantCulture,
-                        $"Flow 5.3: игрок {callsign} -> {result.Value.Status}, рейтинг заморожен ({result.Value.FrozenRating?.Value ?? 0})."));
+                    bool isPending = result.Value.Status == PlayerProfileStatus.DeactivationRequested;
+                    string logMsg = isPending
+                        ? string.Create(CultureInfo.InvariantCulture, $"Flow 5.3: игрок {callsign} сейчас в активном бою -> DeactivationRequested (заморозка произойдёт автоматически по окончании боя!).")
+                        : string.Create(CultureInfo.InvariantCulture, $"Flow 5.3: игрок {callsign} -> {result.Value.Status}, рейтинг заморожен ({result.Value.FrozenRating?.Value ?? 0}).");
+                    AppendTournamentLog(logMsg);
                     payload = new
                     {
                         ok = true,
                         callsign,
                         status = result.Value.Status.ToString(),
                         frozenRating = result.Value.FrozenRating?.Value,
-                        message = string.Create(
-                            CultureInfo.InvariantCulture,
-                            $"Flow 5.3: игрок {callsign} деактивирован ({result.Value.Status}), рейтинг заморожен в Top-100!"),
+                        message = logMsg,
                         state = BuildTournamentStatePayloadUnderLock(hasCompleted, published, arenaSummary),
                     };
                 }
@@ -1449,9 +1565,9 @@ public sealed class WebCanvasBattleHost : IDisposable
         await _tournamentGate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
-            DomainResult<SeasonFinalStandings> closeResult = _tournamentRoot.Leaderboard.CloseSeason(
-                _tournamentRoot.SeasonId,
-                _tournamentRoot.TimeProvider.GetUtcNow());
+            DomainResult<SeasonFinalStandings> closeResult = _root.Leaderboard.CloseSeason(
+                _root.SeasonId,
+                _root.TimeProvider.GetUtcNow());
 
             if (closeResult.IsFailure)
             {
@@ -1466,11 +1582,11 @@ public sealed class WebCanvasBattleHost : IDisposable
             {
                 _closedSeasonStandings = closeResult.Value;
                 string champion = closeResult.Value.Standings.Length > 0
-                    ? _tournamentRoot.ResolvePlayerCallsign(closeResult.Value.Standings[0].PlayerId)
+                    ? _root.ResolvePlayerCallsign(closeResult.Value.Standings[0].PlayerId)
                     : "(нет участников)";
                 AppendTournamentLog(string.Create(
                     CultureInfo.InvariantCulture,
-                    $"Flow 5.4: сезон '{closeResult.Value.SeasonId.Value}' ЗАКРЫТ (v{closeResult.Value.FinalVersion}) – Чемпион: {champion}, экспортов в аналитику: {_tournamentRoot.AnalyticsExporter.ExportedSnapshots.Count}."));
+                    $"Flow 5.4: сезон '{closeResult.Value.SeasonId.Value}' ЗАКРЫТ (v{closeResult.Value.FinalVersion}) – Чемпион: {champion}, экспортов в аналитику: {_root.AnalyticsExporter.ExportedSnapshots.Count}."));
                 payload = new
                 {
                     ok = true,
@@ -1525,13 +1641,13 @@ public sealed class WebCanvasBattleHost : IDisposable
             ResetTournamentStateUnderLock();
             AppendTournamentLog(string.Create(
                 CultureInfo.InvariantCulture,
-                $"Открыт новый чистый турнирный сезон '{_tournamentRoot.SeasonId.Value}'."));
+                $"Открыт новый чистый турнирный сезон '{_root.SeasonId.Value}'."));
             payload = new
             {
                 ok = true,
                 message = string.Create(
                     CultureInfo.InvariantCulture,
-                    $"Открыт новый сезон '{_tournamentRoot.SeasonId.Value}'."),
+                    $"Открыт новый сезон '{_root.SeasonId.Value}'."),
                 state = BuildTournamentStatePayloadUnderLock(hasCompleted, false, arenaSummary),
             };
         }
@@ -1548,7 +1664,7 @@ public sealed class WebCanvasBattleHost : IDisposable
     private async Task HandleControlAsync(HttpListenerContext context, CancellationToken cancellationToken)
     {
         string op = context.Request.QueryString["op"] ?? string.Empty;
-        string? broadcastJson = null;
+        (string? broadcastJson, BattleSessionCompletedEvent? completedEvent) = (null, null);
         bool pausedSnapshot;
 
         await _sessionGate.WaitAsync(cancellationToken).ConfigureAwait(false);
@@ -1571,7 +1687,7 @@ public sealed class WebCanvasBattleHost : IDisposable
             {
                 _realTimeRunning = false;
                 Volatile.Write(ref _waitingFirstInput, false);
-                broadcastJson = await StepSingleTickUnderLockAsync(cancellationToken).ConfigureAwait(false);
+                (broadcastJson, completedEvent) = await StepSingleTickUnderLockAsync(cancellationToken).ConfigureAwait(false);
             }
 
             pausedSnapshot = !_realTimeRunning;
@@ -1581,10 +1697,7 @@ public sealed class WebCanvasBattleHost : IDisposable
             _ = _sessionGate.Release();
         }
 
-        if (broadcastJson is not null)
-        {
-            BroadcastSseJson(broadcastJson);
-        }
+        await FinalizeStepBroadcastAndAutoPublishAsync(broadcastJson, completedEvent, cancellationToken).ConfigureAwait(false);
 
         string json = JsonSerializer.Serialize(new { paused = pausedSnapshot, autoTick = !pausedSnapshot }, WebJsonOptions);
         await WriteTextResponseAsync(context.Response, 200, "application/json; charset=utf-8", json)
@@ -1843,6 +1956,8 @@ public sealed class WebCanvasBattleHost : IDisposable
             cooldownRemaining = Math.Max(0, _humanPilot.NextWeaponReadyTick - (radar.TickNumber + 1));
         }
 
+        EndpointMetricsSnapshot? epMetrics = _endpointGateway?.CaptureMetrics();
+
         return new
         {
             sessionId = radar.SessionId.Value.ToString("N"),
@@ -1868,6 +1983,13 @@ public sealed class WebCanvasBattleHost : IDisposable
             threadId = _proxy?.LastExecutedThreadId ?? 0,
             generation = _proxy?.MigrationGeneration ?? 0,
             workers = _server?.WorkerIds ?? Array.Empty<string>(),
+            endpointMetrics = new
+            {
+                accepted = epMetrics?.AcceptedUserMessages ?? 0,
+                rateLimited = epMetrics?.RejectedRateLimited ?? 0,
+                rejected = (epMetrics?.RejectedUnrouted ?? 0) + (epMetrics?.RejectedShuttingDown ?? 0),
+                activeRoutes = _root.SessionRouter.RouteCount,
+            },
             paused = !_realTimeRunning,
             waitingStart = _waitingFirstInput,
             humanMode = _humanControlled,
@@ -1899,28 +2021,22 @@ public sealed class WebCanvasBattleHost : IDisposable
             orphanIdleTimeout: TimeSpan.FromMinutes(10)).Value;
     }
 
-    private SpaceBattleCompositionRoot CreateTournamentRoot(int seasonNumber)
+    private static void RegisterDefaultCallsigns(SpaceBattleCompositionRoot root)
     {
-        SeasonId seasonId = SeasonId.Create(string.Create(CultureInfo.InvariantCulture, $"2026-S{seasonNumber}"));
-        SpaceBattleCompositionRoot tournamentRoot = new(_root.TimeProvider, seasonId);
-
-        // Pre-register arena & mini-tournament callsigns so Leaderboard displays readable names (deterministic SHA-256 IDs).
-        _ = tournamentRoot.CreateNamedPlayerId("ТЫ");
-        _ = tournamentRoot.CreateNamedPlayerId("Ас-ИИ");
-        _ = tournamentRoot.CreateNamedPlayerId("Альфа-ИИ");
-        _ = tournamentRoot.CreateNamedPlayerId("Омега-ИИ");
-        _ = tournamentRoot.CreateNamedPlayerId("ace-vega");
-        _ = tournamentRoot.CreateNamedPlayerId("cmdr-orion");
-        _ = tournamentRoot.CreateNamedPlayerId("pilot-lyra");
-        _ = tournamentRoot.CreateNamedPlayerId("admiral-cygnus");
-        return tournamentRoot;
+        _ = root.CreateNamedPlayerId("ТЫ");
+        _ = root.CreateNamedPlayerId("Ас-ИИ");
+        _ = root.CreateNamedPlayerId("Альфа-ИИ");
+        _ = root.CreateNamedPlayerId("Омега-ИИ");
+        _ = root.CreateNamedPlayerId("ace-vega");
+        _ = root.CreateNamedPlayerId("cmdr-orion");
+        _ = root.CreateNamedPlayerId("pilot-lyra");
+        _ = root.CreateNamedPlayerId("admiral-cygnus");
     }
 
     private void ResetTournamentStateUnderLock()
     {
-        _tournamentRoot.Dispose();
         _tournamentSeasonNumber++;
-        _tournamentRoot = CreateTournamentRoot(_tournamentSeasonNumber);
+        _ = _root.ResetTournamentSeason();
         _closedSeasonStandings = null;
         _lastTournamentEvent = null;
         _tournamentDuplicatesSkipped = 0;
@@ -1970,18 +2086,22 @@ public sealed class WebCanvasBattleHost : IDisposable
 
     private object BuildTournamentStatePayloadUnderLock(bool hasCompletedArenaMatch, bool arenaMatchPublished, string? arenaSummary)
     {
-        LeaderboardSnapshot snapshot = _tournamentRoot.Leaderboard.GetTop100Snapshot();
+        LeaderboardSnapshot snapshot = _root.Leaderboard.GetTop100Snapshot();
         List<object> entries = new(snapshot.Entries.Length);
         for (int i = 0; i < snapshot.Entries.Length; i++)
         {
             LeaderboardEntry entry = snapshot.Entries[i];
+            PlayerProfile? profile = _root.ProfileRepository.FindById(entry.PlayerId);
+            string profileStatus = profile?.Status.ToString() ?? (entry.IsDeactivated ? "Deactivated" : "Active");
             entries.Add(new
             {
                 rank = entry.Rank,
                 playerId = entry.PlayerId.Value.ToString("D"),
-                callsign = _tournamentRoot.ResolvePlayerCallsign(entry.PlayerId),
+                callsign = _root.ResolvePlayerCallsign(entry.PlayerId),
                 rating = entry.Rating.Value,
                 isDeactivated = entry.IsDeactivated,
+                profileStatus,
+                inActiveBattle = _root.ActiveBattleChecker.HasActiveBattle(entry.PlayerId),
             });
         }
 
@@ -1995,7 +2115,7 @@ public sealed class WebCanvasBattleHost : IDisposable
                 standingsRows.Add(new
                 {
                     rank = entry.Rank,
-                    callsign = _tournamentRoot.ResolvePlayerCallsign(entry.PlayerId),
+                    callsign = _root.ResolvePlayerCallsign(entry.PlayerId),
                     rating = entry.Rating.Value,
                     isDeactivated = entry.IsDeactivated,
                 });
@@ -2018,9 +2138,11 @@ public sealed class WebCanvasBattleHost : IDisposable
             status = snapshot.Status.ToString(),
             version = snapshot.Version,
             totalPlayers = snapshot.TotalPlayers,
-            processedReports = _tournamentRoot.TournamentConsumer.Reports.Count,
+            processedReports = _root.TournamentConsumer.Reports.Count,
             duplicatesSkipped = _tournamentDuplicatesSkipped,
-            analyticsExports = _tournamentRoot.AnalyticsExporter.ExportedSnapshots.Count,
+            wrongSeasonSkipped = _root.TournamentConsumer.SkippedWrongSeasonCount,
+            completedPendingDeactivations = _root.TournamentConsumer.CompletedPendingDeactivationsCount,
+            analyticsExports = _root.AnalyticsExporter.ExportedSnapshots.Count,
             hasLastEvent = _lastTournamentEvent is not null,
             hasCompletedArenaMatch,
             arenaMatchPublished,
@@ -4952,13 +5074,15 @@ function renderWorkerChips(state) {
   buildChipsInto(dom.snapWorkersBar, true);
 
   if (dom.snapWorkerKpis) {
+    const ep = state.endpointMetrics || { accepted: 0, rateLimited: 0, rejected: 0, activeRoutes: 0 };
     dom.snapWorkerKpis.innerHTML =
       `<div class="kpi"><span>Сервер</span><strong>#${escapeHtml(state.serverInstance || 1)}</strong></div>` +
       `<div class="kpi"><span>Активный воркер</span><strong class="ok">${escapeHtml(state.workerId)}</strong></div>` +
       `<div class="kpi"><span>OS Thread ID</span><strong>#${escapeHtml(state.threadId)}</strong></div>` +
       `<div class="kpi"><span>Миграций (Gen)</span><strong>G${escapeHtml(state.generation)}</strong></div>` +
       `<div class="kpi"><span>Воркеров в пуле</span><strong>${workers.length} / 8</strong></div>` +
-      `<div class="kpi"><span>Текущий тик</span><strong>${escapeHtml(state.tick)} / ${escapeHtml(state.maxTicks)}</strong></div>`;
+      `<div class="kpi"><span>Endpoint O(1)</span><strong class="ok">${ep.accepted} ok / ${ep.rateLimited} lim</strong></div>` +
+      `<div class="kpi"><span>Маршрутов</span><strong>${ep.activeRoutes}</strong></div>`;
   }
 }
 
@@ -5135,10 +5259,15 @@ function renderTournamentState(st, bannerMessage) {
       tbody.innerHTML = '<tr><td colspan="5" style="color:var(--muted)">Таблица пуста. Запусти «Мини-турнир (6 матчей)» или опубликуй бой Арены.</td></tr>';
     } else {
       tbody.innerHTML = rows.map(r => {
+        const isPending = r.profileStatus === 'DeactivationRequested';
         const badge = r.isDeactivated
           ? '<span class="status-pill frozen">❄️ FROZEN (5.3)</span>'
-          : '<span class="status-pill open">ACTIVE</span>';
-        const actionBtn = (!r.isDeactivated && isOpen)
+          : (isPending
+            ? '<span class="status-pill closed">⏳ ЖДЁТ КОНЦА БОЯ (5.3)</span>'
+            : (r.inActiveBattle
+              ? '<span class="status-pill open">⚔️ В БОЮ</span>'
+              : '<span class="status-pill open">ACTIVE</span>'));
+        const actionBtn = (!r.isDeactivated && !isPending && isOpen)
           ? `<button tabindex="-1" class="sm" onclick="deactivatePlayer('${escapeHtml(r.playerId)}', this)">❄️ Заморозить (5.3)</button>`
           : '<span style="color:var(--muted);font-size:11px">–</span>';
         return `<tr><td><b>#${r.rank}</b></td><td>${escapeHtml(r.callsign)}</td><td><b style="color:#38bdf8">${r.rating}</b></td><td>${badge}</td><td>${actionBtn}</td></tr>`;

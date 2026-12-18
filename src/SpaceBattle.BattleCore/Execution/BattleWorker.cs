@@ -13,7 +13,7 @@ namespace SpaceBattle.BattleCore.Execution;
 public sealed class BattleWorker : IWorkerExecutionContext, IDisposable
 {
     private readonly WorkerMailbox<IWorkerTask> _inputMailbox;
-    private readonly Dictionary<SessionId, GameMigrationProxy> _migrationProxies = [];
+    private readonly Dictionary<SessionId, MigrationProxyEntry> _migrationProxies = [];
     private readonly SingleThreadMailbox<OutboundRelayItem> _outboundRelays = new();
     private readonly Thread _thread;
     private readonly ManualResetEventSlim _startedSignal = new(false);
@@ -22,8 +22,10 @@ public sealed class BattleWorker : IWorkerExecutionContext, IDisposable
     private IWorkerState? _currentState;
     private IWorkerState? _pendingStateTransition;
     private long _processedTaskCount;
+    private long _faultedTaskCount;
     private int _evictedOrphanCount;
     private int _pendingRelayCount;
+    private int _activeMigrationProxyCount;
     private int _threadId;
     private bool _schedulingSuspended;
     private int _hardStopRequested;
@@ -71,9 +73,13 @@ public sealed class BattleWorker : IWorkerExecutionContext, IDisposable
 
     public long ProcessedTaskCount => Volatile.Read(ref _processedTaskCount);
 
+    public long FaultedTaskCount => Volatile.Read(ref _faultedTaskCount);
+
     public int EvictedOrphanCount => Volatile.Read(ref _evictedOrphanCount);
 
     public int PendingRelayCount => Volatile.Read(ref _pendingRelayCount);
+
+    public int ActiveMigrationProxyCount => Volatile.Read(ref _activeMigrationProxyCount);
 
     public Task StoppedTask => _stoppedSignal.Task;
 
@@ -149,18 +155,30 @@ public sealed class BattleWorker : IWorkerExecutionContext, IDisposable
 
     public bool TryGetMigrationProxy(SessionId sessionId, [NotNullWhen(true)] out GameMigrationProxy? proxy)
     {
-        return _migrationProxies.TryGetValue(sessionId, out proxy);
+        if (_migrationProxies.TryGetValue(sessionId, out MigrationProxyEntry entry))
+        {
+            proxy = entry.Proxy;
+            return true;
+        }
+
+        proxy = null;
+        return false;
     }
 
     public void InstallMigrationProxy(GameMigrationProxy proxy)
     {
         ArgumentNullException.ThrowIfNull(proxy);
-        _migrationProxies[proxy.SessionId] = proxy;
+        DateTimeOffset expiresAtUtc = TimeProvider.GetUtcNow().ToUniversalTime() + Options.OrphanIdleTimeout;
+        _migrationProxies[proxy.SessionId] = new MigrationProxyEntry(proxy, expiresAtUtc);
+        Volatile.Write(ref _activeMigrationProxyCount, _migrationProxies.Count);
     }
 
     public void RemoveMigrationProxy(SessionId sessionId)
     {
-        _ = _migrationProxies.Remove(sessionId);
+        if (_migrationProxies.Remove(sessionId))
+        {
+            Volatile.Write(ref _activeMigrationProxyCount, _migrationProxies.Count);
+        }
     }
 
     public void RequestStateTransition(IWorkerState nextState)
@@ -293,7 +311,38 @@ public sealed class BattleWorker : IWorkerExecutionContext, IDisposable
             Interlocked.Add(ref _evictedOrphanCount, evicted.Count);
         }
 
+        SweepExpiredMigrationProxies(nowUtc);
         return ranQuantum;
+    }
+
+    internal void SweepExpiredMigrationProxies(DateTimeOffset nowUtc)
+    {
+        if (_migrationProxies.Count == 0)
+        {
+            return;
+        }
+
+        DateTimeOffset normalizedNow = nowUtc.ToUniversalTime();
+        List<SessionId>? expired = null;
+
+        foreach (KeyValuePair<SessionId, MigrationProxyEntry> pair in _migrationProxies)
+        {
+            if (normalizedNow >= pair.Value.ExpiresAtUtc)
+            {
+                expired ??= [];
+                expired.Add(pair.Key);
+            }
+        }
+
+        if (expired is not null)
+        {
+            for (int index = 0; index < expired.Count; index++)
+            {
+                _ = _migrationProxies.Remove(expired[index]);
+            }
+
+            Volatile.Write(ref _activeMigrationProxyCount, _migrationProxies.Count);
+        }
     }
 
     internal bool FlushOutboundRelays()
@@ -439,8 +488,19 @@ public sealed class BattleWorker : IWorkerExecutionContext, IDisposable
 
     private void ExecuteSingleTask(IWorkerTask task)
     {
-        task.Execute(this);
-        Interlocked.Increment(ref _processedTaskCount);
+        try
+        {
+            task.Execute(this);
+        }
+        catch (Exception ex)
+        {
+            Interlocked.Increment(ref _faultedTaskCount);
+            task.Cancel($"Worker task faulted ({ex.GetType().Name}): {ex.Message}");
+        }
+        finally
+        {
+            Interlocked.Increment(ref _processedTaskCount);
+        }
     }
 
     private void RunThreadLoop()
@@ -448,32 +508,40 @@ public sealed class BattleWorker : IWorkerExecutionContext, IDisposable
         Volatile.Write(ref _threadId, Environment.CurrentManagedThreadId);
         _startedSignal.Set();
 
-        while (true)
+        try
         {
-            IWorkerState? current = Volatile.Read(ref _currentState);
-            if (current is null)
+            while (true)
             {
-                break;
-            }
+                IWorkerState? current = Volatile.Read(ref _currentState);
+                if (current is null)
+                {
+                    break;
+                }
 
-            IWorkerState? urgentTransition = ConsumePendingStateTransition();
-            if (urgentTransition is not null)
-            {
-                Volatile.Write(ref _currentState, urgentTransition);
-                current = urgentTransition;
-            }
+                IWorkerState? urgentTransition = ConsumePendingStateTransition();
+                if (urgentTransition is not null)
+                {
+                    Volatile.Write(ref _currentState, urgentTransition);
+                    current = urgentTransition;
+                }
 
-            IWorkerState? next = current.ProcessIteration(this);
-            if (!ReferenceEquals(next, current))
-            {
-                Volatile.Write(ref _currentState, next);
+                IWorkerState? next = current.ProcessIteration(this);
+                if (!ReferenceEquals(next, current))
+                {
+                    Volatile.Write(ref _currentState, next);
+                }
             }
         }
-
-        _ = _stoppedSignal.TrySetResult();
+        finally
+        {
+            Volatile.Write(ref _currentState, null);
+            _ = _stoppedSignal.TrySetResult();
+        }
     }
 
     private readonly record struct OutboundRelayItem(BattleWorker TargetWorker, IWorkerTask Task);
+
+    private readonly record struct MigrationProxyEntry(GameMigrationProxy Proxy, DateTimeOffset ExpiresAtUtc);
 
     private sealed class ControlWorkerTask : IWorkerTask
     {

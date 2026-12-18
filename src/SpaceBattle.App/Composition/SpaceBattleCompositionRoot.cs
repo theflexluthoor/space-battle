@@ -171,9 +171,14 @@ public sealed class RuleTelemetryObserverPlugin : IRulePlugin, ITickPhaseHook
                 _lastRecentLogs = recentLogs;
             }
 
-            if (_trimRuleBusLog && log.Entries.Count > 0)
+            if (_trimRuleBusLog)
             {
-                _ruleBus.ClearExecutionLog();
+                if (log.Entries.Count > 0)
+                {
+                    _ruleBus.ClearExecutionLog();
+                }
+
+                _ruleBus.ClearDomainEvents();
             }
         }
 
@@ -328,6 +333,7 @@ public sealed class RoutedSessionHandle : IDisposable
 {
     private readonly SessionMessageRouter _router;
     private readonly InMemoryActiveBattleChecker _activeBattleChecker;
+    private readonly BattleExecutionServer? _server;
     private readonly SessionId _sessionId;
     private readonly PlayerId _firstPlayerId;
     private readonly PlayerId _secondPlayerId;
@@ -339,11 +345,13 @@ public sealed class RoutedSessionHandle : IDisposable
         InMemoryActiveBattleChecker activeBattleChecker,
         SessionId sessionId,
         PlayerId firstPlayerId,
-        PlayerId secondPlayerId)
+        PlayerId secondPlayerId,
+        BattleExecutionServer? server = null)
     {
         Proxy = proxy;
         _router = router;
         _activeBattleChecker = activeBattleChecker;
+        _server = server;
         _sessionId = sessionId;
         _firstPlayerId = firstPlayerId;
         _secondPlayerId = secondPlayerId;
@@ -359,6 +367,7 @@ public sealed class RoutedSessionHandle : IDisposable
         }
 
         _router.UnregisterRoute(_sessionId);
+        _ = _server?.TryUnregisterSession(_sessionId);
         _activeBattleChecker.MarkBattleEnded(_firstPlayerId);
         _activeBattleChecker.MarkBattleEnded(_secondPlayerId);
     }
@@ -392,6 +401,8 @@ public sealed class SpaceBattleCompositionRoot : IDisposable
     private readonly ShipClass _cruiserClass;
     private readonly ShipClass _starfighterClass;
     private readonly ConcurrentDictionary<PlayerId, string> _playerCallsigns = new();
+    private IDisposable? _tournamentSubscription;
+    private int _seasonCounter = 1;
     private int _disposed;
 
     public SpaceBattleCompositionRoot(
@@ -460,10 +471,79 @@ public sealed class SpaceBattleCompositionRoot : IDisposable
             cooldownTicks: 4).Value);
 
         // Context 5: Tournament services with deadlock-free synchronization proxies (HS-10, HS-11)
+        ActiveBattleChecker = new InMemoryActiveBattleChecker();
+        EventBus = new InMemoryIntegrationEventBus();
+
+        // O(1) Session Router, Blueprint Registry & IoC Container (PRAC04, LEC05)
+        SessionRouter = new SessionMessageRouter();
+        BlueprintRegistry = new InMemorySessionBlueprintRegistry();
+        RateLimiter = new SlidingWindowRateLimiter(endpointRateLimitPerSecond, TimeSpan.FromSeconds(1), TimeProvider);
+
+        _rootScope = new ConcurrentRuleScope("RootCompositionScope");
+        InitializeTournamentSeason(SeasonId);
+
+        _rootScope.Register(EventBusIoCKey, _ => EventBus);
+        _rootScope.Register(LeaderboardIoCKey, _ => Leaderboard);
+        _rootScope.Register(BattleEndpointGateway.QueueResolverIoCKey, _ => SessionRouter);
+        _rootScope.Register(BlueprintRegistryIoCKey, _ => BlueprintRegistry);
+        _rootScope.Register(RuleBundleFactoryIoCKey, args => BuildRuleBundleFromIoC(args));
+        _rootScope.Register(SnapshotRestorerIoCKey, _ => CreateSnapshotRestorerStrategy());
+
+        Container = new ScopedRuleContainer(_rootScope);
+    }
+
+    public TimeProvider TimeProvider { get; }
+
+    public SeasonId SeasonId { get; private set; }
+
+    public ScopedRuleContainer Container { get; }
+
+    public ShipClassCatalog ShipClassCatalog { get; }
+
+    public WeaponCatalog WeaponCatalog { get; }
+
+    public OrderedLockProfileRepositoryProxy ProfileRepository { get; private set; } = null!;
+
+    public InMemoryProcessedSessionStore ProcessedSessionStore { get; private set; } = null!;
+
+    public InMemoryActiveBattleChecker ActiveBattleChecker { get; }
+
+    public InMemoryAnalyticsExporter AnalyticsExporter { get; private set; } = null!;
+
+    public InMemoryLeaderboardEventSink LeaderboardEventSink { get; private set; } = null!;
+
+    public DeadlockFreeLeaderboardProxy Leaderboard { get; private set; } = null!;
+
+    public BattleSessionCompletedHandler RatingHandler { get; private set; } = null!;
+
+    public PlayerDeactivationService DeactivationService { get; private set; } = null!;
+
+    public InMemoryIntegrationEventBus EventBus { get; }
+
+    public TournamentRatingAndLeaderboardConsumer TournamentConsumer { get; private set; } = null!;
+
+    public SessionMessageRouter SessionRouter { get; }
+
+    public InMemorySessionBlueprintRegistry BlueprintRegistry { get; }
+
+    public IEndpointRateLimiter RateLimiter { get; }
+
+    public SeasonId ResetTournamentSeason(SeasonId? nextSeasonId = null)
+    {
+        SeasonId resolvedSeason = nextSeasonId ?? SeasonId.Create(
+            string.Format(System.Globalization.CultureInfo.InvariantCulture, "2026-S{0}", ++_seasonCounter));
+        InitializeTournamentSeason(resolvedSeason);
+        return resolvedSeason;
+    }
+
+    private void InitializeTournamentSeason(SeasonId seasonId)
+    {
+        _tournamentSubscription?.Dispose();
+        SeasonId = seasonId;
+
         InMemoryPlayerProfileRepository rawProfileRepo = new();
         ProfileRepository = new OrderedLockProfileRepositoryProxy(rawProfileRepo);
         ProcessedSessionStore = new InMemoryProcessedSessionStore();
-        ActiveBattleChecker = new InMemoryActiveBattleChecker();
         AnalyticsExporter = new InMemoryAnalyticsExporter();
         LeaderboardEventSink = new InMemoryLeaderboardEventSink();
 
@@ -478,63 +558,14 @@ public sealed class SpaceBattleCompositionRoot : IDisposable
             TimeProvider);
 
         DeactivationService = new PlayerDeactivationService(ProfileRepository, ActiveBattleChecker, TimeProvider);
-
-        // Inter-context Event Bus (Context 3 -> Context 5)
-        EventBus = new InMemoryIntegrationEventBus();
-        TournamentConsumer = new TournamentRatingAndLeaderboardConsumer(RatingHandler, ProfileRepository, Leaderboard);
-        _ = EventBus.Subscribe(TournamentConsumer);
-
-        // O(1) Session Router, Blueprint Registry & IoC Container (PRAC04, LEC05)
-        SessionRouter = new SessionMessageRouter();
-        BlueprintRegistry = new InMemorySessionBlueprintRegistry();
-        RateLimiter = new SlidingWindowRateLimiter(endpointRateLimitPerSecond, TimeSpan.FromSeconds(1), TimeProvider);
-
-        _rootScope = new ConcurrentRuleScope("RootCompositionScope");
-        _rootScope.Register(EventBusIoCKey, _ => EventBus);
-        _rootScope.Register(LeaderboardIoCKey, _ => Leaderboard);
-        _rootScope.Register(BattleEndpointGateway.QueueResolverIoCKey, _ => SessionRouter);
-        _rootScope.Register(BlueprintRegistryIoCKey, _ => BlueprintRegistry);
-        _rootScope.Register(RuleBundleFactoryIoCKey, args => BuildRuleBundleFromIoC(args));
-        _rootScope.Register(SnapshotRestorerIoCKey, _ => CreateSnapshotRestorerStrategy());
-
-        Container = new ScopedRuleContainer(_rootScope);
+        TournamentConsumer = new TournamentRatingAndLeaderboardConsumer(
+            RatingHandler,
+            ProfileRepository,
+            Leaderboard,
+            ActiveBattleChecker,
+            DeactivationService);
+        _tournamentSubscription = EventBus.Subscribe(TournamentConsumer);
     }
-
-    public TimeProvider TimeProvider { get; }
-
-    public SeasonId SeasonId { get; }
-
-    public ScopedRuleContainer Container { get; }
-
-    public ShipClassCatalog ShipClassCatalog { get; }
-
-    public WeaponCatalog WeaponCatalog { get; }
-
-    public OrderedLockProfileRepositoryProxy ProfileRepository { get; }
-
-    public InMemoryProcessedSessionStore ProcessedSessionStore { get; }
-
-    public InMemoryActiveBattleChecker ActiveBattleChecker { get; }
-
-    public InMemoryAnalyticsExporter AnalyticsExporter { get; }
-
-    public InMemoryLeaderboardEventSink LeaderboardEventSink { get; }
-
-    public DeadlockFreeLeaderboardProxy Leaderboard { get; }
-
-    public BattleSessionCompletedHandler RatingHandler { get; }
-
-    public PlayerDeactivationService DeactivationService { get; }
-
-    public InMemoryIntegrationEventBus EventBus { get; }
-
-    public TournamentRatingAndLeaderboardConsumer TournamentConsumer { get; }
-
-    public SessionMessageRouter SessionRouter { get; }
-
-    public InMemorySessionBlueprintRegistry BlueprintRegistry { get; }
-
-    public IEndpointRateLimiter RateLimiter { get; }
 
     public ShipClass InterceptorClass => _interceptorClass;
 
@@ -763,8 +794,10 @@ public sealed class SpaceBattleCompositionRoot : IDisposable
 
         FleetComposition secondComposition = secondBuilder.Build().Value;
 
-        Func<IBotCommandSource> firstBotFactory = humanControlled && humanPilot is not null
-            ? () => humanPilot
+        Func<IBotCommandSource> firstBotFactory = humanControlled
+            ? (humanPilot is not null
+                ? () => humanPilot
+                : (static () => new IdleBotCommandSource()))
             : (static () => new ArenaAceBot(RapidPlasmaId, weaponCooldownTicks: 4));
         Func<IBotCommandSource> secondBotFactory = static () => new ArenaAceBot(RapidPlasmaId, weaponCooldownTicks: 4);
 
@@ -816,7 +849,8 @@ public sealed class SpaceBattleCompositionRoot : IDisposable
 
     public RoutedSessionHandle BindRestoredRoutedSession(
         BattleSessionExecutionProxy proxy,
-        AssembledBattleSetup setup)
+        AssembledBattleSetup setup,
+        BattleExecutionServer? server = null)
     {
         ArgumentNullException.ThrowIfNull(proxy);
         ArgumentNullException.ThrowIfNull(setup);
@@ -830,7 +864,8 @@ public sealed class SpaceBattleCompositionRoot : IDisposable
             ActiveBattleChecker,
             setup.Session.Id,
             setup.FirstPlayerId,
-            setup.SecondPlayerId);
+            setup.SecondPlayerId,
+            server);
     }
 
     public async Task<RoutedSessionHandle> RegisterRoutedGameAsync(
@@ -858,7 +893,8 @@ public sealed class SpaceBattleCompositionRoot : IDisposable
                 ActiveBattleChecker,
                 setup.Session.Id,
                 setup.FirstPlayerId,
-                setup.SecondPlayerId);
+                setup.SecondPlayerId,
+                server);
         }
         catch
         {
@@ -940,6 +976,7 @@ public sealed class SpaceBattleCompositionRoot : IDisposable
             return;
         }
 
+        _tournamentSubscription?.Dispose();
         Container.Dispose();
     }
 

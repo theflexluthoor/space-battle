@@ -1228,6 +1228,67 @@ public sealed class MeteoriteClusterTests
         return (session, targetId);
     }
 
+    [Fact]
+    public void MeteoriteTickPhaseHook_ShouldRespectGlobalChronologicalTimeOfImpactAgainstScheduledShipHits()
+    {
+        FixedTimeProvider clock = new(BaseTimestamp);
+        MeteoriteCluster cluster = new(clock);
+        MeteoriteId meteorId = MeteoriteId.New();
+        StubMeteoriteSpawner spawner = new(
+            shouldSpawn: true,
+            (id, _, tick, _, tp) => MeteoriteEntity.Create(
+                id,
+                Vector2D.Create(20.0, 50.0).Value,
+                Vector2D.Create(0.0, 0.1).Value,
+                radius: 2.0,
+                impactForce: 50.0,
+                tick,
+                tp));
+        MeteoriteRulePlugin plugin = MeteoriteRulePlugin.Create(
+            cluster,
+            spawner,
+            ThresholdMeteoriteImpactPolicy.CreateDefault()).Value;
+
+        // Tick 1: spawn meteorite at (20, 50)
+        StubTickPhaseContext startCtx = new(TickPhase.TickStart, 1, Arena, [], [], []);
+        plugin.TickPhaseHook!.OnTickPhase(startCtx);
+        StubTickPhaseContext moveCtx = new(TickPhase.EnvironmentMovement, 1, Arena, [], [], []);
+        plugin.TickPhaseHook.OnTickPhase(moveCtx);
+
+        // Missile A travels (10, 50) -> (40, 50): hits meteorite at x=18 (t ~ 0.27), scheduled ship hit at t = 0.80 -> INTERCEPTED!
+        MissileId missileEarlyMeteor = MissileId.New();
+        MissileTickTrajectory trajEarlyMeteor = new(
+            missileEarlyMeteor,
+            FleetId.New(),
+            SweptCircle.Create(Vector2D.Create(10.0, 50.0).Value, Vector2D.Create(40.0, 50.0).Value, 1.0).Value);
+
+        // Missile B travels (10, 50) -> (40, 50): scheduled ship hit at t = 0.10 BEFORE meteorite (t ~ 0.27) -> NOT intercepted!
+        MissileId missileEarlyShip = MissileId.New();
+        MissileTickTrajectory trajEarlyShip = new(
+            missileEarlyShip,
+            FleetId.New(),
+            SweptCircle.Create(Vector2D.Create(10.0, 50.0).Value, Vector2D.Create(40.0, 50.0).Value, 1.0).Value);
+
+        Dictionary<MissileId, double> scheduledImpacts = new()
+        {
+            [missileEarlyMeteor] = 0.80,
+            [missileEarlyShip] = 0.10,
+        };
+
+        StubTickPhaseContext collCtx = new(
+            TickPhase.CollisionResolution,
+            1,
+            Arena,
+            [],
+            [],
+            [trajEarlyMeteor, trajEarlyShip],
+            scheduledMissileImpacts: scheduledImpacts);
+        plugin.TickPhaseHook.OnTickPhase(collCtx);
+
+        Assert.Contains(missileEarlyMeteor, collCtx.DeactivatedMissiles);
+        Assert.DoesNotContain(missileEarlyShip, collCtx.DeactivatedMissiles);
+    }
+
     private static ShipClass CreateShipClass(int shield, int hull, double hitboxRadius)
     {
         ShipClass shipClass = ShipClass.Create(
@@ -1375,6 +1436,7 @@ public sealed class MeteoriteClusterTests
     {
         private readonly List<IDomainEvent> _recordedEvents = [];
         private readonly List<MissileId> _deactivatedMissiles = [];
+        private readonly IReadOnlyDictionary<MissileId, double>? _scheduledMissileImpacts;
         private readonly bool _failDeactivateMissile;
         private readonly bool _failQueueShipDamage;
 
@@ -1386,7 +1448,8 @@ public sealed class MeteoriteClusterTests
             IReadOnlyList<ShipTickTrajectory> shipTrajectories,
             IReadOnlyList<MissileTickTrajectory> missileTrajectories,
             bool failDeactivateMissile = false,
-            bool failQueueShipDamage = false)
+            bool failQueueShipDamage = false,
+            IReadOnlyDictionary<MissileId, double>? scheduledMissileImpacts = null)
         {
             SessionId = SessionId.New();
             TickNumber = tickNumber;
@@ -1400,6 +1463,7 @@ public sealed class MeteoriteClusterTests
             MissileTrajectories = missileTrajectories;
             _failDeactivateMissile = failDeactivateMissile;
             _failQueueShipDamage = failQueueShipDamage;
+            _scheduledMissileImpacts = scheduledMissileImpacts;
         }
 
         public SessionId SessionId { get; }
@@ -1425,6 +1489,18 @@ public sealed class MeteoriteClusterTests
         public List<IDomainEvent> RecordedEvents => _recordedEvents;
 
         public List<MissileId> DeactivatedMissiles => _deactivatedMissiles;
+
+        public bool TryGetScheduledMissileImpactTime(MissileId missileId, out double timeOfImpact)
+        {
+            if (_scheduledMissileImpacts is not null
+                && _scheduledMissileImpacts.TryGetValue(missileId, out timeOfImpact))
+            {
+                return true;
+            }
+
+            timeOfImpact = default;
+            return false;
+        }
 
         public DomainResult QueueShipDamage(ShipId shipId, int rawDamage)
         {

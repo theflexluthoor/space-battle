@@ -703,14 +703,19 @@ public sealed class EndToEndIntegrationTests
                 string prettyJson = snapDoc.RootElement.GetProperty("prettyJson").GetString()!;
                 using JsonDocument parsedSnapshot = JsonDocument.Parse(prettyJson);
                 Assert.Equal(JsonValueKind.Object, parsedSnapshot.RootElement.ValueKind);
+                // Live human commands went through BattleEndpointGateway and are self-contained inside ExecutedCommands!
+                Assert.True(
+                    parsedSnapshot.RootElement.GetProperty("Games")[0].GetProperty("ExecutedCommands").GetArrayLength() >= 4,
+                    "Human commands must be recorded in ServerExecutionSnapshot.ExecutedCommands for cross-process restore.");
             }
 
-            // Confirm restored server continues stepping smoothly
+            // Confirm restored server continues stepping smoothly and exposes live EndpointMetrics
             _ = await PostJsonAsync(http, "/api/control?op=step", cts.Token);
             using (JsonDocument afterStepDoc = await GetJsonAsync(http, "/api/state", cts.Token))
             {
                 Assert.Equal(2, afterStepDoc.RootElement.GetProperty("serverInstance").GetInt32());
                 Assert.Equal(restoredTick + 1, afterStepDoc.RootElement.GetProperty("tick").GetInt32());
+                Assert.True(afterStepDoc.RootElement.GetProperty("endpointMetrics").GetProperty("accepted").GetInt32() > 0);
             }
 
             // Reference Scenario 4 deterministic restore demo
@@ -789,6 +794,47 @@ public sealed class EndToEndIntegrationTests
                 JsonElement state = resetDoc.RootElement.GetProperty("state");
                 Assert.Equal("Open", state.GetProperty("status").GetString());
                 Assert.Equal(0, state.GetProperty("leaderboard").GetArrayLength());
+            }
+
+            // 6. Verify unified Flow 5.3: active arena player ("ТЫ") cannot be deactivated immediately during a running battle!
+            PlayerId humanId = root.CreateNamedPlayerId("ТЫ");
+            PlayerId enemyId = root.CreateNamedPlayerId("Ас-ИИ");
+            await root.EventBus.PublishAsync(
+                Contracts.Events.BattleSessionCompletedEvent.CreateVictory(
+                    SessionId.New(),
+                    root.SeasonId,
+                    humanId,
+                    enemyId,
+                    humanId,
+                    isRated: true,
+                    totalTicks: 20,
+                    root.TimeProvider.GetUtcNow()),
+                cts.Token);
+
+            // Wrong SeasonId event must be skipped cleanly without corrupting current season!
+            int reportsBeforeWrongSeason = root.TournamentConsumer.Reports.Count;
+            await root.EventBus.PublishAsync(
+                Contracts.Events.BattleSessionCompletedEvent.CreateVictory(
+                    SessionId.New(),
+                    SeasonId.Create("stale-season-1999"),
+                    humanId,
+                    enemyId,
+                    enemyId,
+                    isRated: true,
+                    totalTicks: 20,
+                    root.TimeProvider.GetUtcNow()),
+                cts.Token);
+            Assert.Equal(reportsBeforeWrongSeason, root.TournamentConsumer.Reports.Count);
+            Assert.True(root.TournamentConsumer.SkippedWrongSeasonCount >= 1);
+
+            // Request deactivation of "ТЫ" while live Arena battle is Running -> MUST defer as DeactivationRequested!
+            using (JsonDocument activeDeactDoc = await PostJsonAsync(
+                http,
+                $"/api/tournament/deactivate?playerId={Uri.EscapeDataString(humanId.Value.ToString("D"))}",
+                cts.Token))
+            {
+                Assert.True(activeDeactDoc.RootElement.GetProperty("ok").GetBoolean());
+                Assert.Equal("DeactivationRequested", activeDeactDoc.RootElement.GetProperty("status").GetString());
             }
         }
         finally

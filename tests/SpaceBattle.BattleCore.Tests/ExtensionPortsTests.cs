@@ -221,6 +221,12 @@ public sealed class ExtensionPortsTests
 
         public IReadOnlyList<MissileTickTrajectory> MissileTrajectories => Array.Empty<MissileTickTrajectory>();
 
+        public bool TryGetScheduledMissileImpactTime(MissileId missileId, out double timeOfImpact)
+        {
+            timeOfImpact = default;
+            return false;
+        }
+
         public DomainResult QueueShipDamage(ShipId shipId, int rawDamage) => DomainResult.Success();
 
         public DomainResult DeactivateMissile(MissileId missileId, MissileDeactivationReason reason) => DomainResult.Success();

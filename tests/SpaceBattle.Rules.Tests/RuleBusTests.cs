@@ -522,6 +522,12 @@ public sealed class RuleBusTests
 
         public IReadOnlyList<MissileTickTrajectory> MissileTrajectories { get; } = [];
 
+        public bool TryGetScheduledMissileImpactTime(MissileId missileId, out double timeOfImpact)
+        {
+            timeOfImpact = default;
+            return false;
+        }
+
         public DomainResult QueueShipDamage(ShipId shipId, int rawDamage)
         {
             return DomainResult.Success();

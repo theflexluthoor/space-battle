@@ -634,6 +634,81 @@ public sealed class WorkerAndMigrationTests
         await worker3.SoftStopAsync().WaitAsync(TimeSpan.FromSeconds(5));
     }
 
+    [Fact]
+    public async Task Worker_FaultIsolationMoveToEvacuationProxyTtlAndServerUnregister_ShouldAllWorkCleanly()
+    {
+        FixedTimeProvider clock = new(BaseUtc);
+        WorkerOptions options = WorkerOptions.Create(
+            inputQueueCapacity: 32,
+            maxInputBatchSize: 8,
+            maxMessagesPerGameQuantum: 4,
+            maxForwardingHops: 6,
+            idleWaitTimeout: TimeSpan.FromMilliseconds(2),
+            orphanIdleTimeout: TimeSpan.FromSeconds(30)).Value;
+
+        using BattleExecutionServer server = new(clock, options, initialWorkerCount: 2);
+        BattleWorker worker1 = server.GetWorker("worker-1");
+        BattleWorker worker2 = server.GetWorker("worker-2");
+
+        // 1. Fault isolation: a throwing task must fault its own completion without crashing the worker thread!
+        Task faultedControl = worker1.EnqueueControlTask(static _ => throw new InvalidOperationException("Synthetic boom"));
+        await Assert.ThrowsAsync<OperationCanceledException>(() => faultedControl.WaitAsync(TimeSpan.FromSeconds(5)));
+        Assert.Equal(1L, worker1.FaultedTaskCount);
+        Assert.Equal(WorkerStateKind.Running, worker1.StateKind);
+        await worker1.EnqueueControlTask(static _ => { }).WaitAsync(TimeSpan.FromSeconds(5));
+
+        // 2. MoveTo must evacuate existing games to target worker so subsequent StepTick succeeds (no SessionNotFound!).
+        SessionId sessionId = SessionId.New();
+        (BattleSession session, Dictionary<FleetId, QueuedBotCommandSource> sources) =
+            ExecutionPrimitivesAndSchedulerTests.CreateTestSession(sessionId, maxTicks: 10);
+        GameActor actor = new(session, sources, BaseUtc);
+        BattleSessionExecutionProxy proxy = await server.RegisterGameAsync(actor, preferredWorkerId: "worker-1");
+
+        await worker1.TransitionToMoveToAsync(worker2).WaitAsync(TimeSpan.FromSeconds(5));
+        await worker1.EnqueueControlTask(static _ => { }).WaitAsync(TimeSpan.FromSeconds(5));
+        await worker2.EnqueueControlTask(static _ => { }).WaitAsync(TimeSpan.FromSeconds(5));
+
+        DomainResult<TickExecutionReport> stepAfterMoveTo = await proxy.StepTickAsync();
+        Assert.True(stepAfterMoveTo.IsSuccess);
+        Assert.Equal("worker-2", proxy.CurrentWorkerId);
+        Assert.Equal(1, worker1.ActiveMigrationProxyCount);
+
+        // 3. Endpoint message queued via TrySubmitUserMessage is drained deterministically on StepTickAsync!
+        FleetId fleet1 = session.CaptureRadarSnapshot().Fleets[0].FleetId;
+        ShipId ship1 = session.CaptureRadarSnapshot().Fleets[0].Ships[0].Id;
+        Assert.True(server.TrySubmitUserMessage(
+            sessionId,
+            new SubmitFleetCommandMessage(fleet1, MoveShipCommand.Create(ship1).Value)).IsSuccess);
+        DomainResult<TickExecutionReport> tickWithEndpointCmd = await proxy.StepTickAsync();
+        Assert.True(tickWithEndpointCmd.IsSuccess);
+
+        // 4. TTL sweep cleans up expired migration proxies once worker1 returns to Running and clock advances.
+        await worker1.TransitionToRunningAsync().WaitAsync(TimeSpan.FromSeconds(5));
+        await worker1.EnqueueControlTask(static _ => { }).WaitAsync(TimeSpan.FromSeconds(5));
+        // Before expiry: proxy stays installed.
+        Assert.Equal(1, worker1.ActiveMigrationProxyCount);
+
+        clock.Advance(TimeSpan.FromSeconds(31));
+        await SpinWaitUntilAsync(() => worker1.ActiveMigrationProxyCount == 0, TimeSpan.FromSeconds(5));
+        Assert.Equal(0, worker1.ActiveMigrationProxyCount);
+
+        // 5. TryUnregisterSession frees server tracking cleanly (and returns false on second call).
+        Assert.True(server.TryUnregisterSession(sessionId));
+        Assert.False(server.TryUnregisterSession(sessionId));
+
+        // 6. WorkerScheduler deduplicates rapid re-enqueue of active game (W1 -> W2 -> W1).
+        WorkerScheduler dedupScheduler = new(maxMessagesPerQuantum: 2, orphanIdleTimeout: TimeSpan.FromMinutes(5));
+        (BattleSession dSession, Dictionary<FleetId, QueuedBotCommandSource> dSources) =
+            ExecutionPrimitivesAndSchedulerTests.CreateTestSession(SessionId.New(), maxTicks: 10);
+        GameActor dActor = new(dSession, dSources, BaseUtc);
+        Assert.True(dActor.MessageWriter.TryEnqueue(new AdvanceTickMessage(1)));
+        dedupScheduler.RegisterGame(dActor);
+        Assert.True(dedupScheduler.TryRemoveGame(dActor.SessionId, out _));
+        dedupScheduler.RegisterGame(dActor);
+        Assert.True(dedupScheduler.RunOneQuantum(BaseUtc));
+        Assert.False(dedupScheduler.RunOneQuantum(BaseUtc));
+    }
+
     private static async Task SpinWaitUntilAsync(Func<bool> predicate, TimeSpan timeout)
     {
         DateTime deadline = DateTime.UtcNow.Add(timeout);

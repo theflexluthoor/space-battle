@@ -727,6 +727,7 @@ public sealed class BattleSessionTests
 
         int envMovementMissiles = -1;
         int collisionResolutionMissiles = -1;
+        bool scheduledImpactExposed = false;
 
         RecordingRulePipeline pipeline = new(onPhase: ctx =>
         {
@@ -737,6 +738,12 @@ public sealed class BattleSessionTests
             else if (ctx.Phase == TickPhase.CollisionResolution)
             {
                 collisionResolutionMissiles = ctx.MissileTrajectories.Count;
+                if (ctx.MissileTrajectories.Count == 1)
+                {
+                    scheduledImpactExposed = ctx.TryGetScheduledMissileImpactTime(
+                        ctx.MissileTrajectories[0].MissileId,
+                        out double toi) && toi >= 0.0 && toi <= 1.0;
+                }
             }
         });
 
@@ -749,10 +756,12 @@ public sealed class BattleSessionTests
             clock,
             new BattleSessionPolicies { RulePipeline = pipeline });
 
-        _ = session.StepTick().Value;
+        TickExecutionReport tick = session.StepTick().Value;
 
         Assert.Equal(1, envMovementMissiles);
-        Assert.Equal(0, collisionResolutionMissiles);
+        Assert.Equal(1, collisionResolutionMissiles);
+        Assert.True(scheduledImpactExposed);
+        Assert.Contains(tick.TickEvents, static e => e is DirectHitRecordedEvent);
     }
 
     [Fact]
@@ -1052,6 +1061,87 @@ public sealed class BattleSessionTests
         Assert.Throws<ArgumentException>(() => new BattleSessionFinishedEvent(eventId, offsetTime, default, 0, finishedOutcome));
         Assert.Throws<ArgumentOutOfRangeException>(() => new BattleSessionFinishedEvent(eventId, offsetTime, config.SessionId, -1, finishedOutcome));
         Assert.Throws<ArgumentNullException>(() => new BattleSessionFinishedEvent(eventId, offsetTime, config.SessionId, 0, null!));
+    }
+
+    [Fact]
+    public void StepTick_ShouldIsolateBotAndCommandExceptionsAndRespectPluginMissileInterceptionBeforeShipImpact()
+    {
+        FixedTimeProvider clock = new(BaseTimestamp);
+        ShipClass corvette = CreateShipClass(maxHull: 100, maxShield: 50, speed: 5.0, hitboxRadius: 2.0);
+        WeaponCatalog weapons = CreateWeaponCatalog(clock);
+
+        FleetId f1 = FleetId.New();
+        FleetId f2 = FleetId.New();
+        PlayerId p1 = PlayerId.New();
+        PlayerId p2 = PlayerId.New();
+        ShipId s1 = ShipId.New();
+        ShipId s2 = ShipId.New();
+
+        // 1. Rogue bot throwing in GetCommands + Rogue command throwing in Execute must be caught and recorded cleanly.
+        BattleSession faultSession = BattleSession.Create(
+            CreateConfig(maxTicks: 5),
+            new BattleFleetParticipant(
+                BuildSingleShipFleet(f1, p1, s1, corvette, Vector2D.Create(10.0, 50.0).Value, DiscreteAngle.Create(0).Value),
+                new DelegateBotCommandSource(_ => throw new InvalidOperationException("Bot crashed!"))),
+            new BattleFleetParticipant(
+                BuildSingleShipFleet(f2, p2, s2, corvette, Vector2D.Create(90.0, 50.0).Value, DiscreteAngle.Create(4).Value),
+                new DelegateBotCommandSource(_ => [new ThrowingBattleCommand(s2)])),
+            weapons,
+            clock);
+
+        DomainResult<TickExecutionReport> faultTick = faultSession.StepTick();
+        Assert.True(faultTick.IsSuccess);
+        Assert.Contains(faultTick.Value.TickEvents, e => e is BattleCommandRejectedEvent r && r.ErrorCode == "BattleSession.BotException");
+        Assert.Contains(faultTick.Value.TickEvents, e => e is BattleCommandRejectedEvent r && r.ErrorCode == "BattleSession.CommandException");
+
+        // 2. Global chronological CCD: plugin inspects TryGetScheduledMissileImpactTime and intercepts missile before ship hit -> 0 damage!
+        bool sawScheduledImpact = false;
+        bool sawMissingImpact = false;
+        RecordingRulePipeline interceptingPipeline = new(
+            onPhase: ctx =>
+            {
+                if (ctx.Phase == TickPhase.TickStart)
+                {
+                    sawMissingImpact = !ctx.TryGetScheduledMissileImpactTime(MissileId.New(), out _);
+                }
+                else if (ctx.Phase == TickPhase.CollisionResolution && ctx.MissileTrajectories.Count > 0)
+                {
+                    MissileId missileId = ctx.MissileTrajectories[0].MissileId;
+                    sawScheduledImpact = ctx.TryGetScheduledMissileImpactTime(missileId, out double toi) && toi >= 0.0 && toi <= 1.0;
+                    Assert.True(ctx.DeactivateMissile(missileId, MissileDeactivationReason.HitTarget).IsSuccess);
+                }
+            });
+
+        BattleSession interceptSession = BattleSession.Create(
+            CreateConfig(maxTicks: 5),
+            new BattleFleetParticipant(
+                BuildSingleShipFleet(f1, p1, s1, corvette, Vector2D.Create(10.0, 50.0).Value, DiscreteAngle.Create(0).Value),
+                new DelegateBotCommandSource(_ => [LaunchMissileCommand.Create(s1, LaserWeaponId).Value])),
+            new BattleFleetParticipant(
+                BuildSingleShipFleet(f2, p2, s2, corvette, Vector2D.Create(30.0, 50.0).Value, DiscreteAngle.Create(4).Value),
+                new DelegateBotCommandSource(_ => [])),
+            weapons,
+            clock,
+            new BattleSessionPolicies { RulePipeline = interceptingPipeline });
+
+        DomainResult<TickExecutionReport> interceptTick = interceptSession.StepTick();
+        Assert.True(interceptTick.IsSuccess);
+        Assert.True(sawMissingImpact);
+        Assert.True(sawScheduledImpact);
+        Assert.DoesNotContain(interceptTick.Value.TickEvents, static e => e is DirectHitRecordedEvent);
+        Assert.Equal(50, interceptTick.Value.RadarSnapshot.Fleets.First(f => f.FleetId == f2).Ships[0].Shield.Current);
+    }
+
+    private sealed class ThrowingBattleCommand(ShipId shipId) : IBattleCommand
+    {
+        public ShipId ShipId { get; } = shipId;
+
+        public string CommandType => "FaultyCommand";
+
+        public DomainResult Execute(IBattleCommandContext context)
+        {
+            throw new InvalidOperationException("Command exploded!");
+        }
     }
 
     private static BattleSessionConfig CreateConfig(int maxTicks = 20, int seed = 42)

@@ -76,6 +76,11 @@ public static class WorkerStates
 
         public IWorkerState? ProcessIteration(BattleWorker worker)
         {
+            if (worker.Scheduler.TotalGameCount > 0)
+            {
+                worker.EvacuateAllGames(_targetWorker);
+            }
+
             bool flushedAny = worker.FlushOutboundRelays();
 
             _ = worker.DequeueAndRedirectBatch(_targetWorker, allowIdleWait: !worker.HasOutboundRelays);

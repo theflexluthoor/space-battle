@@ -274,7 +274,7 @@ public sealed class BattleSession
         Dictionary<ShipId, Vector2D> shipStartPositions = CaptureAliveShipStartPositions();
 
         // Phase 2: Query bots in canonical FleetId order before any Phase 3 state mutations (HS-6).
-        (FleetAggregate Fleet, IBattleCommand[] Commands)[] fleetCommands = CollectCanonicalBotCommands();
+        (FleetAggregate Fleet, IBattleCommand[] Commands)[] fleetCommands = CollectCanonicalBotCommands(tickTimestamp, tickEvents);
 
         // Phase 3: Execute ship commands polymorphically via IRuleExecutionPipeline.
         ExecuteFleetCommands(fleetCommands, tickTimestamp, tickEvents);
@@ -294,16 +294,11 @@ public sealed class BattleSession
             missileTrajectories,
             pendingDamageByShip));
 
-        // Phase 5: Unified CCD collision detection, plugin collision hooks, OOB cleanup, and simultaneous damage batch (HS-6, HS-7).
-        ResolveMissileShipCollisions(
+        // Phase 5: Unified global chronological CCD across BattleCore missiles/ships and plugin hazards (HS-6, HS-7).
+        List<ScheduledMissileShipHit> scheduledHits = DetectMissileShipCollisions(
             shipStartPositions,
             missileStartPositions,
-            tickTimestamp,
-            tickEvents,
-            pendingDamageByShip);
-
-        ReadOnlyCollection<MissileTickTrajectory> remainingMissileTrajectories =
-            Array.AsReadOnly(BuildActiveMissileTrajectories(missileStartPositions));
+            out Dictionary<MissileId, double> scheduledMissileImpactTimes);
 
         _rulePipeline.OnTickPhase(new TickPhaseContext(
             this,
@@ -311,8 +306,15 @@ public sealed class BattleSession
             tickTimestamp,
             tickEvents,
             shipTrajectories,
-            remainingMissileTrajectories,
-            pendingDamageByShip));
+            missileTrajectories,
+            pendingDamageByShip,
+            scheduledMissileImpactTimes));
+
+        CommitSurvivingMissileShipHits(
+            scheduledHits,
+            tickTimestamp,
+            tickEvents,
+            pendingDamageByShip);
 
         DeactivateOutOfBoundsMissiles(tickEvents);
         PruneInactiveMissiles();
@@ -484,7 +486,9 @@ public sealed class BattleSession
         return positions;
     }
 
-    private (FleetAggregate Fleet, IBattleCommand[] Commands)[] CollectCanonicalBotCommands()
+    private (FleetAggregate Fleet, IBattleCommand[] Commands)[] CollectCanonicalBotCommands(
+        DateTimeOffset tickTimestamp,
+        List<IDomainEvent> tickEvents)
     {
         (FleetAggregate Fleet, IBattleCommand[] Commands)[] collected =
             new (FleetAggregate, IBattleCommand[])[_fleets.Length];
@@ -507,7 +511,26 @@ public sealed class BattleSession
                 visibility.VisibleEnemyShips,
                 visibility.VisibleMissiles);
 
-            IReadOnlyList<IBattleCommand>? rawCommands = _botSourcesByFleet[fleet.Id].GetCommands(decisionContext);
+            IReadOnlyList<IBattleCommand>? rawCommands;
+            try
+            {
+                rawCommands = _botSourcesByFleet[fleet.Id].GetCommands(decisionContext);
+            }
+            catch (Exception ex)
+            {
+                rawCommands = null;
+                tickEvents.Add(new BattleCommandRejectedEvent(
+                    Guid.NewGuid(),
+                    tickTimestamp,
+                    Config.SessionId,
+                    CurrentTick,
+                    fleet.Id,
+                    fleet.Ships[0].Id,
+                    "BotDecision",
+                    "BattleSession.BotException",
+                    $"Bot for fleet '{fleet.Id}' threw {ex.GetType().Name}: {ex.Message}"));
+            }
+
             IBattleCommand[] orderedCommands = rawCommands is null
                 ? []
                 : rawCommands
@@ -550,7 +573,23 @@ public sealed class BattleSession
                     continue;
                 }
 
-                _ = command.Execute(commandContext);
+                try
+                {
+                    _ = command.Execute(commandContext);
+                }
+                catch (Exception ex)
+                {
+                    tickEvents.Add(new BattleCommandRejectedEvent(
+                        Guid.NewGuid(),
+                        tickTimestamp,
+                        Config.SessionId,
+                        CurrentTick,
+                        fleet.Id,
+                        command.ShipId,
+                        command.CommandType,
+                        "BattleSession.CommandException",
+                        $"Command '{command.CommandType}' threw {ex.GetType().Name}: {ex.Message}"));
+                }
             }
         }
     }
@@ -619,13 +658,14 @@ public sealed class BattleSession
         return [.. trajectories];
     }
 
-    private void ResolveMissileShipCollisions(
+    private List<ScheduledMissileShipHit> DetectMissileShipCollisions(
         Dictionary<ShipId, Vector2D> shipStartPositions,
         Dictionary<MissileId, Vector2D> missileStartPositions,
-        DateTimeOffset tickTimestamp,
-        List<IDomainEvent> tickEvents,
-        Dictionary<ShipId, int> pendingDamageByShip)
+        out Dictionary<MissileId, double> scheduledMissileImpactTimes)
     {
+        List<ScheduledMissileShipHit> scheduledHits = [];
+        scheduledMissileImpactTimes = [];
+
         for (int m = 0; m < _activeMissiles.Count; m++)
         {
             MissileEntity missile = _activeMissiles[m];
@@ -674,31 +714,57 @@ public sealed class BattleSession
 
             if (bestTarget is not null)
             {
-                _ = missile.Deactivate(MissileDeactivationReason.HitTarget);
-                DrainEvents(missile.DomainEvents, missile.ClearDomainEvents, tickEvents);
-
-                tickEvents.Add(new CollisionDetectedEvent(
-                    Guid.NewGuid(),
-                    tickTimestamp,
-                    CurrentTick,
-                    bestHit.TimeOfImpact,
-                    bestHit.ContactPoint));
-
-                tickEvents.Add(new DirectHitRecordedEvent(
-                    Guid.NewGuid(),
-                    tickTimestamp,
-                    CurrentTick,
-                    missile.Id,
-                    bestTarget.Id,
-                    bestTarget.FleetId,
-                    bestHit.TimeOfImpact,
-                    bestHit.ContactPoint,
-                    missile.WeaponType.Damage));
-
-                AddPendingDamage(pendingDamageByShip, bestTarget.Id, missile.WeaponType.Damage);
+                scheduledHits.Add(new ScheduledMissileShipHit(missile, bestTarget, bestHit));
+                scheduledMissileImpactTimes[missile.Id] = bestHit.TimeOfImpact;
             }
         }
+
+        return scheduledHits;
     }
+
+    private void CommitSurvivingMissileShipHits(
+        List<ScheduledMissileShipHit> scheduledHits,
+        DateTimeOffset tickTimestamp,
+        List<IDomainEvent> tickEvents,
+        Dictionary<ShipId, int> pendingDamageByShip)
+    {
+        for (int i = 0; i < scheduledHits.Count; i++)
+        {
+            ScheduledMissileShipHit scheduled = scheduledHits[i];
+            if (!scheduled.Missile.IsActive)
+            {
+                continue;
+            }
+
+            _ = scheduled.Missile.Deactivate(MissileDeactivationReason.HitTarget);
+            DrainEvents(scheduled.Missile.DomainEvents, scheduled.Missile.ClearDomainEvents, tickEvents);
+
+            tickEvents.Add(new CollisionDetectedEvent(
+                Guid.NewGuid(),
+                tickTimestamp,
+                CurrentTick,
+                scheduled.Hit.TimeOfImpact,
+                scheduled.Hit.ContactPoint));
+
+            tickEvents.Add(new DirectHitRecordedEvent(
+                Guid.NewGuid(),
+                tickTimestamp,
+                CurrentTick,
+                scheduled.Missile.Id,
+                scheduled.TargetShip.Id,
+                scheduled.TargetShip.FleetId,
+                scheduled.Hit.TimeOfImpact,
+                scheduled.Hit.ContactPoint,
+                scheduled.Missile.WeaponType.Damage));
+
+            AddPendingDamage(pendingDamageByShip, scheduled.TargetShip.Id, scheduled.Missile.WeaponType.Damage);
+        }
+    }
+
+    private readonly record struct ScheduledMissileShipHit(
+        MissileEntity Missile,
+        SpaceShip TargetShip,
+        CollisionResult Hit);
 
     private void DeactivateOutOfBoundsMissiles(List<IDomainEvent> tickEvents)
     {
@@ -1032,6 +1098,7 @@ public sealed class BattleSession
         private readonly BattleSession _session;
         private readonly List<IDomainEvent> _tickEvents;
         private readonly Dictionary<ShipId, int> _pendingDamageByShip;
+        private readonly Dictionary<MissileId, double>? _scheduledMissileImpactTimes;
 
         public TickPhaseContext(
             BattleSession session,
@@ -1040,7 +1107,8 @@ public sealed class BattleSession
             List<IDomainEvent> tickEvents,
             IReadOnlyList<ShipTickTrajectory> shipTrajectories,
             IReadOnlyList<MissileTickTrajectory> missileTrajectories,
-            Dictionary<ShipId, int> pendingDamageByShip)
+            Dictionary<ShipId, int> pendingDamageByShip,
+            Dictionary<MissileId, double>? scheduledMissileImpactTimes = null)
         {
             _session = session;
             Phase = phase;
@@ -1049,6 +1117,7 @@ public sealed class BattleSession
             ShipTrajectories = shipTrajectories;
             MissileTrajectories = missileTrajectories;
             _pendingDamageByShip = pendingDamageByShip;
+            _scheduledMissileImpactTimes = scheduledMissileImpactTimes;
         }
 
         public SessionId SessionId => _session.Config.SessionId;
@@ -1070,6 +1139,18 @@ public sealed class BattleSession
         public IReadOnlyList<ShipTickTrajectory> ShipTrajectories { get; }
 
         public IReadOnlyList<MissileTickTrajectory> MissileTrajectories { get; }
+
+        public bool TryGetScheduledMissileImpactTime(MissileId missileId, out double timeOfImpact)
+        {
+            if (_scheduledMissileImpactTimes is not null
+                && _scheduledMissileImpactTimes.TryGetValue(missileId, out timeOfImpact))
+            {
+                return true;
+            }
+
+            timeOfImpact = default;
+            return false;
+        }
 
         public DomainResult QueueShipDamage(ShipId shipId, int rawDamage)
         {

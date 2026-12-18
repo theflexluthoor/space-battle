@@ -232,6 +232,16 @@ public sealed class BattleExecutionServer : IDisposable
         return false;
     }
 
+    public bool TryUnregisterSession(SessionId sessionId)
+    {
+        using (_topologyLock.EnterScope())
+        {
+            bool removedSession = _sessions.TryRemove(sessionId, out _);
+            bool removedReservation = _reservedSessions.Remove(sessionId);
+            return removedSession || removedReservation;
+        }
+    }
+
     public DomainResult TrySubmitUserMessage(SessionId sessionId, GameActorMessage message)
     {
         if (sessionId.IsEmpty)

@@ -1,0 +1,655 @@
+using System.Globalization;
+using System.Net;
+using System.Net.Http;
+using System.Text.Json;
+
+using SpaceBattle.App.Bots;
+using SpaceBattle.App.Composition;
+using SpaceBattle.App.Demo;
+using SpaceBattle.App.Endpoint;
+using SpaceBattle.App.Presentation;
+using SpaceBattle.BattleCore.Commands;
+using SpaceBattle.BattleCore.Execution;
+using SpaceBattle.BattleCore.Session;
+using SpaceBattle.Contracts.Identifiers;
+using SpaceBattle.Contracts.Results;
+using SpaceBattle.Rules.Scoping;
+using SpaceBattle.Tournament.Leaderboard;
+using SpaceBattle.Tournament.Profiles;
+
+namespace SpaceBattle.Architecture.Tests;
+
+public sealed class EndToEndIntegrationTests
+{
+    [Fact]
+    public void CompositionRoot_ShouldResolveScopedDependenciesDeterministicallyAndHideRoutingAndRestorerBehindIoC()
+    {
+        ManualTimeProvider clock = new(new DateTimeOffset(2026, 12, 17, 12, 0, 0, TimeSpan.Zero));
+        using SpaceBattleCompositionRoot root1 = new(clock, SeasonId.Create("2026-S1"));
+        using SpaceBattleCompositionRoot root2 = new(clock, SeasonId.Create("2026-S1"));
+
+        // Deterministic cross-instance PlayerId derivation (SHA-256 based, never process-randomized)
+        Assert.Equal(root1.CreateNamedPlayerId("ace-vega"), root2.CreateNamedPlayerId("ace-vega"));
+
+        SessionId sessionId = SessionId.New();
+        DictionaryRuleScope sessionScope = root1.CreateSessionScope(sessionId);
+        sessionScope.Register("Session.Tag", _ => "custom-tag");
+
+        IRuleScope previous = root1.Container.SetCurrentScope(sessionScope);
+        try
+        {
+            DomainResult<string> tag = root1.Container.Resolve<string>("Session.Tag");
+            Assert.True(tag.IsSuccess);
+            Assert.Equal("custom-tag", tag.Value);
+
+            DomainResult<ISessionQueueWriterResolver> router =
+                root1.Container.Resolve<ISessionQueueWriterResolver>(BattleEndpointGateway.QueueResolverIoCKey);
+            Assert.True(router.IsSuccess);
+            Assert.Same(root1.SessionRouter, router.Value);
+
+            DomainResult<ISeasonLeaderboard> leaderboard =
+                root1.Container.Resolve<ISeasonLeaderboard>(SpaceBattleCompositionRoot.LeaderboardIoCKey);
+            Assert.True(leaderboard.IsSuccess);
+            Assert.Same(root1.Leaderboard, leaderboard.Value);
+
+            Func<GameExecutionSnapshot, RestoredBattleSessionRegistration> restorer = root1.ResolveSnapshotRestorer();
+            Assert.NotNull(restorer);
+        }
+        finally
+        {
+            _ = root1.Container.SetCurrentScope(previous);
+        }
+    }
+
+    [Fact]
+    public async Task EndpointGateway_ShouldEnforceO1RoutingRateLimitingCleanupActiveTrackingAndGracefulShutdown()
+    {
+        ManualTimeProvider clock = new(new DateTimeOffset(2026, 12, 17, 12, 0, 0, TimeSpan.Zero));
+        using SpaceBattleCompositionRoot root = new(clock, endpointRateLimitPerSecond: 3);
+        using BattleExecutionServer server = new(clock, initialWorkerCount: 2);
+        BattleEndpointGateway endpoint = root.CreateEndpointGateway(server);
+
+        SessionId sessionId = SessionId.New();
+        AssembledBattleSetup setup = root.CreateStandardDuelSetup(
+            sessionId,
+            seed: 101,
+            maxTicks: 20,
+            withRulePlugins: true);
+
+        using (RoutedSessionHandle handle = await root.RegisterRoutedGameAsync(server, setup, preferredWorkerId: "worker-1"))
+        {
+            // ActiveBattleChecker and SessionRouter are live while routed session is active
+            Assert.True(root.ActiveBattleChecker.HasActiveBattle(setup.FirstPlayerId));
+            Assert.True(root.ActiveBattleChecker.HasActiveBattle(setup.SecondPlayerId));
+            Assert.Equal(1, root.SessionRouter.RouteCount);
+
+            // Unrouted session rejected cleanly with SessionRouteNotFound (not masked IoC error)
+            DomainResult unknown = endpoint.SubmitUserMessage("client-probe", SessionId.New(), new AdvanceTickMessage());
+            Assert.True(unknown.IsFailure);
+            Assert.Equal("Endpoint.SessionRouteNotFound", unknown.Error.Code);
+
+            // Rate limiting: 3 accepted, 4th rejected in same 1-second window
+            for (int i = 0; i < 3; i++)
+            {
+                DomainResult ok = endpoint.SubmitUserMessage("client-a", sessionId, new AdvanceTickMessage());
+                Assert.True(ok.IsSuccess);
+            }
+
+            DomainResult throttled = endpoint.SubmitUserMessage("client-a", sessionId, new AdvanceTickMessage());
+            Assert.True(throttled.IsFailure);
+            Assert.Equal("Endpoint.RateLimitExceeded", throttled.Error.Code);
+
+            // Advance clock past sliding window -> quota refills deterministically
+            clock.Advance(TimeSpan.FromSeconds(2));
+            DomainResult afterWindow = endpoint.SubmitUserMessage("client-a", sessionId, new AdvanceTickMessage());
+            Assert.True(afterWindow.IsSuccess);
+
+            // Wait for worker round-robin quantum to drain all 4 routed AdvanceTickMessages
+            SectorRadarSnapshot progressed = await handle.Proxy.GetSnapshotAsync();
+            for (int attempt = 0; attempt < 50 && progressed.TickNumber < 4; attempt++)
+            {
+                await Task.Delay(10);
+                progressed = await handle.Proxy.GetSnapshotAsync();
+            }
+
+            Assert.True(progressed.TickNumber >= 4);
+
+            // Control-plane graceful shutdown drops subsequent user messages while capturing JSON snapshot
+            ServerExecutionSnapshot snapshot = await endpoint.ExecuteGracefulShutdownAndSnapshotAsync();
+            Assert.False(endpoint.IsAcceptingUserMessages);
+            Assert.Single(snapshot.Games);
+
+            DomainResult rejectedAfterShutdown = endpoint.SubmitUserMessage("client-b", sessionId, new AdvanceTickMessage());
+            Assert.True(rejectedAfterShutdown.IsFailure);
+            Assert.Equal("Endpoint.ShuttingDown", rejectedAfterShutdown.Error.Code);
+        }
+
+        // Handle disposal cleans up route & marks battles ended
+        Assert.Equal(0, root.SessionRouter.RouteCount);
+        Assert.False(root.ActiveBattleChecker.HasActiveBattle(setup.FirstPlayerId));
+        Assert.False(root.ActiveBattleChecker.HasActiveBattle(setup.SecondPlayerId));
+
+        EndpointMetricsSnapshot metrics = endpoint.CaptureMetrics();
+        Assert.Equal(4, metrics.AcceptedUserMessages);
+        Assert.Equal(1, metrics.RejectedRateLimited);
+        Assert.Equal(1, metrics.RejectedShuttingDown);
+        Assert.Equal(1, metrics.RejectedUnrouted);
+        Assert.Equal(1, metrics.ControlCommandsProcessed);
+
+        // Missing IoC router registration returns RouterResolutionFailed (distinct from SessionRouteNotFound)
+        using ScopedRuleContainer emptyContainer = new(new DictionaryRuleScope("EmptyScope"));
+        using BattleExecutionServer secondServer = new(clock, initialWorkerCount: 1);
+        BattleEndpointGateway brokenGateway = new(
+            emptyContainer,
+            new SlidingWindowRateLimiter(10, TimeSpan.FromSeconds(1), clock),
+            new BattleExecutionServerShutdownAdapter(secondServer));
+        DomainResult brokenRes = brokenGateway.SubmitUserMessage("client-x", SessionId.New(), new AdvanceTickMessage());
+        Assert.True(brokenRes.IsFailure);
+        Assert.Equal("Endpoint.RouterResolutionFailed", brokenRes.Error.Code);
+    }
+
+    [Fact]
+    public async Task EndpointGateway_SyntheticMultiSessionLoadTest_ShouldRouteAndExecuteMessagesWithoutDeadlock()
+    {
+        ManualTimeProvider clock = new(new DateTimeOffset(2026, 12, 17, 13, 0, 0, TimeSpan.Zero));
+        using SpaceBattleCompositionRoot root = new(clock, endpointRateLimitPerSecond: 10_000);
+        using BattleExecutionServer server = new(clock, initialWorkerCount: 3);
+        BattleEndpointGateway endpoint = root.CreateEndpointGateway(server);
+
+        const int sessionCount = 6;
+        const int messagesPerSession = 200;
+        SessionId[] sessions = new SessionId[sessionCount];
+        AssembledBattleSetup[] setups = new AssembledBattleSetup[sessionCount];
+        RoutedSessionHandle[] handles = new RoutedSessionHandle[sessionCount];
+
+        try
+        {
+            for (int i = 0; i < sessionCount; i++)
+            {
+                sessions[i] = SessionId.New();
+                setups[i] = root.CreateStandardDuelSetup(sessions[i], seed: 200 + i, maxTicks: 300, withRulePlugins: false);
+                handles[i] = await root.RegisterRoutedGameAsync(server, setups[i]);
+            }
+
+            Task[] loadTasks = new Task[sessionCount];
+            for (int s = 0; s < sessionCount; s++)
+            {
+                int idx = s;
+                loadTasks[s] = Task.Run(() =>
+                {
+                    string clientKey = string.Create(CultureInfo.InvariantCulture, $"load-client-{idx}");
+                    MoveShipCommand cmd = MoveShipCommand.Create(setups[idx].FirstFlagshipId).Value;
+                    for (int m = 0; m < messagesPerSession; m++)
+                    {
+                        DomainResult res = endpoint.SubmitUserMessage(
+                            clientKey,
+                            sessions[idx],
+                            new SubmitFleetCommandMessage(setups[idx].FirstFleetId, cmd));
+                        Assert.True(res.IsSuccess);
+                    }
+
+                    DomainResult tickRes = endpoint.SubmitUserMessage(clientKey, sessions[idx], new AdvanceTickMessage());
+                    Assert.True(tickRes.IsSuccess);
+                });
+            }
+
+            await Task.WhenAll(loadTasks).WaitAsync(TimeSpan.FromSeconds(10));
+
+            // Verify workers actually processed routed messages across all sessions (wait for round-robin quanta)
+            for (int i = 0; i < sessionCount; i++)
+            {
+                SectorRadarSnapshot snap = await handles[i].Proxy.GetSnapshotAsync().WaitAsync(TimeSpan.FromSeconds(5));
+                for (int attempt = 0; attempt < 50 && snap.TickNumber < 1; attempt++)
+                {
+                    await Task.Delay(10);
+                    snap = await handles[i].Proxy.GetSnapshotAsync().WaitAsync(TimeSpan.FromSeconds(5));
+                }
+
+                Assert.True(snap.TickNumber >= 1);
+            }
+
+            EndpointMetricsSnapshot metrics = endpoint.CaptureMetrics();
+            Assert.Equal(sessionCount * (messagesPerSession + 1), metrics.AcceptedUserMessages);
+            Assert.Equal(0, metrics.RejectedRateLimited);
+        }
+        finally
+        {
+            for (int i = 0; i < handles.Length; i++)
+            {
+                handles[i]?.Dispose();
+            }
+        }
+    }
+
+    [Fact]
+    public async Task EndToEndDemoScenarios_ShouldVerifyMigrationOcpMiniTournamentAndFullJsonSnapshotReplay()
+    {
+        ManualTimeProvider clock = new(new DateTimeOffset(2026, 12, 17, 14, 0, 0, TimeSpan.Zero));
+        using SpaceBattleCompositionRoot root = new(clock, SeasonId.Create("2026-E2E"));
+        using StringWriter logSink = new();
+        TournamentDemoFacade facade = new(root, logSink);
+
+        // Scenario 1: Live 2D Bot vs Bot with proven live thread & worker migration
+        LiveBattleMigrationSummary migrationSummary = await facade.RunLiveBotBattleWithMigrationAsync(
+            interactive: false,
+            maxDemoTicks: 24);
+        Assert.Equal("worker-1", migrationSummary.InitialWorkerId);
+        Assert.Equal("worker-2", migrationSummary.FinalWorkerId);
+        Assert.NotEqual(migrationSummary.InitialThreadId, migrationSummary.FinalThreadId);
+        Assert.True(migrationSummary.FinalGeneration >= 1);
+        Assert.True(migrationSummary.FinalRadar.TickNumber >= 10);
+
+        // Scenario 2: OCP comparison (same seed pure BattleCore vs RuleBus plugins produces observable rule delta)
+        (SectorRadarSnapshot pureFinal, SectorRadarSnapshot pluginFinal, int ruleLogEntries) =
+            facade.RunOcpPluginsComparison();
+        Assert.True(ruleLogEntries > 0);
+        Assert.NotEqual(JsonSerializer.Serialize(pureFinal), JsonSerializer.Serialize(pluginFinal));
+
+        // Scenario 3: End-to-End mini-tournament via ExecutionServer -> EventBus -> Tournament
+        MiniTournamentSummary tournament = await facade.RunEndToEndMiniTournamentAsync();
+        Assert.Equal(6, tournament.MatchesExecuted);
+        Assert.Equal(1, tournament.DuplicateEventsSkipped);
+        Assert.Equal(4, tournament.Top100BeforeClosure.TotalPlayers);
+        Assert.Equal(PlayerProfileStatus.Deactivated, tournament.DeactivationReport.Status);
+        Assert.Equal(SeasonId.Create("2026-E2E"), tournament.FinalStandings.SeasonId);
+        Assert.Equal(4, tournament.FinalStandings.Standings.Length);
+        Assert.Equal(SeasonStatus.Closed, root.Leaderboard.Status);
+
+        // Scenario 4: Live JSON snapshot -> Graceful shutdown -> Restore -> Full SectorRadarSnapshot JSON bit-exact match
+        // Verified BOTH with full RuleBus plugins AND with pure BattleCore (withRulePlugins: false)
+        (SectorRadarSnapshot refWithRules, SectorRadarSnapshot restoredWithRules, int jsonLenWithRules) =
+            await facade.RunJsonSnapshotAndRestoreDemoAsync(withRulePlugins: true);
+        Assert.True(jsonLenWithRules > 100);
+        Assert.Equal(JsonSerializer.Serialize(refWithRules), JsonSerializer.Serialize(restoredWithRules));
+
+        (SectorRadarSnapshot refPure, SectorRadarSnapshot restoredPure, int jsonLenPure) =
+            await facade.RunJsonSnapshotAndRestoreDemoAsync(withRulePlugins: false);
+        Assert.True(jsonLenPure > 100);
+        Assert.Equal(JsonSerializer.Serialize(refPure), JsonSerializer.Serialize(restoredPure));
+
+        // Keyboard adapter LSP + RU/EN layout check
+        KeyboardBotCommandSource keyboard = new(SpaceBattleCompositionRoot.PlasmaTorpedoId);
+        Assert.True(keyboard.TryHandleKey(ConsoleKey.W));
+        Assert.True(keyboard.TryHandleKey(ConsoleKey.Spacebar));
+        Assert.True(keyboard.TryHandleKey(new ConsoleKeyInfo('ц', ConsoleKey.None, false, false, false)));
+        Assert.True(keyboard.TryHandleKey(new ConsoleKeyInfo('а', ConsoleKey.None, false, false, false)));
+        Assert.False(keyboard.TryHandleKey(ConsoleKey.Z));
+        Assert.False(keyboard.TryHandleKey(new ConsoleKeyInfo('я', ConsoleKey.None, false, false, false)));
+    }
+
+    [Fact]
+    public async Task WebCanvasBattleHost_ShouldStreamSseExecuteRealTimeMacroCommandsAndMigrateThreadLive()
+    {
+        using SpaceBattleCompositionRoot root = new();
+        using WebCanvasBattleHost host = new(root, port: 0);
+        await host.StartAsync();
+
+        try
+        {
+            using HttpClient http = new() { BaseAddress = host.BaseUri };
+
+            // 1. HTML5 Canvas page
+            HttpResponseMessage htmlResponse = await http.GetAsync(new Uri("/", UriKind.Relative));
+            Assert.Equal(HttpStatusCode.OK, htmlResponse.StatusCode);
+            string html = await htmlResponse.Content.ReadAsStringAsync();
+            Assert.Contains("<canvas", html, StringComparison.OrdinalIgnoreCase);
+
+            // 2. Initial state at tick 0 on worker-1 (all entity IDs must be strictly unique 32-char GUIDs)
+            string initialStateJson = await http.GetStringAsync(new Uri("/api/state", UriKind.Relative));
+            int tickBefore;
+            double xBefore;
+            double angleBefore;
+            string initialSessionId;
+            using (JsonDocument doc = JsonDocument.Parse(initialStateJson))
+            {
+                Assert.Equal("worker-1", doc.RootElement.GetProperty("workerId").GetString());
+                initialSessionId = doc.RootElement.GetProperty("sessionId").GetString()!;
+                Assert.Equal(32, initialSessionId.Length);
+                Assert.Equal(144.0, doc.RootElement.GetProperty("bounds").GetProperty("width").GetDouble());
+                Assert.Equal(81.0, doc.RootElement.GetProperty("bounds").GetProperty("height").GetDouble());
+                AssertUniqueFullEntityIds(doc.RootElement);
+                Assert.True(doc.RootElement.GetProperty("rulesEnabled").GetBoolean());
+                Assert.Equal(5, doc.RootElement.GetProperty("activePlugins").GetArrayLength());
+                Assert.Equal(2, doc.RootElement.GetProperty("refuelers").GetArrayLength());
+                tickBefore = doc.RootElement.GetProperty("tick").GetInt32();
+                JsonElement playerShip = doc.RootElement.GetProperty("ships")[0];
+                Assert.True(playerShip.GetProperty("fuelCap").GetInt32() > 0);
+                Assert.True(playerShip.GetProperty("ammoCap").GetInt32() > 0);
+                xBefore = playerShip.GetProperty("x").GetDouble();
+                angleBefore = playerShip.GetProperty("angleRad").GetDouble();
+            }
+
+            // 3. SSE /api/stream delivers initial valid JSON frame
+            using (CancellationTokenSource sseCts = new(TimeSpan.FromSeconds(5)))
+            {
+                using HttpResponseMessage sseResp = await http.GetAsync(
+                    new Uri("/api/stream", UriKind.Relative),
+                    HttpCompletionOption.ResponseHeadersRead,
+                    sseCts.Token);
+                Assert.Equal(HttpStatusCode.OK, sseResp.StatusCode);
+                await using Stream stream = await sseResp.Content.ReadAsStreamAsync(sseCts.Token);
+                using StreamReader reader = new(stream);
+                string? sseLine = await reader.ReadLineAsync(sseCts.Token);
+                Assert.NotNull(sseLine);
+                Assert.StartsWith("data: ", sseLine, StringComparison.Ordinal);
+                using JsonDocument sseDoc = JsonDocument.Parse(sseLine["data: ".Length..]);
+                Assert.True(sseDoc.RootElement.TryGetProperty("ships", out _));
+            }
+
+            // 4. Simultaneous real-time input (thrust + left + fire -> MacroBattleCommand + independent fire)
+            HttpResponseMessage inputRes = await http.PostAsync(
+                new Uri("/api/input?thrust=1&left=1&right=0&fire=1&client=e2e&seq=10", UriKind.Relative),
+                content: null);
+            Assert.Equal(HttpStatusCode.OK, inputRes.StatusCode);
+
+            // Stale out-of-order seq=9 must be ignored and must not cancel active seq=10 intent
+            HttpResponseMessage staleRes = await http.PostAsync(
+                new Uri("/api/input?thrust=0&left=0&right=0&fire=0&client=e2e&seq=9", UriKind.Relative),
+                content: null);
+            Assert.Equal(HttpStatusCode.OK, staleRes.StatusCode);
+
+            // Pause and step deterministically to assert combined turn + move + fire and unique IDs
+            _ = await http.PostAsync(new Uri("/api/control?op=step", UriKind.Relative), content: null);
+
+            string afterInputJson = await http.GetStringAsync(new Uri("/api/state", UriKind.Relative));
+            using (JsonDocument afterDoc = JsonDocument.Parse(afterInputJson))
+            {
+                Assert.True(afterDoc.RootElement.GetProperty("tick").GetInt32() > tickBefore);
+                AssertUniqueFullEntityIds(afterDoc.RootElement);
+                JsonElement playerShip = afterDoc.RootElement.GetProperty("ships")[0];
+                Assert.NotEqual(xBefore, playerShip.GetProperty("x").GetDouble());
+                Assert.NotEqual(angleBefore, playerShip.GetProperty("angleRad").GetDouble());
+                Assert.True(afterDoc.RootElement.GetProperty("missiles").GetArrayLength() >= 1);
+                Assert.True(afterDoc.RootElement.GetProperty("ruleLogs").GetArrayLength() > 0);
+            }
+
+            // 5. Live thread migration worker-1 -> worker-2
+            HttpResponseMessage migrateResponse = await http.PostAsync(new Uri("/api/migrate", UriKind.Relative), content: null);
+            Assert.Equal(HttpStatusCode.OK, migrateResponse.StatusCode);
+            string migrateJson = await migrateResponse.Content.ReadAsStringAsync();
+            using (JsonDocument mDoc = JsonDocument.Parse(migrateJson))
+            {
+                Assert.True(mDoc.RootElement.GetProperty("ok").GetBoolean());
+                Assert.Equal("worker-2", mDoc.RootElement.GetProperty("toWorker").GetString());
+                Assert.NotEqual(
+                    mDoc.RootElement.GetProperty("fromThreadId").GetInt32(),
+                    mDoc.RootElement.GetProperty("toThreadId").GetInt32());
+            }
+
+            // 5.5 Toggle RuleBus OFF -> plugin journal, active plugins, fuel/ammo bars, refuelers & meteorites must all be disabled
+            HttpResponseMessage rulesOffResp = await http.PostAsync(new Uri("/api/restart?mode=human&rules=off", UriKind.Relative), content: null);
+            Assert.Equal(HttpStatusCode.OK, rulesOffResp.StatusCode);
+            _ = await http.PostAsync(new Uri("/api/control?op=step", UriKind.Relative), content: null);
+            string rulesOffStateJson = await http.GetStringAsync(new Uri("/api/state", UriKind.Relative));
+            using (JsonDocument offDoc = JsonDocument.Parse(rulesOffStateJson))
+            {
+                Assert.False(offDoc.RootElement.GetProperty("rulesEnabled").GetBoolean());
+                Assert.Equal(0, offDoc.RootElement.GetProperty("activePlugins").GetArrayLength());
+                Assert.Equal(0, offDoc.RootElement.GetProperty("ruleLogs").GetArrayLength());
+                Assert.Equal(0, offDoc.RootElement.GetProperty("refuelers").GetArrayLength());
+                Assert.Equal(0, offDoc.RootElement.GetProperty("meteorites").GetArrayLength());
+                foreach (JsonElement ship in offDoc.RootElement.GetProperty("ships").EnumerateArray())
+                {
+                    Assert.Equal(0, ship.GetProperty("fuelCap").GetInt32());
+                    Assert.Equal(0, ship.GetProperty("ammoCap").GetInt32());
+                }
+            }
+
+            // 6. Restart into 2x2 spectator bot mode with RuleBus ON and step until multiple missiles & meteorites coexist with unique IDs
+            HttpResponseMessage restartResp = await http.PostAsync(new Uri("/api/restart?mode=bots&rules=on", UriKind.Relative), content: null);
+            Assert.Equal(HttpStatusCode.OK, restartResp.StatusCode);
+
+            int maxMissilesSeen = 0;
+            int maxMeteoritesSeen = 0;
+            bool sawFourShips = false;
+            string restartedSessionId = initialSessionId;
+
+            for (int step = 0; step < 75; step++)
+            {
+                _ = await http.PostAsync(new Uri("/api/control?op=step", UriKind.Relative), content: null);
+                string stepStateJson = await http.GetStringAsync(new Uri("/api/state", UriKind.Relative));
+                using JsonDocument sDoc = JsonDocument.Parse(stepStateJson);
+                Assert.False(sDoc.RootElement.GetProperty("humanMode").GetBoolean());
+                Assert.True(sDoc.RootElement.GetProperty("rulesEnabled").GetBoolean());
+                Assert.Equal(5, sDoc.RootElement.GetProperty("activePlugins").GetArrayLength());
+                Assert.Equal(2, sDoc.RootElement.GetProperty("refuelers").GetArrayLength());
+                Assert.True(sDoc.RootElement.GetProperty("ruleLogs").GetArrayLength() > 0);
+                restartedSessionId = sDoc.RootElement.GetProperty("sessionId").GetString()!;
+                sawFourShips |= sDoc.RootElement.GetProperty("ships").GetArrayLength() == 4;
+                maxMissilesSeen = Math.Max(maxMissilesSeen, sDoc.RootElement.GetProperty("missiles").GetArrayLength());
+                maxMeteoritesSeen = Math.Max(maxMeteoritesSeen, sDoc.RootElement.GetProperty("meteorites").GetArrayLength());
+                AssertUniqueFullEntityIds(sDoc.RootElement);
+
+                if (!string.Equals(sDoc.RootElement.GetProperty("status").GetString(), "Running", StringComparison.Ordinal))
+                {
+                    break;
+                }
+
+                if (maxMissilesSeen >= 2 && maxMeteoritesSeen >= 2)
+                {
+                    break;
+                }
+            }
+
+            Assert.NotEqual(initialSessionId, restartedSessionId);
+            Assert.True(sawFourShips);
+            Assert.True(maxMissilesSeen >= 2);
+            Assert.True(maxMeteoritesSeen >= 2);
+        }
+        finally
+        {
+            await host.StopAsync();
+        }
+    }
+
+    [Fact]
+    public async Task WebCanvasBattleHost_LiveSseStream_ShouldGuaranteeSmoothBoundedMotionZeroStuckKeysAndTapLatch()
+    {
+        using SpaceBattleCompositionRoot root = new();
+        using WebCanvasBattleHost host = new(root, port: 0);
+        await host.StartAsync();
+
+        try
+        {
+            using HttpClient http = new() { BaseAddress = host.BaseUri };
+            using CancellationTokenSource cts = new(TimeSpan.FromSeconds(10));
+            using HttpResponseMessage sseResp = await http.GetAsync(
+                new Uri("/api/stream", UriKind.Relative),
+                HttpCompletionOption.ResponseHeadersRead,
+                cts.Token);
+            Assert.Equal(HttpStatusCode.OK, sseResp.StatusCode);
+
+            await using Stream stream = await sseResp.Content.ReadAsStreamAsync(cts.Token);
+            using StreamReader reader = new(stream);
+
+            // Trigger real-time flight with simultaneous thrust + left turn + fire
+            _ = await http.PostAsync(new Uri("/api/input?thrust=1&left=1&right=0&fire=1&client=qa&seq=1", UriKind.Relative), null, cts.Token);
+
+            Dictionary<string, (double X, double Y, double Angle)> prevShips = new(StringComparer.Ordinal);
+            Dictionary<string, (double X, double Y)> prevMeteorites = new(StringComparer.Ordinal);
+            Dictionary<string, (double X, double Y)> prevMissiles = new(StringComparer.Ordinal);
+            int lastTick = -1;
+            int releasedAtTick = -1;
+            int stationaryTicksAfterRelease = 0;
+            bool tapSent = false;
+            bool tapMoved = false;
+            (double X, double Y)? posBeforeTap = null;
+            int ticksObserved = 0;
+
+            while (ticksObserved < 25)
+            {
+                string? line = await reader.ReadLineAsync(cts.Token);
+                if (line is null)
+                {
+                    break;
+                }
+
+                if (!line.StartsWith("data: ", StringComparison.Ordinal))
+                {
+                    continue;
+                }
+
+                using JsonDocument doc = JsonDocument.Parse(line["data: ".Length..]);
+                JsonElement rootEl = doc.RootElement;
+                AssertUniqueFullEntityIds(rootEl);
+
+                int tick = rootEl.GetProperty("tick").GetInt32();
+                if (tick <= lastTick)
+                {
+                    continue;
+                }
+
+                int tickDelta = lastTick >= 0 ? tick - lastTick : 1;
+                ticksObserved++;
+
+                Dictionary<string, (double X, double Y, double Angle)> currShips = new(StringComparer.Ordinal);
+                (double X, double Y, double Angle) playerNow = default;
+                (double X, double Y, double Angle)? playerPrev = null;
+
+                foreach (JsonElement sh in rootEl.GetProperty("ships").EnumerateArray())
+                {
+                    string id = sh.GetProperty("id").GetString()!;
+                    double x = sh.GetProperty("x").GetDouble();
+                    double y = sh.GetProperty("y").GetDouble();
+                    double ang = sh.GetProperty("angleRad").GetDouble();
+                    currShips[id] = (x, y, ang);
+
+                    if (prevShips.TryGetValue(id, out (double X, double Y, double Angle) prev))
+                    {
+                        double stepDist = double.Hypot(x - prev.X, y - prev.Y);
+                        Assert.True(
+                            stepDist <= (1.65 * tickDelta),
+                            $"Ship '{id}' jumped {stepDist:F2} units in {tickDelta} tick(s) at tick {tick}.");
+                    }
+
+                    if (sh.GetProperty("fleetIndex").GetInt32() == 0)
+                    {
+                        playerNow = (x, y, ang);
+                        if (prevShips.TryGetValue(id, out (double X, double Y, double Angle) p))
+                        {
+                            playerPrev = p;
+                        }
+                    }
+                }
+
+                Dictionary<string, (double X, double Y)> currMeteorites = new(StringComparer.Ordinal);
+                foreach (JsonElement met in rootEl.GetProperty("meteorites").EnumerateArray())
+                {
+                    string id = met.GetProperty("id").GetString()!;
+                    double x = met.GetProperty("x").GetDouble();
+                    double y = met.GetProperty("y").GetDouble();
+                    currMeteorites[id] = (x, y);
+
+                    if (prevMeteorites.TryGetValue(id, out (double X, double Y) prev))
+                    {
+                        double stepDist = double.Hypot(x - prev.X, y - prev.Y);
+                        Assert.True(
+                            stepDist <= (1.1 * tickDelta),
+                            $"Meteorite '{id}' jumped {stepDist:F2} units in {tickDelta} tick(s) at tick {tick}.");
+                    }
+                }
+
+                Dictionary<string, (double X, double Y)> currMissiles = new(StringComparer.Ordinal);
+                foreach (JsonElement ms in rootEl.GetProperty("missiles").EnumerateArray())
+                {
+                    string id = ms.GetProperty("id").GetString()!;
+                    double x = ms.GetProperty("x").GetDouble();
+                    double y = ms.GetProperty("y").GetDouble();
+                    currMissiles[id] = (x, y);
+
+                    if (prevMissiles.TryGetValue(id, out (double X, double Y) prev))
+                    {
+                        double stepDist = double.Hypot(x - prev.X, y - prev.Y);
+                        Assert.True(
+                            stepDist <= (4.25 * tickDelta),
+                            $"Missile '{id}' jumped {stepDist:F2} units in {tickDelta} tick(s) at tick {tick}.");
+                    }
+                }
+
+                if (releasedAtTick < 0 && tick >= 5)
+                {
+                    _ = await http.PostAsync(new Uri("/api/input?thrust=0&left=0&right=0&fire=0&client=qa&seq=2", UriKind.Relative), null, cts.Token);
+                    releasedAtTick = tick;
+                }
+                else if (releasedAtTick >= 0 && !tapSent && tick >= releasedAtTick + 2 && playerPrev is { } pp)
+                {
+                    if (double.Hypot(playerNow.X - pp.X, playerNow.Y - pp.Y) < 0.001
+                        && Math.Abs(playerNow.Angle - pp.Angle) < 0.001)
+                    {
+                        stationaryTicksAfterRelease++;
+                    }
+
+                    if (stationaryTicksAfterRelease >= 2)
+                    {
+                        posBeforeTap = (playerNow.X, playerNow.Y);
+                        tapSent = true;
+                        // Rapid tap (< 10ms) must still latch a move command on the next tick
+                        _ = await http.PostAsync(new Uri("/api/input?thrust=1&left=0&right=0&fire=0&client=qa&seq=3", UriKind.Relative), null, cts.Token);
+                        _ = await http.PostAsync(new Uri("/api/input?thrust=0&left=0&right=0&fire=0&client=qa&seq=4", UriKind.Relative), null, cts.Token);
+                    }
+                }
+                else if (tapSent && posBeforeTap is { } beforeTap)
+                {
+                    if (double.Hypot(playerNow.X - beforeTap.X, playerNow.Y - beforeTap.Y) > 0.5)
+                    {
+                        tapMoved = true;
+                    }
+                }
+
+                prevShips = currShips;
+                prevMeteorites = currMeteorites;
+                prevMissiles = currMissiles;
+                lastTick = tick;
+
+                if (!string.Equals(rootEl.GetProperty("status").GetString(), "Running", StringComparison.Ordinal))
+                {
+                    break;
+                }
+            }
+
+            Assert.True(ticksObserved >= 15);
+            Assert.True(stationaryTicksAfterRelease >= 2, "Player ship failed to stop cleanly after releasing keys.");
+            Assert.True(tapMoved, "Short thrust tap between ticks was swallowed instead of latching a move.");
+        }
+        finally
+        {
+            await host.StopAsync();
+        }
+    }
+
+    private static void AssertUniqueFullEntityIds(JsonElement root)
+    {
+        string[] collections = ["ships", "missiles", "meteorites", "refuelers"];
+        for (int i = 0; i < collections.Length; i++)
+        {
+            JsonElement array = root.GetProperty(collections[i]);
+            HashSet<string> ids = new(StringComparer.Ordinal);
+            foreach (JsonElement item in array.EnumerateArray())
+            {
+                string id = item.GetProperty("id").GetString()!;
+                Assert.Equal(32, id.Length);
+                Assert.True(ids.Add(id), $"Duplicate entity ID '{id}' in '{collections[i]}'.");
+            }
+        }
+    }
+
+    private sealed class ManualTimeProvider : TimeProvider
+    {
+        private DateTimeOffset _utcNow;
+
+        public ManualTimeProvider(DateTimeOffset initialUtc)
+        {
+            _utcNow = initialUtc.ToUniversalTime();
+        }
+
+        public override DateTimeOffset GetUtcNow()
+        {
+            return _utcNow;
+        }
+
+        public void Advance(TimeSpan delta)
+        {
+            _utcNow = _utcNow.Add(delta);
+        }
+    }
+}

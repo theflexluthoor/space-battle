@@ -68,7 +68,7 @@
 | **12** | `[x]` | Контекст 5 | Профиль, рейтинг, идемпотентность, AB-BA Proxy | `5.1`, `5.3`, `HS-10` | Strategy, Idempotent Receiver, Synchronization Proxy |
 | **13** | `[x]` | Контекст 5 | Лидерборд, Deadlock-Free Proxy, закрытие сезона | `5.2`, `5.4`, `HS-11` | Synchronization Proxy, CQRS Snapshot, Memento |
 | **14** | `[x]` | Рантайм | Воркеры потоков и перенос игры на другой поток | Потоковая миграция | Active Object Proxy, State (MoveTo/Stop), Command |
-| **15** | `[ ]` | Интеграция | Composition Root, живая 2D-демо, турнир и ADR | Сквозной сценарий | Composition Root, DI, Adapter, Facade |
+| **15** | `[x]` | Интеграция | Composition Root, живая 2D-демо, турнир и ADR | Сквозной сценарий | Composition Root, DI, Adapter, Facade |
 
 ---
 
@@ -729,7 +729,7 @@
 ### Фаза 5. Интеграция, живая консольная демонстрация и материалы к защите
 
 #### Шаг 15. Composition Root, живая 2D-демонстрация в консоли, мини-турнир и ADR (`SpaceBattle.App` + `docs/adr/`)
-- **Статус:** `[ ] Не начат`
+- **Статус:** `[x] Выполнен`
 - **Покрытие Event Storming:** сквозная интеграция Контекстов `3 + 4 + 5`, перенос потока на лету, демонстрационные адаптеры границ `1, 2, 6` (без `Moq`).
 - **Проекты:** `Directory.Packages.props`, `SpaceBattle.App`, `tests/SpaceBattle.Architecture.Tests` (интеграционная проверка), `docs/adr/`.
 - **Что реализуется:**
@@ -754,10 +754,32 @@
 <details>
 <summary><strong>Отчёт по реализации (для защиты) – Шаг 15</strong></summary>
 
-- **Созданные/изменённые файлы:** _(заполняется после реализации)_
-- **Применённые паттерны и принципы SOLID:** _(заполняется после реализации)_
-- **Закрытые инварианты / риски:** _(заполняется после реализации)_
-- **Тезисы для защиты:** _(заполняется после реализации)_
+- **Созданные/изменённые файлы:**
+  - `src/SpaceBattle.App/Composition/`: `SpaceBattleCompositionRoot.cs` (`RuleTelemetrySnapshot`, `RuleTelemetryObserverPlugin`, `BattleRuleTelemetryBundle`, `BattleSessionBlueprint`, `ISessionBlueprintRegistry`, `InMemorySessionBlueprintRegistry`, `AssembledBattleSetup`, `RoutedSessionHandle`, `SpaceBattleCompositionRoot` поверх `ScopedRuleContainer` + `ConcurrentRuleScope` + per-session `DictionaryRuleScope`, детерминированные SHA-256 `PlayerId`, без классического GoF Singleton и без мутабельных `static`-полей).
+  - `src/SpaceBattle.App/Events/`: `InMemoryIntegrationEventBus.cs` (`InMemoryIntegrationEventBus : IIntegrationEventPublisher` с поддержкой отписки, `TournamentRatingAndLeaderboardConsumer : IIntegrationEventConsumer<BattleSessionCompletedEvent>` с сериализацией проекции рейтинга в лидерборд без TOCTOU-гонок).
+  - `src/SpaceBattle.App/Endpoint/`: `BattleEndpointGateway.cs` (`IEndpointRateLimiter`, `ISessionQueueWriterResolver`, `IServerShutdownCoordinator`, `BattleExecutionServerShutdownAdapter`, `SlidingWindowRateLimiter` с очисткой неактивных корзин, `SessionMessageRouter`, `ProxyMessageQueueWriterAdapter`, `EndpointMetricsSnapshot`, `BattleEndpointGateway`).
+  - `src/SpaceBattle.App/Bots/`: `BotStrategies.cs` (`HunterBot`, `KiterBot`, `SniperBot`, `ArenaAceBot`, `RealTimePilotCommandSource` с композицией `MacroBattleCommand`, `InteractiveCommandQueueBot`, `KeyboardBotCommandSource` с поддержкой EN/RU раскладок – детерминированные адаптеры `IBotCommandSource` без `Moq`).
+  - `src/SpaceBattle.App/Presentation/`: `ConsoleBattleSpectator.cs` (компактный `<= 22`-строчный `2D`-рендерер сектора с чтением исключительно Thread-Confined `RuleTelemetrySnapshot` через `Volatile.Read`, гарантированным восстановлением курсора через `IDisposable`, телеметрией флотов, `RuleBus`, `WorkerId/ThreadId`, паузой и переносом потока на лету).
+  - `src/SpaceBattle.App/Demo/`: `TournamentDemoFacade.cs` (`LiveBattleMigrationSummary`, `MiniTournamentSummary`, `TournamentDemoFacade` со сценариями `1–5` поверх `_root.TimeProvider` без `DateTime.UtcNow`) и `src/SpaceBattle.App/Program.cs` (меню сценариев + неинтерактивный режим `--auto`).
+  - `tests/SpaceBattle.Architecture.Tests/`: `EndToEndIntegrationTests.cs` (проверка Composition Root и скоупов IoC, O(1)-роутинга Endpoint + Rate Limiting + очистки маршрутов + `ActiveBattleChecker` + graceful shutdown, синтетического нагрузочного теста Endpoint с проверкой исполнения воркерами, сквозной интеграции Контекстов `3 + 4 + 5`, OCP-сравнения и полного побайтового JSON-восстановления сессий как с плагинами `RuleBus`, так и без них).
+  - `docs/adr/`: `0001-modular-monolith-and-bounded-contexts.md`, `0002-rulebus-ocp-plugins-and-conflict-resolution.md`, `0003-deadlock-free-synchronization-proxies.md`, `0004-thread-confinement-and-live-session-migration.md`, `0005-gof-solid-defense-matrix.md` (сводная матрица «GoF / SOLID → классы проекта»).
+  - *Контроль OCP и границ контекстов:* ни один продакшен-файл в `SpaceBattle.Contracts`, `SpaceBattle.BattleCore`, `SpaceBattle.Rules` и `SpaceBattle.Tournament` не редактировался; межконтекстная связь `3 → 5` работает исключительно через `InMemoryIntegrationEventBus` и `BattleSessionCompletedEvent`; в коде `0` `switch`-конструкций, `0` мутабельных `static`-полей и `0` обращений к `DateTime.UtcNow`.
+- **Применённые паттерны и принципы SOLID:**
+  - **Composition Root + Scoped IoC (`SpaceBattleCompositionRoot`, `ScopedRuleContainer`, `ISessionBlueprintRegistry`):** единая явная точка сборки всех контекстов без GoF Singleton; за IoC-ключами и узкими DIP-интерфейсами скрыты как O(1)-резолвер маршрута `ISessionQueueWriterResolver` (`Endpoint.SessionQueueResolver`), так и стратегия точного восстановления любых сессий из JSON-снимка (`Execution.SnapshotSessionRestorer`, `LEC05`, `PRAC04`).
+  - **Thread-Confined Observer Plugin (`RuleTelemetryObserverPlugin : IRulePlugin`):** исполняется на потоке-владельце `BattleWorker` в фазе `TickPhase.TickEnd` и публикует иммутабельный `RuleTelemetrySnapshot` через `Volatile.Write`, полностью исключая кросс-поточное чтение однопоточных структур `RuleBus`/`BattleSession` из UI.
+  - **Gateway + Rate Limiter + Narrow Adapters (`BattleEndpointGateway`, `SlidingWindowRateLimiter`, `ProxyMessageQueueWriterAdapter`, `BattleExecutionServerShutdownAdapter`):** соблюдает **DIP** и **ISP**, различает ошибку IoC-резолва (`Endpoint.RouterResolutionFailed`) и отсутствие маршрута (`Endpoint.SessionRouteNotFound`), при служебном останове отбрасывает пользовательский трафик (`Endpoint.ShuttingDown`) и снимает JSON-снимок (`LEC05`, `PRAC03`).
+  - **Publish-Subscribe (`InMemoryIntegrationEventBus`, `TournamentRatingAndLeaderboardConsumer`):** связывает завершение боя в `BattleCore` с идемпотентным обновлением рейтинга и лидерборда в `Tournament` без прямых ссылок и без TOCTOU-гонок.
+  - **Strategy + Composite Command + Adapter + LSP (`HunterBot`, `KiterBot`, `SniperBot`, `ArenaAceBot`, `RealTimePilotCommandSource`, `KeyboardBotCommandSource`, `ConsoleBattleSpectator`):** полная взаимозаменяемость ИИ-стратегий и пользовательского ввода поверх `IBotCommandSource` (включая композицию манёвров через `MacroBattleCommand`), без проникновения `System.Console` в доменные сборки.
+  - **Facade (`TournamentDemoFacade`):** объединяет демонстрационные сценарии (`живой 2D-бой + миграция потока`, `OCP-сравнение`, `сквозной мини-турнир`, `JSON-снимок → рестарт → продолжение боя`, `интерактивный режим`) в единый интерфейс.
+- **Закрытые инварианты / риски:**
+  - **Сквозная интеграция Контекстов `3 + 4 + 5`:** доказана прохождением полного мини-турнира через `BattleExecutionServer` (параллельная публикация результатов через `OrderedLockProfileRepositoryProxy` и `DeadlockFreeLeaderboardProxy`, пропуск дубля по `SessionId`, отслеживание активных боёв через `InMemoryActiveBattleChecker`, добровольная деактивация игрока `5.3` с заморозкой рейтинга, закрытие сезона `5.4` с экспортом `SeasonFinalStandings`).
+  - **Endpoint + Rate Limiting + Load Test (`LEC05`, `PRAC03`, `PRAC06`):** синтетический многопоточный нагрузочный тест маршрутизирует и исполняет сообщения по `6` параллельным сессиям на `3` воркерах без дедлоков; скользящее окно лимита детерминированно блокирует и восстанавливает квоту по `TimeProvider`; `RoutedSessionHandle` освобождает маршруты при завершении; служебный останов сохраняет валидный JSON-снимок с полным битово идентичным рестартом (как с `RuleBus`, так и без плагинов).
+  - **100% Line & Branch Coverage (`Release`) по всем доменным модулям** (`SpaceBattle.Contracts`, `SpaceBattle.BattleCore`, `SpaceBattle.Rules`, `SpaceBattle.Tournament`), `0` предупреждений в `Release`, все `19` архитектурных и сквозных интеграционных тестов в `SpaceBattle.Architecture.Tests` зелёные; `dotnet run --project src/SpaceBattle.App -- --auto` успешно исполняет сквозные сценарии.
+- **Тезисы для защиты:**
+  - *Как в проекте реализована связь между боем (`BattleCore`), правилами (`Rules`) и турниром (`Tournament`) без нарушения границ?* `SpaceBattle.App` выступает единственным Composition Root: он подключает `RuleBus` к `BattleSession` через DIP-порт `IRuleExecutionPipeline`, а `BattleSessionCompletedEvent` доставляет в `Tournament` через `InMemoryIntegrationEventBus` – при этом `BattleCore` и `Tournament` ничего не знают друг о друге (проверяется `BoundedContextDependencyTests`).
+  - *Как UI получает телеметрию плагинов `RuleBus` (топливо, БК, метеориты, заправщики), не нарушая Thread Confinement?* Через `RuleTelemetryObserverPlugin` (`IRulePlugin` с приоритетом `1000`): он исполняется строго на потоке-владельце `BattleWorker` в конце такта (`TickPhase.TickEnd`) и атомарно публикует иммутабельный `RuleTelemetrySnapshot` через `Volatile.Write`, а UI лишь читает эту ссылку без блокировок.
+  - *Зачем прятать маршрутизацию `ISessionQueueWriterResolver` и восстановление JSON-снимка за IoC-стратегиями?* Это требование `LEC05` / `PRAC04`: Endpoint и сервер исполнения не привязаны к конкретной реализации таблицы маршрутов или набору плагинов игры – при замене транспорта или состава правил меняется только регистрация в `ScopedRuleContainer` без изменения кода Endpoint и `BattleExecutionServer`.
+  - *Где на защите быстро посмотреть соответствие паттернов GoF и принципов SOLID конкретным классам?* В сводной матрице `docs/adr/0005-gof-solid-defense-matrix.md` и архитектурных решениях `docs/adr/0001`–`0004`.
 
 </details>
 

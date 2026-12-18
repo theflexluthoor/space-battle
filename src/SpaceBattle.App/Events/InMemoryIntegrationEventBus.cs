@@ -1,0 +1,187 @@
+using System.Collections.Concurrent;
+
+using SpaceBattle.Contracts.Events;
+using SpaceBattle.Contracts.Identifiers;
+using SpaceBattle.Tournament.Leaderboard;
+using SpaceBattle.Tournament.Persistence;
+using SpaceBattle.Tournament.Profiles;
+using SpaceBattle.Tournament.Services;
+
+namespace SpaceBattle.App.Events;
+
+/// <summary>
+/// In-memory inter-context integration event bus connecting <c>SpaceBattle.BattleCore</c> (Context 3)
+/// and <c>SpaceBattle.Tournament</c> (Context 5) strictly through <see cref="IIntegrationEvent"/> contracts.
+/// </summary>
+public sealed class InMemoryIntegrationEventBus : IIntegrationEventPublisher
+{
+    private readonly Lock _registrationLock = new();
+    private readonly Dictionary<Type, List<SubscriptionEntry>> _handlers = [];
+    private readonly ConcurrentQueue<IIntegrationEvent> _publishedEvents = new();
+    private long _nextSubscriptionId;
+
+    public IReadOnlyList<IIntegrationEvent> PublishedEvents => Array.AsReadOnly(_publishedEvents.ToArray());
+
+    public IDisposable Subscribe<TEvent>(IIntegrationEventConsumer<TEvent> consumer)
+        where TEvent : class, IIntegrationEvent
+    {
+        ArgumentNullException.ThrowIfNull(consumer);
+
+        long id = Interlocked.Increment(ref _nextSubscriptionId);
+        SubscriptionEntry entry = new(id, (evt, ct) => consumer.HandleAsync((TEvent)evt, ct));
+
+        using (_registrationLock.EnterScope())
+        {
+            if (!_handlers.TryGetValue(typeof(TEvent), out List<SubscriptionEntry>? list))
+            {
+                list = [];
+                _handlers[typeof(TEvent)] = list;
+            }
+
+            list.Add(entry);
+        }
+
+        return new UnsubscribeHandle(this, typeof(TEvent), id);
+    }
+
+    public async Task PublishAsync<TEvent>(TEvent integrationEvent, CancellationToken cancellationToken = default)
+        where TEvent : class, IIntegrationEvent
+    {
+        ArgumentNullException.ThrowIfNull(integrationEvent);
+        cancellationToken.ThrowIfCancellationRequested();
+
+        _publishedEvents.Enqueue(integrationEvent);
+
+        Func<IIntegrationEvent, CancellationToken, Task>[] snapshot;
+        using (_registrationLock.EnterScope())
+        {
+            if (!_handlers.TryGetValue(typeof(TEvent), out List<SubscriptionEntry>? handlers) || handlers.Count == 0)
+            {
+                return;
+            }
+
+            snapshot = new Func<IIntegrationEvent, CancellationToken, Task>[handlers.Count];
+            for (int index = 0; index < handlers.Count; index++)
+            {
+                snapshot[index] = handlers[index].Handler;
+            }
+        }
+
+        for (int index = 0; index < snapshot.Length; index++)
+        {
+            await snapshot[index](integrationEvent, cancellationToken).ConfigureAwait(false);
+        }
+    }
+
+    private void Unsubscribe(Type eventType, long subscriptionId)
+    {
+        using (_registrationLock.EnterScope())
+        {
+            if (!_handlers.TryGetValue(eventType, out List<SubscriptionEntry>? handlers))
+            {
+                return;
+            }
+
+            _ = handlers.RemoveAll(entry => entry.Id == subscriptionId);
+            if (handlers.Count == 0)
+            {
+                _ = _handlers.Remove(eventType);
+            }
+        }
+    }
+
+    private readonly record struct SubscriptionEntry(long Id, Func<IIntegrationEvent, CancellationToken, Task> Handler);
+
+    private sealed class UnsubscribeHandle : IDisposable
+    {
+        private readonly InMemoryIntegrationEventBus _bus;
+        private readonly Type _eventType;
+        private readonly long _subscriptionId;
+        private int _disposed;
+
+        internal UnsubscribeHandle(InMemoryIntegrationEventBus bus, Type eventType, long subscriptionId)
+        {
+            _bus = bus;
+            _eventType = eventType;
+            _subscriptionId = subscriptionId;
+        }
+
+        public void Dispose()
+        {
+            if (Interlocked.Exchange(ref _disposed, 1) == 0)
+            {
+                _bus.Unsubscribe(_eventType, _subscriptionId);
+            }
+        }
+    }
+}
+
+/// <summary>
+/// Integration consumer adapter bridging rated match processing (<see cref="BattleSessionCompletedHandler"/>)
+/// with the season leaderboard (<see cref="ISeasonLeaderboard"/>) inside the Composition Root.
+/// Serializes post-match profile-to-leaderboard projection under a dedicated flat lock to eliminate TOCTOU stale overwrites.
+/// </summary>
+public sealed class TournamentRatingAndLeaderboardConsumer : IIntegrationEventConsumer<BattleSessionCompletedEvent>
+{
+    private readonly BattleSessionCompletedHandler _ratingHandler;
+    private readonly IPlayerProfileRepository _profileRepository;
+    private readonly ISeasonLeaderboard _leaderboard;
+    private readonly Lock _projectionLock = new();
+    private readonly ConcurrentQueue<BattleSessionProcessingReport> _reports = new();
+
+    public TournamentRatingAndLeaderboardConsumer(
+        BattleSessionCompletedHandler ratingHandler,
+        IPlayerProfileRepository profileRepository,
+        ISeasonLeaderboard leaderboard)
+    {
+        ArgumentNullException.ThrowIfNull(ratingHandler);
+        ArgumentNullException.ThrowIfNull(profileRepository);
+        ArgumentNullException.ThrowIfNull(leaderboard);
+
+        _ratingHandler = ratingHandler;
+        _profileRepository = profileRepository;
+        _leaderboard = leaderboard;
+    }
+
+    public IReadOnlyList<BattleSessionProcessingReport> Reports => Array.AsReadOnly(_reports.ToArray());
+
+    public Task HandleAsync(BattleSessionCompletedEvent integrationEvent, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(integrationEvent);
+        cancellationToken.ThrowIfCancellationRequested();
+
+        BattleSessionProcessingReport report = _ratingHandler.Process(integrationEvent);
+        _reports.Enqueue(report);
+
+        if (report.Outcome == BattleSessionProcessingOutcome.Processed)
+        {
+            // Flat projection lock guarantees the last thread finishing a player's concurrent matches
+            // always projects the latest committed profile rating into the leaderboard (no TOCTOU stale write).
+            using (_projectionLock.EnterScope())
+            {
+                SyncPlayerToLeaderboard(integrationEvent.FirstPlayerId, integrationEvent.OccurredAtUtc);
+                SyncPlayerToLeaderboard(integrationEvent.SecondPlayerId, integrationEvent.OccurredAtUtc);
+            }
+        }
+
+        return Task.CompletedTask;
+    }
+
+    private void SyncPlayerToLeaderboard(PlayerId playerId, DateTimeOffset occurredAtUtc)
+    {
+        PlayerProfile? profile = _profileRepository.FindById(playerId);
+        if (profile is null)
+        {
+            return;
+        }
+
+        if (profile.IsDeactivated)
+        {
+            _ = _leaderboard.FreezeDeactivatedPlayer(playerId, profile.CurrentRating, occurredAtUtc);
+        }
+        else
+        {
+            _ = _leaderboard.UpsertPlayerRating(playerId, profile.CurrentRating, occurredAtUtc);
+        }
+    }
+}

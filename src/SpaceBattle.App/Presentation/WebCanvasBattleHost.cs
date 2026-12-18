@@ -8,6 +8,8 @@ using System.Threading.Channels;
 
 using SpaceBattle.App.Bots;
 using SpaceBattle.App.Composition;
+using SpaceBattle.App.Demo;
+using SpaceBattle.App.Endpoint;
 using SpaceBattle.BattleCore.Abstractions;
 using SpaceBattle.BattleCore.Entities;
 using SpaceBattle.BattleCore.Execution;
@@ -19,6 +21,9 @@ using SpaceBattle.Contracts.Results;
 using SpaceBattle.Rules.Bus;
 using SpaceBattle.Rules.Meteorites;
 using SpaceBattle.Rules.Refueling;
+using SpaceBattle.Tournament.Leaderboard;
+using SpaceBattle.Tournament.Profiles;
+using SpaceBattle.Tournament.Services;
 
 namespace SpaceBattle.App.Presentation;
 
@@ -32,6 +37,7 @@ public sealed class WebCanvasBattleHost : IDisposable
     private const int ServerTickIntervalMs = 50;
     private const int SseHeartbeatSeconds = 15;
     private const int MaxTicksPerMatch = 1800;
+    private const int MaxWorkerPoolSize = 8;
 
     private static readonly JsonSerializerOptions WebJsonOptions = new()
     {
@@ -39,15 +45,31 @@ public sealed class WebCanvasBattleHost : IDisposable
         WriteIndented = false,
     };
 
+    private static readonly JsonSerializerOptions PrettyJsonOptions = new()
+    {
+        WriteIndented = true,
+    };
+
+    private static readonly Dictionary<(bool HasAction, bool HasTick), string> PluginHookLabels = new()
+    {
+        [(true, true)] = "action+tick",
+        [(true, false)] = "action",
+        [(false, true)] = "tick",
+        [(false, false)] = "passive",
+    };
+
     private readonly SpaceBattleCompositionRoot _root;
     private readonly HttpListener _listener = new();
     private readonly SemaphoreSlim _sessionGate = new(1, 1);
+    private readonly SemaphoreSlim _tournamentGate = new(1, 1);
     private readonly ConcurrentDictionary<long, Channel<string>> _sseChannels = new();
     private readonly Dictionary<string, Action<RealTimePilotCommandSource>> _oneShotHandlers;
     private readonly Dictionary<string, Func<HttpListenerContext, CancellationToken, Task>> _routes;
     private readonly CancellationTokenSource _lifetimeCts = new();
     private readonly CountdownEvent _activeRequests = new(1);
+    private readonly List<string> _tournamentLogs = [];
 
+    private SpaceBattleCompositionRoot _tournamentRoot;
     private BattleExecutionServer? _server;
     private RoutedSessionHandle? _routedHandle;
     private BattleSessionExecutionProxy? _proxy;
@@ -55,12 +77,20 @@ public sealed class WebCanvasBattleHost : IDisposable
     private RealTimePilotCommandSource? _humanPilot;
     private SectorRadarSnapshot? _latestRadar;
     private IReadOnlyList<IDomainEvent> _latestTickEvents = [];
+    private BattleSessionCompletedEvent? _lastCompletedArenaEvent;
+    private BattleSessionCompletedEvent? _lastTournamentEvent;
+    private SeasonFinalStandings? _closedSeasonStandings;
     private string _activeWorkerId = "worker-1";
     private bool _humanControlled = true;
     private bool _withRulePlugins = true;
     private bool _realTimeRunning = true;
     private bool _waitingFirstInput = true;
+    private bool _arenaMatchPublished;
     private int _seed = 2026;
+    private int _serverInstance = 1;
+    private int _nextWorkerNumber = 2;
+    private int _tournamentSeasonNumber = 1;
+    private int _tournamentDuplicatesSkipped;
     private long _nextClientId;
     private long _lastStepTimestamp;
     private string _lastBanner = "Зажми W/Ц для полёта, A/Ф и D/В – плавный вираж, Space/А – торпеды, V/М – полный экран!";
@@ -73,6 +103,7 @@ public sealed class WebCanvasBattleHost : IDisposable
     {
         ArgumentNullException.ThrowIfNull(root);
         _root = root;
+        _tournamentRoot = CreateTournamentRoot(_tournamentSeasonNumber);
 
         Port = port > 0 ? port : FindAvailableLoopbackPort();
         BaseUri = new Uri(string.Create(CultureInfo.InvariantCulture, $"http://127.0.0.1:{Port}/"));
@@ -97,6 +128,17 @@ public sealed class WebCanvasBattleHost : IDisposable
             ["/api/migrate"] = HandleMigrateAsync,
             ["/api/control"] = HandleControlAsync,
             ["/api/restart"] = HandleRestartAsync,
+            ["/api/workers/scale"] = HandleWorkerScaleAsync,
+            ["/api/snapshot/live"] = HandleLiveSnapshotRestoreAsync,
+            ["/api/snapshot/demo"] = HandleReferenceSnapshotDemoAsync,
+            ["/api/ocp/compare"] = HandleOcpCompareAsync,
+            ["/api/tournament/state"] = HandleTournamentStateAsync,
+            ["/api/tournament/mini"] = HandleTournamentMiniAsync,
+            ["/api/tournament/publish-arena"] = HandleTournamentPublishArenaAsync,
+            ["/api/tournament/duplicate"] = HandleTournamentDuplicateAsync,
+            ["/api/tournament/deactivate"] = HandleTournamentDeactivateAsync,
+            ["/api/tournament/close-season"] = HandleTournamentCloseSeasonAsync,
+            ["/api/tournament/reset"] = HandleTournamentResetAsync,
         };
     }
 
@@ -171,6 +213,8 @@ public sealed class WebCanvasBattleHost : IDisposable
         StopAsync().GetAwaiter().GetResult();
         _listener.Close();
         _activeRequests.Dispose();
+        _tournamentRoot.Dispose();
+        _tournamentGate.Dispose();
         _sessionGate.Dispose();
         _lifetimeCts.Dispose();
     }
@@ -197,19 +241,16 @@ public sealed class WebCanvasBattleHost : IDisposable
         _routedHandle = null;
         _server?.Dispose();
 
-        WorkerOptions workerOptions = WorkerOptions.Create(
-            inputQueueCapacity: 256,
-            maxInputBatchSize: 16,
-            maxMessagesPerGameQuantum: 8,
-            maxForwardingHops: 8,
-            idleWaitTimeout: TimeSpan.FromMilliseconds(1),
-            orphanIdleTimeout: TimeSpan.FromMinutes(10)).Value;
+        WorkerOptions workerOptions = CreateArenaWorkerOptions();
 
         _server = new BattleExecutionServer(_root.TimeProvider, workerOptions, initialWorkerCount: 2);
         _activeWorkerId = "worker-1";
+        _nextWorkerNumber = 2;
         _realTimeRunning = true;
         Volatile.Write(ref _waitingFirstInput, _humanControlled);
         _lastStepTimestamp = 0;
+        _lastCompletedArenaEvent = null;
+        _arenaMatchPublished = false;
 
         RealTimePilotCommandSource pilot = new(SpaceBattleCompositionRoot.RapidPlasmaId, weaponCooldownTicks: 4);
         Volatile.Write(ref _humanPilot, pilot);
@@ -221,7 +262,8 @@ public sealed class WebCanvasBattleHost : IDisposable
             maxTicks: MaxTicksPerMatch,
             withRulePlugins: _withRulePlugins,
             humanControlled: _humanControlled,
-            humanPilot: pilot);
+            humanPilot: pilot,
+            isRated: true);
 
         _routedHandle = await _root
             .RegisterRoutedGameAsync(_server, _setup, preferredWorkerId: _activeWorkerId, cancellationToken)
@@ -313,13 +355,14 @@ public sealed class WebCanvasBattleHost : IDisposable
 
         if (stepResult.Value.Status == BattleSessionStatus.Completed)
         {
+            _lastCompletedArenaEvent = stepResult.Value.CompletedEvent;
             string summary = stepResult.Value.Outcome.Status == VictoryEvaluationStatus.Victory
                 && stepResult.Value.Outcome.WinnerPlayerId is { } winId
                     ? string.Create(CultureInfo.InvariantCulture, $"Победитель: {_root.ResolvePlayerCallsign(winId)}")
                     : "Ничья";
             _lastBanner = string.Create(
                 CultureInfo.InvariantCulture,
-                $"Бой завершён на тике {stepResult.Value.TickNumber} – {summary}!");
+                $"Бой завершён на тике {stepResult.Value.TickNumber} – {summary}! Можно опубликовать в Турнир (Контекст 5).");
         }
 
         return JsonSerializer.Serialize(BuildStatePayload(_latestRadar, _latestTickEvents), WebJsonOptions);
@@ -582,6 +625,7 @@ public sealed class WebCanvasBattleHost : IDisposable
 
     private async Task HandleMigrateAsync(HttpListenerContext context, CancellationToken cancellationToken)
     {
+        string? requestedTarget = context.Request.QueryString["target"];
         object payload;
         string? broadcastJson = null;
 
@@ -594,37 +638,71 @@ public sealed class WebCanvasBattleHost : IDisposable
             }
             else
             {
-                string nextWorkerId = string.Equals(_activeWorkerId, "worker-1", StringComparison.Ordinal)
-                    ? "worker-2"
-                    : "worker-1";
-                BattleWorker targetWorker = _server.GetWorker(nextWorkerId);
-                DomainResult<BattleSessionMigratedEvent> result = await _proxy
-                    .MigrateToAsync(targetWorker, cancellationToken)
-                    .ConfigureAwait(false);
-
-                if (result.IsSuccess)
+                IReadOnlyList<string> workers = _server.WorkerIds;
+                string currentWorkerId = _proxy.CurrentWorkerId;
+                if (workers.Count < 2)
                 {
-                    _activeWorkerId = nextWorkerId;
-                    BattleSessionMigratedEvent ev = result.Value;
-                    _lastBanner = string.Create(
-                        CultureInfo.InvariantCulture,
-                        $"Живой перенос потока: {ev.FromWorkerId} (T#{ev.FromThreadId}) -> {ev.ToWorkerId} (T#{ev.ToThreadId}) на тике {ev.AtTick}!");
                     payload = new
                     {
-                        ok = true,
-                        fromWorker = ev.FromWorkerId,
-                        toWorker = ev.ToWorkerId,
-                        fromThreadId = ev.FromThreadId,
-                        toThreadId = ev.ToThreadId,
-                        generation = ev.Generation,
+                        ok = false,
+                        message = "Для переноса потока нужно минимум 2 воркера (добавь +Worker).",
+                        workers,
                     };
-
-                    _latestRadar = await _proxy.GetSnapshotAsync(cancellationToken).ConfigureAwait(false);
-                    broadcastJson = JsonSerializer.Serialize(BuildStatePayload(_latestRadar, []), WebJsonOptions);
                 }
                 else
                 {
-                    payload = new { ok = false, message = result.Error.Message };
+                    string nextWorkerId;
+                    if (!string.IsNullOrWhiteSpace(requestedTarget)
+                        && !string.Equals(requestedTarget, currentWorkerId, StringComparison.Ordinal)
+                        && workers.Contains(requestedTarget, StringComparer.Ordinal))
+                    {
+                        nextWorkerId = requestedTarget;
+                    }
+                    else
+                    {
+                        int currentIndex = 0;
+                        for (int idx = 0; idx < workers.Count; idx++)
+                        {
+                            if (string.Equals(workers[idx], currentWorkerId, StringComparison.Ordinal))
+                            {
+                                currentIndex = idx;
+                                break;
+                            }
+                        }
+
+                        nextWorkerId = workers[(currentIndex + 1) % workers.Count];
+                    }
+
+                    BattleWorker targetWorker = _server.GetWorker(nextWorkerId);
+                    DomainResult<BattleSessionMigratedEvent> result = await _proxy
+                        .MigrateToAsync(targetWorker, cancellationToken)
+                        .ConfigureAwait(false);
+
+                    if (result.IsSuccess)
+                    {
+                        _activeWorkerId = nextWorkerId;
+                        BattleSessionMigratedEvent ev = result.Value;
+                        _lastBanner = string.Create(
+                            CultureInfo.InvariantCulture,
+                            $"Живой перенос потока: {ev.FromWorkerId} (T#{ev.FromThreadId}) -> {ev.ToWorkerId} (T#{ev.ToThreadId}) на тике {ev.AtTick}!");
+                        payload = new
+                        {
+                            ok = true,
+                            fromWorker = ev.FromWorkerId,
+                            toWorker = ev.ToWorkerId,
+                            fromThreadId = ev.FromThreadId,
+                            toThreadId = ev.ToThreadId,
+                            generation = ev.Generation,
+                            workers = _server.WorkerIds,
+                        };
+
+                        _latestRadar = await _proxy.GetSnapshotAsync(cancellationToken).ConfigureAwait(false);
+                        broadcastJson = JsonSerializer.Serialize(BuildStatePayload(_latestRadar, []), WebJsonOptions);
+                    }
+                    else
+                    {
+                        payload = new { ok = false, message = result.Error.Message, workers = _server.WorkerIds };
+                    }
                 }
             }
         }
@@ -636,6 +714,830 @@ public sealed class WebCanvasBattleHost : IDisposable
         if (broadcastJson is not null)
         {
             BroadcastSseJson(broadcastJson);
+        }
+
+        string json = JsonSerializer.Serialize(payload, WebJsonOptions);
+        await WriteTextResponseAsync(context.Response, 200, "application/json; charset=utf-8", json)
+            .ConfigureAwait(false);
+    }
+
+    private async Task HandleWorkerScaleAsync(HttpListenerContext context, CancellationToken cancellationToken)
+    {
+        string op = context.Request.QueryString["op"] ?? string.Empty;
+        string? requestedWorkerId = context.Request.QueryString["workerId"];
+        object payload;
+        string? broadcastJson = null;
+
+        await _sessionGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            if (_server is null || _proxy is null)
+            {
+                payload = new { ok = false, message = "Server not initialized." };
+            }
+            else if (string.Equals(op, "add", StringComparison.OrdinalIgnoreCase))
+            {
+                IReadOnlyList<string> beforeWorkers = _server.WorkerIds;
+                if (beforeWorkers.Count >= MaxWorkerPoolSize)
+                {
+                    payload = new
+                    {
+                        ok = false,
+                        message = string.Create(CultureInfo.InvariantCulture, $"Достигнут лимит пула воркеров ({MaxWorkerPoolSize})."),
+                        workers = beforeWorkers,
+                    };
+                }
+                else
+                {
+                    string newWorkerId = AllocateNextWorkerId(beforeWorkers);
+                    _ = _server.AddWorker(newWorkerId);
+                    IReadOnlyList<string> afterWorkers = _server.WorkerIds;
+                    _lastBanner = string.Create(
+                        CultureInfo.InvariantCulture,
+                        $"Пул масштабирован (+Worker): добавлен поток {newWorkerId} (всего воркеров: {afterWorkers.Count}).");
+                    _latestRadar = await _proxy.GetSnapshotAsync(cancellationToken).ConfigureAwait(false);
+                    broadcastJson = JsonSerializer.Serialize(BuildStatePayload(_latestRadar, []), WebJsonOptions);
+                    payload = new
+                    {
+                        ok = true,
+                        op = "add",
+                        workerId = newWorkerId,
+                        activeWorkerId = _proxy.CurrentWorkerId,
+                        workers = afterWorkers,
+                    };
+                }
+            }
+            else if (string.Equals(op, "remove", StringComparison.OrdinalIgnoreCase))
+            {
+                IReadOnlyList<string> beforeWorkers = _server.WorkerIds;
+                string targetWorkerId = !string.IsNullOrWhiteSpace(requestedWorkerId)
+                    ? requestedWorkerId.Trim()
+                    : beforeWorkers[beforeWorkers.Count - 1];
+                bool wasActiveWorker = string.Equals(targetWorkerId, _proxy.CurrentWorkerId, StringComparison.Ordinal);
+
+                DomainResult removeRes = await _server
+                    .RemoveWorkerAsync(targetWorkerId, cancellationToken: cancellationToken)
+                    .ConfigureAwait(false);
+
+                if (removeRes.IsFailure)
+                {
+                    payload = new
+                    {
+                        ok = false,
+                        op = "remove",
+                        message = removeRes.Error.Message,
+                        workers = _server.WorkerIds,
+                    };
+                }
+                else
+                {
+                    _activeWorkerId = _proxy.CurrentWorkerId;
+                    IReadOnlyList<string> afterWorkers = _server.WorkerIds;
+                    _lastBanner = wasActiveWorker
+                        ? string.Create(
+                            CultureInfo.InvariantCulture,
+                            $"SoftStop & эвакуация: воркер {targetWorkerId} снят, бой автоматически эвакуирован на {_activeWorkerId} (T#{_proxy.LastExecutedThreadId}, G{_proxy.MigrationGeneration})!")
+                        : string.Create(
+                            CultureInfo.InvariantCulture,
+                            $"Пул уменьшен (-Worker): воркер {targetWorkerId} остановлен (всего воркеров: {afterWorkers.Count}).");
+                    _latestRadar = await _proxy.GetSnapshotAsync(cancellationToken).ConfigureAwait(false);
+                    broadcastJson = JsonSerializer.Serialize(BuildStatePayload(_latestRadar, []), WebJsonOptions);
+                    payload = new
+                    {
+                        ok = true,
+                        op = "remove",
+                        removedWorkerId = targetWorkerId,
+                        evacuated = wasActiveWorker,
+                        activeWorkerId = _activeWorkerId,
+                        threadId = _proxy.LastExecutedThreadId,
+                        generation = _proxy.MigrationGeneration,
+                        workers = afterWorkers,
+                    };
+                }
+            }
+            else
+            {
+                payload = new { ok = false, message = "Unknown scale operation. Use op=add or op=remove." };
+            }
+        }
+        finally
+        {
+            _ = _sessionGate.Release();
+        }
+
+        if (broadcastJson is not null)
+        {
+            BroadcastSseJson(broadcastJson);
+        }
+
+        string json = JsonSerializer.Serialize(payload, WebJsonOptions);
+        await WriteTextResponseAsync(context.Response, 200, "application/json; charset=utf-8", json)
+            .ConfigureAwait(false);
+    }
+
+    private async Task HandleLiveSnapshotRestoreAsync(HttpListenerContext context, CancellationToken cancellationToken)
+    {
+        object payload;
+        string? broadcastJson = null;
+
+        await _sessionGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            if (_server is null || _proxy is null || _setup is null)
+            {
+                payload = new { ok = false, message = "Server not initialized." };
+            }
+            else
+            {
+                SectorRadarSnapshot radarBefore = await _proxy.GetSnapshotAsync(cancellationToken).ConfigureAwait(false);
+                string radarBeforeJson = JsonSerializer.Serialize(radarBefore);
+                int capturedTick = radarBefore.TickNumber;
+                SessionId sessionId = _setup.Session.Id;
+                BattleSessionBlueprint blueprint = _setup.Blueprint;
+
+                BattleEndpointGateway endpoint = _root.CreateEndpointGateway(_server);
+                ServerExecutionSnapshot capturedSnapshot = await endpoint
+                    .ExecuteGracefulShutdownAndSnapshotAsync(cancellationToken)
+                    .ConfigureAwait(false);
+
+                _routedHandle?.Dispose();
+                _routedHandle = null;
+                _server.Dispose();
+                _server = null;
+
+                string compactJson = JsonSerializer.Serialize(capturedSnapshot);
+                string prettyJson = JsonSerializer.Serialize(capturedSnapshot, PrettyJsonOptions);
+                ServerExecutionSnapshot deserialized = JsonSerializer.Deserialize<ServerExecutionSnapshot>(compactJson)
+                    ?? throw new InvalidOperationException("Failed to deserialize live server snapshot.");
+
+                if (_humanControlled && _humanPilot is not null)
+                {
+                    _humanPilot.PrepareDeterministicReplay(capturedTick);
+                }
+
+                AssembledBattleSetup? rebuiltSetup = null;
+                RestoredBattleSessionRegistration Restorer(GameExecutionSnapshot gameSnap)
+                {
+                    AssembledBattleSetup assembled = _root.AssembleSessionFromBlueprint(
+                        blueprint,
+                        gameSnap.Config.Seed,
+                        gameSnap.Config.MaxTicks,
+                        gameSnap.Config.IsRated);
+                    rebuiltSetup = assembled;
+                    return new RestoredBattleSessionRegistration(assembled.Session, assembled.FleetCommandSources);
+                }
+
+                BattleExecutionServer restoredServer = await BattleExecutionServer
+                    .RestoreFromSnapshotAsync(
+                        deserialized,
+                        Restorer,
+                        _root.TimeProvider,
+                        CreateArenaWorkerOptions(),
+                        cancellationToken)
+                    .ConfigureAwait(false);
+
+                if (!restoredServer.TryGetSessionRunner(sessionId, out IBattleSessionRunner? runner)
+                    || runner is not BattleSessionExecutionProxy restoredProxy
+                    || rebuiltSetup is null)
+                {
+                    restoredServer.Dispose();
+                    throw new InvalidOperationException("Restored live battle proxy was not registered.");
+                }
+
+                _server = restoredServer;
+                _setup = rebuiltSetup;
+                _proxy = restoredProxy;
+                _routedHandle = _root.BindRestoredRoutedSession(restoredProxy, rebuiltSetup);
+                _activeWorkerId = restoredProxy.CurrentWorkerId;
+                _serverInstance++;
+
+                SectorRadarSnapshot radarAfter = await _proxy.GetSnapshotAsync(cancellationToken).ConfigureAwait(false);
+                string radarAfterJson = JsonSerializer.Serialize(radarAfter);
+                bool bitExactMatch = string.Equals(radarBeforeJson, radarAfterJson, StringComparison.Ordinal);
+
+                _latestRadar = radarAfter;
+                _latestTickEvents = [];
+                _lastBanner = string.Create(
+                    CultureInfo.InvariantCulture,
+                    $"JSON-снимок ({compactJson.Length} байт) -> Сервер #{_serverInstance} восстановлен на тике {radarAfter.TickNumber} ({_activeWorkerId} T#{_proxy.LastExecutedThreadId}) | Bit-Exact: {(bitExactMatch ? "100% ДА" : "НЕТ")}!");
+
+                broadcastJson = JsonSerializer.Serialize(BuildStatePayload(_latestRadar, []), WebJsonOptions);
+                payload = new
+                {
+                    ok = true,
+                    serverInstance = _serverInstance,
+                    capturedTick,
+                    restoredTick = radarAfter.TickNumber,
+                    status = radarAfter.Status.ToString(),
+                    workerId = _activeWorkerId,
+                    threadId = _proxy.LastExecutedThreadId,
+                    generation = _proxy.MigrationGeneration,
+                    workers = _server.WorkerIds,
+                    bitExactMatch,
+                    jsonBytes = compactJson.Length,
+                    prettyJson,
+                };
+            }
+        }
+        finally
+        {
+            _ = _sessionGate.Release();
+        }
+
+        if (broadcastJson is not null)
+        {
+            BroadcastSseJson(broadcastJson);
+        }
+
+        string responseJson = JsonSerializer.Serialize(payload, WebJsonOptions);
+        await WriteTextResponseAsync(context.Response, 200, "application/json; charset=utf-8", responseJson)
+            .ConfigureAwait(false);
+    }
+
+    private async Task HandleReferenceSnapshotDemoAsync(HttpListenerContext context, CancellationToken cancellationToken)
+    {
+        using SpaceBattleCompositionRoot demoRoot = new(_root.TimeProvider);
+        using StringWriter logWriter = new(CultureInfo.InvariantCulture);
+        TournamentDemoFacade facade = new(demoRoot, logWriter);
+
+        (SectorRadarSnapshot referenceFinal, SectorRadarSnapshot restoredFinal, int snapshotJsonLength) = await facade
+            .RunJsonSnapshotAndRestoreDemoAsync(withRulePlugins: true, cancellationToken)
+            .ConfigureAwait(false);
+
+        bool bitExactMatch = string.Equals(
+            JsonSerializer.Serialize(referenceFinal),
+            JsonSerializer.Serialize(restoredFinal),
+            StringComparison.Ordinal);
+
+        string json = JsonSerializer.Serialize(
+            new
+            {
+                ok = true,
+                splitTick = 10,
+                referenceTick = referenceFinal.TickNumber,
+                restoredTick = restoredFinal.TickNumber,
+                referenceOutcome = referenceFinal.Outcome.Status.ToString(),
+                restoredOutcome = restoredFinal.Outcome.Status.ToString(),
+                bitExactMatch,
+                jsonBytes = snapshotJsonLength,
+                log = logWriter.ToString().Trim(),
+            },
+            WebJsonOptions);
+
+        await WriteTextResponseAsync(context.Response, 200, "application/json; charset=utf-8", json)
+            .ConfigureAwait(false);
+    }
+
+    private async Task HandleOcpCompareAsync(HttpListenerContext context, CancellationToken cancellationToken)
+    {
+        _ = cancellationToken;
+        int seed = ParseIntOrDefault(context.Request.QueryString["seed"], defaultValue: 777, minValue: 1, maxValue: 999999);
+        int maxTicks = ParseIntOrDefault(context.Request.QueryString["maxTicks"], defaultValue: 40, minValue: 10, maxValue: 120);
+
+        using SpaceBattleCompositionRoot compareRoot = new(_root.TimeProvider);
+        PlayerId firstPlayer = compareRoot.CreateNamedPlayerId("hunter-alpha");
+        PlayerId secondPlayer = compareRoot.CreateNamedPlayerId("sniper-omega");
+
+        AssembledBattleSetup pureSetup = compareRoot.CreateStandardDuelSetup(
+            SessionId.New(),
+            seed,
+            maxTicks,
+            withRulePlugins: false,
+            firstPlayerId: firstPlayer,
+            secondPlayerId: secondPlayer,
+            firstBotFactory: static () => new HunterBot(SpaceBattleCompositionRoot.PlasmaTorpedoId),
+            secondBotFactory: static () => new SniperBot(SpaceBattleCompositionRoot.PulseLaserId));
+
+        AssembledBattleSetup pluginSetup = compareRoot.CreateStandardDuelSetup(
+            SessionId.New(),
+            seed,
+            maxTicks,
+            withRulePlugins: true,
+            firstPlayerId: firstPlayer,
+            secondPlayerId: secondPlayer,
+            firstBotFactory: static () => new HunterBot(SpaceBattleCompositionRoot.PlasmaTorpedoId),
+            secondBotFactory: static () => new SniperBot(SpaceBattleCompositionRoot.PulseLaserId));
+
+        while (pureSetup.Session.Status == BattleSessionStatus.Running)
+        {
+            _ = pureSetup.Session.StepTick();
+        }
+
+        while (pluginSetup.Session.Status == BattleSessionStatus.Running)
+        {
+            _ = pluginSetup.Session.StepTick();
+        }
+
+        SectorRadarSnapshot pureFinal = pureSetup.Session.CaptureRadarSnapshot();
+        SectorRadarSnapshot pluginFinal = pluginSetup.Session.CaptureRadarSnapshot();
+        RuleTelemetrySnapshot? ruleSnap = pluginSetup.RuleBundle?.CaptureLatestSnapshot();
+
+        bool diverged = !string.Equals(
+            JsonSerializer.Serialize(pureFinal.Fleets),
+            JsonSerializer.Serialize(pluginFinal.Fleets),
+            StringComparison.Ordinal)
+            || pureFinal.TickNumber != pluginFinal.TickNumber
+            || pureFinal.Outcome.Status != pluginFinal.Outcome.Status;
+
+        string json = JsonSerializer.Serialize(
+            new
+            {
+                ok = true,
+                seed,
+                maxTicks,
+                diverged,
+                pureCore = BuildOcpRunSummary(compareRoot, pureFinal, ruleSnap: null),
+                withPlugins = BuildOcpRunSummary(compareRoot, pluginFinal, ruleSnap),
+            },
+            WebJsonOptions);
+
+        await WriteTextResponseAsync(context.Response, 200, "application/json; charset=utf-8", json)
+            .ConfigureAwait(false);
+    }
+
+    private async Task HandleTournamentStateAsync(HttpListenerContext context, CancellationToken cancellationToken)
+    {
+        (bool hasCompleted, bool published, string? arenaSummary) = await CaptureArenaCompletionSummaryAsync(cancellationToken)
+            .ConfigureAwait(false);
+
+        object statePayload;
+        await _tournamentGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            statePayload = BuildTournamentStatePayloadUnderLock(hasCompleted, published, arenaSummary);
+        }
+        finally
+        {
+            _ = _tournamentGate.Release();
+        }
+
+        string json = JsonSerializer.Serialize(statePayload, WebJsonOptions);
+        await WriteTextResponseAsync(context.Response, 200, "application/json; charset=utf-8", json)
+            .ConfigureAwait(false);
+    }
+
+    private async Task HandleTournamentMiniAsync(HttpListenerContext context, CancellationToken cancellationToken)
+    {
+        (bool hasCompleted, bool published, string? arenaSummary) = await CaptureArenaCompletionSummaryAsync(cancellationToken)
+            .ConfigureAwait(false);
+
+        object payload;
+        await _tournamentGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            if (_tournamentRoot.Leaderboard.Status == SeasonStatus.Closed)
+            {
+                ResetTournamentStateUnderLock();
+                AppendTournamentLog("Предыдущий сезон был закрыт -> автоматически открыт новый сезон.");
+            }
+
+            PlayerId[] players =
+            [
+                _tournamentRoot.CreateNamedPlayerId("ace-vega"),
+                _tournamentRoot.CreateNamedPlayerId("cmdr-orion"),
+                _tournamentRoot.CreateNamedPlayerId("pilot-lyra"),
+                _tournamentRoot.CreateNamedPlayerId("admiral-cygnus"),
+            ];
+
+            (int First, int Second, int Seed)[] fixtures =
+            [
+                (0, 1, 1001),
+                (2, 3, 1002),
+                (0, 2, 1003),
+                (1, 3, 1004),
+                (0, 3, 1005),
+                (1, 2, 1006),
+            ];
+
+            using BattleExecutionServer tournamentServer = new(_tournamentRoot.TimeProvider, initialWorkerCount: 2);
+            List<BattleSessionCompletedEvent> completedEvents = [];
+
+            for (int index = 0; index < fixtures.Length; index++)
+            {
+                (int firstIdx, int secondIdx, int matchSeed) = fixtures[index];
+                Func<IBotCommandSource> secondFactory = index % 2 == 0
+                    ? static () => new KiterBot(SpaceBattleCompositionRoot.PulseLaserId)
+                    : static () => new SniperBot(SpaceBattleCompositionRoot.PlasmaTorpedoId);
+
+                AssembledBattleSetup setup = _tournamentRoot.CreateStandardDuelSetup(
+                    SessionId.New(),
+                    matchSeed + (_tournamentSeasonNumber * 100),
+                    maxTicks: 45,
+                    withRulePlugins: true,
+                    firstPlayerId: players[firstIdx],
+                    secondPlayerId: players[secondIdx],
+                    firstBotFactory: static () => new HunterBot(SpaceBattleCompositionRoot.PlasmaTorpedoId),
+                    secondBotFactory: secondFactory,
+                    isRated: true);
+
+                using RoutedSessionHandle handle = await _tournamentRoot
+                    .RegisterRoutedGameAsync(tournamentServer, setup, cancellationToken: cancellationToken)
+                    .ConfigureAwait(false);
+
+                BattleSessionCompletedEvent? completed = null;
+                while (completed is null)
+                {
+                    DomainResult<TickExecutionReport> step = await handle.Proxy
+                        .StepTickAsync(cancellationToken)
+                        .ConfigureAwait(false);
+                    if (step.IsFailure)
+                    {
+                        break;
+                    }
+
+                    completed = step.Value.CompletedEvent;
+                    if (step.Value.Status != BattleSessionStatus.Running)
+                    {
+                        break;
+                    }
+                }
+
+                if (completed is not null)
+                {
+                    completedEvents.Add(completed);
+                }
+            }
+
+            Task[] publishTasks = completedEvents
+                .Select(evt => Task.Run(() => _tournamentRoot.EventBus.PublishAsync(evt, cancellationToken), cancellationToken))
+                .ToArray();
+            await Task.WhenAll(publishTasks).ConfigureAwait(false);
+
+            int duplicatesInRun = 0;
+            if (completedEvents.Count > 0)
+            {
+                _lastTournamentEvent = completedEvents[0];
+                int reportsBeforeDuplicate = _tournamentRoot.TournamentConsumer.Reports.Count;
+                await _tournamentRoot.EventBus.PublishAsync(completedEvents[0], cancellationToken).ConfigureAwait(false);
+                if (_tournamentRoot.TournamentConsumer.Reports.Count > reportsBeforeDuplicate
+                    && _tournamentRoot.TournamentConsumer.Reports[reportsBeforeDuplicate].Outcome == BattleSessionProcessingOutcome.SkippedDuplicateSession)
+                {
+                    duplicatesInRun = 1;
+                    _tournamentDuplicatesSkipped++;
+                }
+            }
+
+            AppendTournamentLog(string.Create(
+                CultureInfo.InvariantCulture,
+                $"Мини-турнир: сыграно {completedEvents.Count} матчей на 2 воркерах, опубликованы параллельно (OrderedLock + DeadlockFreeLeaderboardProxy), дубль отброшен: {duplicatesInRun}."));
+
+            payload = new
+            {
+                ok = true,
+                matchesExecuted = completedEvents.Count,
+                duplicatesSkippedInRun = duplicatesInRun,
+                message = string.Create(
+                    CultureInfo.InvariantCulture,
+                    $"Мини-турнир завершён ({completedEvents.Count} матчей, Elo обновлён, проверка идемпотентности пройдена)."),
+                state = BuildTournamentStatePayloadUnderLock(hasCompleted, published, arenaSummary),
+            };
+        }
+        finally
+        {
+            _ = _tournamentGate.Release();
+        }
+
+        string json = JsonSerializer.Serialize(payload, WebJsonOptions);
+        await WriteTextResponseAsync(context.Response, 200, "application/json; charset=utf-8", json)
+            .ConfigureAwait(false);
+    }
+
+    private async Task HandleTournamentPublishArenaAsync(HttpListenerContext context, CancellationToken cancellationToken)
+    {
+        BattleSessionCompletedEvent? arenaEvent;
+        string? arenaSummary;
+        await _sessionGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            arenaEvent = _lastCompletedArenaEvent;
+            arenaSummary = FormatArenaCompletedSummary(arenaEvent);
+        }
+        finally
+        {
+            _ = _sessionGate.Release();
+        }
+
+        object payload;
+        bool markPublished = false;
+        await _tournamentGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            if (arenaEvent is null)
+            {
+                payload = new
+                {
+                    ok = false,
+                    message = "Бой на Арене ещё не завершён. Доиграй матч или включи «Демо 2×2 (Боты)».",
+                    state = BuildTournamentStatePayloadUnderLock(false, false, null),
+                };
+            }
+            else if (_tournamentRoot.Leaderboard.Status == SeasonStatus.Closed)
+            {
+                payload = new
+                {
+                    ok = false,
+                    message = "Сезон закрыт (5.4). Нажми «Новый сезон», чтобы опубликовать бой Арены.",
+                    state = BuildTournamentStatePayloadUnderLock(true, _arenaMatchPublished, arenaSummary),
+                };
+            }
+            else
+            {
+                int reportsBefore = _tournamentRoot.TournamentConsumer.Reports.Count;
+                await _tournamentRoot.EventBus.PublishAsync(arenaEvent, cancellationToken).ConfigureAwait(false);
+                _lastTournamentEvent = arenaEvent;
+
+                BattleSessionProcessingReport report = _tournamentRoot.TournamentConsumer.Reports[reportsBefore];
+                if (report.Outcome == BattleSessionProcessingOutcome.SkippedDuplicateSession)
+                {
+                    _tournamentDuplicatesSkipped++;
+                    AppendTournamentLog(string.Create(
+                        CultureInfo.InvariantCulture,
+                        $"Идемпотентность (Арена): повтор события {arenaEvent.SessionId.Value.ToString("N")[..8]} отклонён -> SkippedDuplicateSession."));
+                    payload = new
+                    {
+                        ok = true,
+                        outcome = report.Outcome.ToString(),
+                        message = "Повторная публикация боя Арены корректно проигнорирована (SkippedDuplicateSession – идемпотентность!).",
+                        state = BuildTournamentStatePayloadUnderLock(true, true, arenaSummary),
+                    };
+                }
+                else
+                {
+                    markPublished = true;
+                    string firstName = _tournamentRoot.ResolvePlayerCallsign(arenaEvent.FirstPlayerId);
+                    string secondName = _tournamentRoot.ResolvePlayerCallsign(arenaEvent.SecondPlayerId);
+                    AppendTournamentLog(string.Create(
+                        CultureInfo.InvariantCulture,
+                        $"Бой Арены ({firstName} vs {secondName}) учтён в Контексте 5 -> {report.Outcome}."));
+                    payload = new
+                    {
+                        ok = true,
+                        outcome = report.Outcome.ToString(),
+                        message = string.Create(
+                            CultureInfo.InvariantCulture,
+                            $"Бой Арены ({firstName} vs {secondName}) опубликован в Турнир -> Elo и Top-100 обновлены!"),
+                        state = BuildTournamentStatePayloadUnderLock(true, true, arenaSummary),
+                    };
+                }
+            }
+        }
+        finally
+        {
+            _ = _tournamentGate.Release();
+        }
+
+        if (markPublished)
+        {
+            string? broadcastJson = null;
+            await _sessionGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+            try
+            {
+                _arenaMatchPublished = true;
+                if (_latestRadar is not null)
+                {
+                    broadcastJson = JsonSerializer.Serialize(BuildStatePayload(_latestRadar, []), WebJsonOptions);
+                }
+            }
+            finally
+            {
+                _ = _sessionGate.Release();
+            }
+
+            if (broadcastJson is not null)
+            {
+                BroadcastSseJson(broadcastJson);
+            }
+        }
+
+        string json = JsonSerializer.Serialize(payload, WebJsonOptions);
+        await WriteTextResponseAsync(context.Response, 200, "application/json; charset=utf-8", json)
+            .ConfigureAwait(false);
+    }
+
+    private async Task HandleTournamentDuplicateAsync(HttpListenerContext context, CancellationToken cancellationToken)
+    {
+        (bool hasCompleted, bool published, string? arenaSummary) = await CaptureArenaCompletionSummaryAsync(cancellationToken)
+            .ConfigureAwait(false);
+
+        object payload;
+        await _tournamentGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            if (_lastTournamentEvent is null)
+            {
+                payload = new
+                {
+                    ok = false,
+                    message = "Нет сохранённого события матча. Сначала запусти «Мини-турнир» или опубликуй бой Арены.",
+                    state = BuildTournamentStatePayloadUnderLock(hasCompleted, published, arenaSummary),
+                };
+            }
+            else
+            {
+                int reportsBefore = _tournamentRoot.TournamentConsumer.Reports.Count;
+                await _tournamentRoot.EventBus.PublishAsync(_lastTournamentEvent, cancellationToken).ConfigureAwait(false);
+                BattleSessionProcessingReport report = _tournamentRoot.TournamentConsumer.Reports[reportsBefore];
+                if (report.Outcome == BattleSessionProcessingOutcome.SkippedDuplicateSession)
+                {
+                    _tournamentDuplicatesSkipped++;
+                }
+
+                AppendTournamentLog(string.Create(
+                    CultureInfo.InvariantCulture,
+                    $"Проверка идемпотентности (SessionId {_lastTournamentEvent.SessionId.Value.ToString("N")[..8]}): {report.Outcome}."));
+                payload = new
+                {
+                    ok = true,
+                    outcome = report.Outcome.ToString(),
+                    message = string.Create(
+                        CultureInfo.InvariantCulture,
+                        $"Повторная доставка BattleSessionCompletedEvent -> {report.Outcome} (рейтинг не искажён!)."),
+                    state = BuildTournamentStatePayloadUnderLock(hasCompleted, published, arenaSummary),
+                };
+            }
+        }
+        finally
+        {
+            _ = _tournamentGate.Release();
+        }
+
+        string json = JsonSerializer.Serialize(payload, WebJsonOptions);
+        await WriteTextResponseAsync(context.Response, 200, "application/json; charset=utf-8", json)
+            .ConfigureAwait(false);
+    }
+
+    private async Task HandleTournamentDeactivateAsync(HttpListenerContext context, CancellationToken cancellationToken)
+    {
+        string rawPlayerId = context.Request.QueryString["playerId"] ?? string.Empty;
+        (bool hasCompleted, bool published, string? arenaSummary) = await CaptureArenaCompletionSummaryAsync(cancellationToken)
+            .ConfigureAwait(false);
+
+        object payload;
+        await _tournamentGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            if (!Guid.TryParse(rawPlayerId, out Guid parsedGuid) || parsedGuid == Guid.Empty)
+            {
+                payload = new
+                {
+                    ok = false,
+                    message = "Некорректный playerId для деактивации (Flow 5.3).",
+                    state = BuildTournamentStatePayloadUnderLock(hasCompleted, published, arenaSummary),
+                };
+            }
+            else
+            {
+                PlayerId playerId = PlayerId.From(parsedGuid);
+                string callsign = _tournamentRoot.ResolvePlayerCallsign(playerId);
+                DomainResult<PlayerDeactivationReport> result = _tournamentRoot.DeactivationService.RequestDeactivation(playerId);
+
+                if (result.IsFailure)
+                {
+                    AppendTournamentLog(string.Create(
+                        CultureInfo.InvariantCulture,
+                        $"Flow 5.3 ({callsign}): отказ – {result.Error.Message}"));
+                    payload = new
+                    {
+                        ok = false,
+                        message = result.Error.Message,
+                        state = BuildTournamentStatePayloadUnderLock(hasCompleted, published, arenaSummary),
+                    };
+                }
+                else
+                {
+                    if (result.Value.FrozenRating is { } frozen && _tournamentRoot.Leaderboard.Status == SeasonStatus.Open)
+                    {
+                        _ = _tournamentRoot.Leaderboard.FreezeDeactivatedPlayer(
+                            playerId,
+                            frozen,
+                            _tournamentRoot.TimeProvider.GetUtcNow());
+                    }
+
+                    AppendTournamentLog(string.Create(
+                        CultureInfo.InvariantCulture,
+                        $"Flow 5.3: игрок {callsign} -> {result.Value.Status}, рейтинг заморожен ({result.Value.FrozenRating?.Value ?? 0})."));
+                    payload = new
+                    {
+                        ok = true,
+                        callsign,
+                        status = result.Value.Status.ToString(),
+                        frozenRating = result.Value.FrozenRating?.Value,
+                        message = string.Create(
+                            CultureInfo.InvariantCulture,
+                            $"Flow 5.3: игрок {callsign} деактивирован ({result.Value.Status}), рейтинг заморожен в Top-100!"),
+                        state = BuildTournamentStatePayloadUnderLock(hasCompleted, published, arenaSummary),
+                    };
+                }
+            }
+        }
+        finally
+        {
+            _ = _tournamentGate.Release();
+        }
+
+        string json = JsonSerializer.Serialize(payload, WebJsonOptions);
+        await WriteTextResponseAsync(context.Response, 200, "application/json; charset=utf-8", json)
+            .ConfigureAwait(false);
+    }
+
+    private async Task HandleTournamentCloseSeasonAsync(HttpListenerContext context, CancellationToken cancellationToken)
+    {
+        (bool hasCompleted, bool published, string? arenaSummary) = await CaptureArenaCompletionSummaryAsync(cancellationToken)
+            .ConfigureAwait(false);
+
+        object payload;
+        await _tournamentGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            DomainResult<SeasonFinalStandings> closeResult = _tournamentRoot.Leaderboard.CloseSeason(
+                _tournamentRoot.SeasonId,
+                _tournamentRoot.TimeProvider.GetUtcNow());
+
+            if (closeResult.IsFailure)
+            {
+                payload = new
+                {
+                    ok = false,
+                    message = closeResult.Error.Message,
+                    state = BuildTournamentStatePayloadUnderLock(hasCompleted, published, arenaSummary),
+                };
+            }
+            else
+            {
+                _closedSeasonStandings = closeResult.Value;
+                string champion = closeResult.Value.Standings.Length > 0
+                    ? _tournamentRoot.ResolvePlayerCallsign(closeResult.Value.Standings[0].PlayerId)
+                    : "(нет участников)";
+                AppendTournamentLog(string.Create(
+                    CultureInfo.InvariantCulture,
+                    $"Flow 5.4: сезон '{closeResult.Value.SeasonId.Value}' ЗАКРЫТ (v{closeResult.Value.FinalVersion}) – Чемпион: {champion}, экспортов в аналитику: {_tournamentRoot.AnalyticsExporter.ExportedSnapshots.Count}."));
+                payload = new
+                {
+                    ok = true,
+                    champion,
+                    message = string.Create(
+                        CultureInfo.InvariantCulture,
+                        $"Flow 5.4: сезон '{closeResult.Value.SeasonId.Value}' закрыт! Зафиксирован неизменяемый Memento (Чемпион: {champion})."),
+                    state = BuildTournamentStatePayloadUnderLock(hasCompleted, published, arenaSummary),
+                };
+            }
+        }
+        finally
+        {
+            _ = _tournamentGate.Release();
+        }
+
+        string json = JsonSerializer.Serialize(payload, WebJsonOptions);
+        await WriteTextResponseAsync(context.Response, 200, "application/json; charset=utf-8", json)
+            .ConfigureAwait(false);
+    }
+
+    private async Task HandleTournamentResetAsync(HttpListenerContext context, CancellationToken cancellationToken)
+    {
+        bool hasCompleted;
+        string? arenaSummary;
+        string? broadcastJson = null;
+        await _sessionGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            _arenaMatchPublished = false;
+            hasCompleted = _lastCompletedArenaEvent is not null;
+            arenaSummary = FormatArenaCompletedSummary(_lastCompletedArenaEvent);
+            if (_latestRadar is not null)
+            {
+                broadcastJson = JsonSerializer.Serialize(BuildStatePayload(_latestRadar, []), WebJsonOptions);
+            }
+        }
+        finally
+        {
+            _ = _sessionGate.Release();
+        }
+
+        if (broadcastJson is not null)
+        {
+            BroadcastSseJson(broadcastJson);
+        }
+
+        object payload;
+        await _tournamentGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            ResetTournamentStateUnderLock();
+            AppendTournamentLog(string.Create(
+                CultureInfo.InvariantCulture,
+                $"Открыт новый чистый турнирный сезон '{_tournamentRoot.SeasonId.Value}'."));
+            payload = new
+            {
+                ok = true,
+                message = string.Create(
+                    CultureInfo.InvariantCulture,
+                    $"Открыт новый сезон '{_tournamentRoot.SeasonId.Value}'."),
+                state = BuildTournamentStatePayloadUnderLock(hasCompleted, false, arenaSummary),
+            };
+        }
+        finally
+        {
+            _ = _tournamentGate.Release();
         }
 
         string json = JsonSerializer.Serialize(payload, WebJsonOptions);
@@ -931,34 +1833,8 @@ public sealed class WebCanvasBattleHost : IDisposable
             }
         }
 
-        List<string> activePlugins = [];
-        List<string> recentLogs = [];
-        if (ruleSnap is not null)
-        {
-            for (int i = 0; i < ruleSnap.AttachedPlugins.Count; i++)
-            {
-                RulePluginDescriptor plugin = ruleSnap.AttachedPlugins[i];
-                string hooks = (plugin.HasActionInterceptor, plugin.HasTickPhaseHook) switch
-                {
-                    (true, true) => "action+tick",
-                    (true, false) => "action",
-                    (false, true) => "tick",
-                    _ => "passive",
-                };
-                activePlugins.Add(string.Create(
-                    CultureInfo.InvariantCulture,
-                    $"[P{plugin.Priority}] {plugin.Id.Value} ({hooks})"));
-            }
-
-            for (int i = 0; i < ruleSnap.RecentRuleLogs.Count; i++)
-            {
-                RuleExecutionLogEntry entry = ruleSnap.RecentRuleLogs[i];
-                string detail = string.IsNullOrEmpty(entry.ErrorCode) ? string.Empty : $" ({entry.ErrorCode})";
-                recentLogs.Add(string.Create(
-                    CultureInfo.InvariantCulture,
-                    $"T{entry.TickNumber} [{entry.RuleId.Value}] {entry.Outcome}: {entry.Detail}{detail}"));
-            }
-        }
+        List<string> activePlugins = BuildActivePluginsList(ruleSnap);
+        List<string> recentLogs = BuildRecentRuleLogsList(ruleSnap);
 
         int cooldownRemaining = 0;
         int cooldownMax = _humanPilot?.WeaponCooldownInterval ?? 5;
@@ -970,6 +1846,8 @@ public sealed class WebCanvasBattleHost : IDisposable
         return new
         {
             sessionId = radar.SessionId.Value.ToString("N"),
+            seed = _seed,
+            serverInstance = _serverInstance,
             tick = radar.TickNumber,
             maxTicks = MaxTicksPerMatch,
             tickMs = ServerTickIntervalMs,
@@ -989,10 +1867,13 @@ public sealed class WebCanvasBattleHost : IDisposable
             workerId = _proxy?.CurrentWorkerId ?? _activeWorkerId,
             threadId = _proxy?.LastExecutedThreadId ?? 0,
             generation = _proxy?.MigrationGeneration ?? 0,
+            workers = _server?.WorkerIds ?? Array.Empty<string>(),
             paused = !_realTimeRunning,
             waitingStart = _waitingFirstInput,
             humanMode = _humanControlled,
             rulesEnabled = _withRulePlugins,
+            hasCompletedArenaEvent = _lastCompletedArenaEvent is not null,
+            arenaMatchPublished = _arenaMatchPublished,
             cooldownRemaining,
             cooldownMax,
             banner = _lastBanner,
@@ -1005,6 +1886,286 @@ public sealed class WebCanvasBattleHost : IDisposable
             activePlugins,
             ruleLogs = recentLogs,
         };
+    }
+
+    private static WorkerOptions CreateArenaWorkerOptions()
+    {
+        return WorkerOptions.Create(
+            inputQueueCapacity: 256,
+            maxInputBatchSize: 16,
+            maxMessagesPerGameQuantum: 8,
+            maxForwardingHops: 8,
+            idleWaitTimeout: TimeSpan.FromMilliseconds(1),
+            orphanIdleTimeout: TimeSpan.FromMinutes(10)).Value;
+    }
+
+    private SpaceBattleCompositionRoot CreateTournamentRoot(int seasonNumber)
+    {
+        SeasonId seasonId = SeasonId.Create(string.Create(CultureInfo.InvariantCulture, $"2026-S{seasonNumber}"));
+        SpaceBattleCompositionRoot tournamentRoot = new(_root.TimeProvider, seasonId);
+
+        // Pre-register arena & mini-tournament callsigns so Leaderboard displays readable names (deterministic SHA-256 IDs).
+        _ = tournamentRoot.CreateNamedPlayerId("ТЫ");
+        _ = tournamentRoot.CreateNamedPlayerId("Ас-ИИ");
+        _ = tournamentRoot.CreateNamedPlayerId("Альфа-ИИ");
+        _ = tournamentRoot.CreateNamedPlayerId("Омега-ИИ");
+        _ = tournamentRoot.CreateNamedPlayerId("ace-vega");
+        _ = tournamentRoot.CreateNamedPlayerId("cmdr-orion");
+        _ = tournamentRoot.CreateNamedPlayerId("pilot-lyra");
+        _ = tournamentRoot.CreateNamedPlayerId("admiral-cygnus");
+        return tournamentRoot;
+    }
+
+    private void ResetTournamentStateUnderLock()
+    {
+        _tournamentRoot.Dispose();
+        _tournamentSeasonNumber++;
+        _tournamentRoot = CreateTournamentRoot(_tournamentSeasonNumber);
+        _closedSeasonStandings = null;
+        _lastTournamentEvent = null;
+        _tournamentDuplicatesSkipped = 0;
+        _tournamentLogs.Clear();
+    }
+
+    private void AppendTournamentLog(string entry)
+    {
+        _tournamentLogs.Add(entry);
+        if (_tournamentLogs.Count > 30)
+        {
+            _tournamentLogs.RemoveAt(0);
+        }
+    }
+
+    private async Task<(bool HasCompleted, bool Published, string? Summary)> CaptureArenaCompletionSummaryAsync(
+        CancellationToken cancellationToken)
+    {
+        await _sessionGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            return (
+                _lastCompletedArenaEvent is not null,
+                _arenaMatchPublished,
+                FormatArenaCompletedSummary(_lastCompletedArenaEvent));
+        }
+        finally
+        {
+            _ = _sessionGate.Release();
+        }
+    }
+
+    private string? FormatArenaCompletedSummary(BattleSessionCompletedEvent? completedEvent)
+    {
+        if (completedEvent is null)
+        {
+            return null;
+        }
+
+        string p1 = _root.ResolvePlayerCallsign(completedEvent.FirstPlayerId);
+        string p2 = _root.ResolvePlayerCallsign(completedEvent.SecondPlayerId);
+        string outcome = completedEvent.WinnerId is { } winId
+            ? string.Create(CultureInfo.InvariantCulture, $"победа {_root.ResolvePlayerCallsign(winId)}")
+            : "ничья";
+        return string.Create(CultureInfo.InvariantCulture, $"{p1} vs {p2} ({outcome}, {completedEvent.TotalTicks} тиков)");
+    }
+
+    private object BuildTournamentStatePayloadUnderLock(bool hasCompletedArenaMatch, bool arenaMatchPublished, string? arenaSummary)
+    {
+        LeaderboardSnapshot snapshot = _tournamentRoot.Leaderboard.GetTop100Snapshot();
+        List<object> entries = new(snapshot.Entries.Length);
+        for (int i = 0; i < snapshot.Entries.Length; i++)
+        {
+            LeaderboardEntry entry = snapshot.Entries[i];
+            entries.Add(new
+            {
+                rank = entry.Rank,
+                playerId = entry.PlayerId.Value.ToString("D"),
+                callsign = _tournamentRoot.ResolvePlayerCallsign(entry.PlayerId),
+                rating = entry.Rating.Value,
+                isDeactivated = entry.IsDeactivated,
+            });
+        }
+
+        object? finalStandingsPayload = null;
+        if (_closedSeasonStandings is not null)
+        {
+            List<object> standingsRows = new(_closedSeasonStandings.Standings.Length);
+            for (int i = 0; i < _closedSeasonStandings.Standings.Length; i++)
+            {
+                LeaderboardEntry entry = _closedSeasonStandings.Standings[i];
+                standingsRows.Add(new
+                {
+                    rank = entry.Rank,
+                    callsign = _tournamentRoot.ResolvePlayerCallsign(entry.PlayerId),
+                    rating = entry.Rating.Value,
+                    isDeactivated = entry.IsDeactivated,
+                });
+            }
+
+            finalStandingsPayload = new
+            {
+                seasonId = _closedSeasonStandings.SeasonId.Value,
+                finalVersion = _closedSeasonStandings.FinalVersion,
+                closedAtUtc = _closedSeasonStandings.ClosedAtUtc.ToString("O", CultureInfo.InvariantCulture),
+                totalPlayers = _closedSeasonStandings.TotalPlayers,
+                deactivatedCount = _closedSeasonStandings.DeactivatedPlayersCount,
+                entries = standingsRows,
+            };
+        }
+
+        return new
+        {
+            seasonId = snapshot.SeasonId.Value,
+            status = snapshot.Status.ToString(),
+            version = snapshot.Version,
+            totalPlayers = snapshot.TotalPlayers,
+            processedReports = _tournamentRoot.TournamentConsumer.Reports.Count,
+            duplicatesSkipped = _tournamentDuplicatesSkipped,
+            analyticsExports = _tournamentRoot.AnalyticsExporter.ExportedSnapshots.Count,
+            hasLastEvent = _lastTournamentEvent is not null,
+            hasCompletedArenaMatch,
+            arenaMatchPublished,
+            arenaSummary,
+            leaderboard = entries,
+            finalStandings = finalStandingsPayload,
+            logs = _tournamentLogs.ToArray(),
+        };
+    }
+
+    private string AllocateNextWorkerId(IReadOnlyList<string> existingWorkers)
+    {
+        HashSet<string> existing = new(existingWorkers, StringComparer.Ordinal);
+        while (true)
+        {
+            _nextWorkerNumber++;
+            string candidate = string.Create(CultureInfo.InvariantCulture, $"worker-{_nextWorkerNumber}");
+            if (!existing.Contains(candidate))
+            {
+                return candidate;
+            }
+        }
+    }
+
+    private static object BuildOcpRunSummary(
+        SpaceBattleCompositionRoot root,
+        SectorRadarSnapshot radar,
+        RuleTelemetrySnapshot? ruleSnap)
+    {
+        int fleet1Hull = 0;
+        int fleet1Shield = 0;
+        int fleet1Fuel = 0;
+        int fleet1Ammo = 0;
+        int fleet2Hull = 0;
+        int fleet2Shield = 0;
+        int fleet2Fuel = 0;
+        int fleet2Ammo = 0;
+
+        for (int f = 0; f < radar.Fleets.Count; f++)
+        {
+            FleetTelemetrySnapshot fleet = radar.Fleets[f];
+            for (int s = 0; s < fleet.Ships.Count; s++)
+            {
+                ShipTelemetry ship = fleet.Ships[s];
+                int fuel = 0;
+                int ammo = 0;
+                if (ruleSnap is not null && ruleSnap.ResourcesByShip.TryGetValue(ship.Id, out ShipResourceSnapshot res))
+                {
+                    fuel = res.Fuel;
+                    ammo = res.Ammo;
+                }
+
+                if (f == 0)
+                {
+                    fleet1Hull += ship.Hull.Current;
+                    fleet1Shield += ship.Shield.Current;
+                    fleet1Fuel += fuel;
+                    fleet1Ammo += ammo;
+                }
+                else
+                {
+                    fleet2Hull += ship.Hull.Current;
+                    fleet2Shield += ship.Shield.Current;
+                    fleet2Fuel += fuel;
+                    fleet2Ammo += ammo;
+                }
+            }
+        }
+
+        return new
+        {
+            ticks = radar.TickNumber,
+            outcome = radar.Outcome.Status.ToString(),
+            winner = radar.Outcome.WinnerPlayerId is { } winId ? root.ResolvePlayerCallsign(winId) : null,
+            fleet1Name = radar.Fleets.Count > 0 ? root.ResolvePlayerCallsign(radar.Fleets[0].PlayerId) : "-",
+            fleet2Name = radar.Fleets.Count > 1 ? root.ResolvePlayerCallsign(radar.Fleets[1].PlayerId) : "-",
+            fleet1Alive = radar.Fleets.Count > 0 ? radar.Fleets[0].AliveShipCount : 0,
+            fleet2Alive = radar.Fleets.Count > 1 ? radar.Fleets[1].AliveShipCount : 0,
+            fleet1Hull,
+            fleet1Shield,
+            fleet1Fuel,
+            fleet1Ammo,
+            fleet2Hull,
+            fleet2Shield,
+            fleet2Fuel,
+            fleet2Ammo,
+            ruleLogEntries = ruleSnap?.TotalRuleLogEntries ?? 0,
+            activeMeteorites = ruleSnap?.Hazards.ActiveHazardCount ?? 0,
+            totalRefuelTransfers = ruleSnap?.Refuelers.TotalCompletedTransfers ?? 0,
+            totalFuelTransferred = ruleSnap?.Refuelers.TotalFuelTransferred ?? 0,
+            activePlugins = BuildActivePluginsList(ruleSnap),
+            recentLogs = BuildRecentRuleLogsList(ruleSnap),
+        };
+    }
+
+    private static List<string> BuildActivePluginsList(RuleTelemetrySnapshot? ruleSnap)
+    {
+        List<string> activePlugins = [];
+        if (ruleSnap is null)
+        {
+            return activePlugins;
+        }
+
+        for (int i = 0; i < ruleSnap.AttachedPlugins.Count; i++)
+        {
+            RulePluginDescriptor plugin = ruleSnap.AttachedPlugins[i];
+            string hooks = PluginHookLabels.GetValueOrDefault(
+                (plugin.HasActionInterceptor, plugin.HasTickPhaseHook),
+                "passive");
+            activePlugins.Add(string.Create(
+                CultureInfo.InvariantCulture,
+                $"[P{plugin.Priority}] {plugin.Id.Value} ({hooks})"));
+        }
+
+        return activePlugins;
+    }
+
+    private static List<string> BuildRecentRuleLogsList(RuleTelemetrySnapshot? ruleSnap)
+    {
+        List<string> recentLogs = [];
+        if (ruleSnap is null)
+        {
+            return recentLogs;
+        }
+
+        for (int i = 0; i < ruleSnap.RecentRuleLogs.Count; i++)
+        {
+            RuleExecutionLogEntry entry = ruleSnap.RecentRuleLogs[i];
+            string detail = string.IsNullOrEmpty(entry.ErrorCode) ? string.Empty : $" ({entry.ErrorCode})";
+            recentLogs.Add(string.Create(
+                CultureInfo.InvariantCulture,
+                $"T{entry.TickNumber} [{entry.RuleId.Value}] {entry.Outcome}: {entry.Detail}{detail}"));
+        }
+
+        return recentLogs;
+    }
+
+    private static int ParseIntOrDefault(string? raw, int defaultValue, int minValue, int maxValue)
+    {
+        if (int.TryParse(raw, NumberStyles.Integer, CultureInfo.InvariantCulture, out int parsed))
+        {
+            return Math.Clamp(parsed, minValue, maxValue);
+        }
+
+        return defaultValue;
     }
 
     private static async Task WriteSseFrameAsync(
@@ -1120,6 +2281,81 @@ public sealed class WebCanvasBattleHost : IDisposable
   .badge.migrated { border-color: #a78bfa; box-shadow: 0 0 16px rgba(167,139,250,0.60); }
   .badge strong { color: var(--emerald); }
 
+  .tab-bar { display: flex; flex-wrap: wrap; gap: 5px; align-items: center; }
+  .tab-btn {
+    background: rgba(13, 24, 44, 0.85); color: var(--muted); border: 1px solid #1f3559;
+    border-radius: 999px; padding: 4px 12px; font-size: 12px; font-weight: 700; cursor: pointer;
+    transition: all 0.16s ease;
+  }
+  .tab-btn:hover { color: var(--text); border-color: var(--cyan); background: rgba(25, 43, 73, 0.9); }
+  .tab-btn.active {
+    color: #f0f9ff; border-color: var(--cyan);
+    background: linear-gradient(135deg, rgba(2,132,199,0.45), rgba(124,58,237,0.38));
+    box-shadow: 0 0 14px rgba(56,189,248,0.28);
+  }
+  .tab-panel { display: none; flex: 1 1 0; min-height: 0; overflow: hidden; }
+  .tab-panel.active { display: flex; flex-direction: column; }
+  .tab-panel-scroll {
+    flex: 1 1 0; min-height: 0; overflow-y: auto; display: flex; flex-direction: column; gap: 10px;
+    padding-right: 2px; scrollbar-width: thin; scrollbar-color: #253b60 transparent;
+  }
+  .defense-card {
+    background: var(--panel); border: 1px solid var(--border); border-radius: 12px;
+    padding: 12px 14px; box-shadow: 0 12px 30px rgba(0,0,0,0.42);
+  }
+  .defense-bar { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; justify-content: space-between; }
+  .defense-actions { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+  .grid-2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
+  .kpi-row { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 8px; }
+  .kpi {
+    background: rgba(5, 10, 22, 0.92); border: 1px solid #1b3052; border-radius: 9px;
+    padding: 6px 10px; font-size: 11.5px; font-variant-numeric: tabular-nums;
+  }
+  .kpi span { color: var(--muted); display: block; font-size: 10px; text-transform: uppercase; letter-spacing: 0.8px; }
+  .kpi strong { color: var(--cyan); font-size: 14px; }
+  .kpi strong.ok { color: var(--emerald); }
+  .kpi strong.warn { color: var(--amber); }
+  .kpi strong.bad { color: var(--rose); }
+  .num-input {
+    width: 82px; background: #071021; color: var(--text); border: 1px solid #2a436d; border-radius: 7px;
+    padding: 4px 8px; font-size: 12px; font-family: Consolas, monospace; user-select: text;
+  }
+  .num-label { font-size: 11.5px; color: var(--muted); display: flex; align-items: center; gap: 5px; }
+  .worker-chips { display: flex; flex-wrap: wrap; gap: 5px; margin-top: 5px; }
+  .worker-chip {
+    display: inline-flex; align-items: center; gap: 5px; padding: 3px 8px; border-radius: 999px;
+    font-size: 11px; font-weight: 600; background: #0c172b; border: 1px solid #243b61; color: #cbd5e1;
+    cursor: pointer; transition: all 0.14s ease;
+  }
+  .worker-chip:hover { border-color: var(--cyan); color: #fff; }
+  .worker-chip.active {
+    background: rgba(124, 58, 237, 0.28); border-color: var(--violet); color: #ede9fe;
+    box-shadow: 0 0 12px rgba(167, 139, 250, 0.35);
+  }
+  .worker-chip .chip-x {
+    font-size: 10px; color: #fda4af; padding: 0 3px; border-radius: 4px;
+  }
+  .worker-chip .chip-x:hover { background: rgba(244, 63, 94, 0.25); }
+  .data-table { width: 100%; border-collapse: collapse; font-size: 12px; margin-top: 6px; font-variant-numeric: tabular-nums; }
+  .data-table th, .data-table td { padding: 6px 8px; border-bottom: 1px solid #162642; text-align: left; }
+  .data-table th { color: var(--muted); font-size: 10.5px; text-transform: uppercase; letter-spacing: 0.8px; }
+  .data-table tr:hover td { background: rgba(56, 189, 248, 0.05); }
+  .status-pill {
+    display: inline-block; padding: 2px 7px; border-radius: 999px; font-size: 10.5px; font-weight: 700;
+  }
+  .status-pill.open { background: rgba(52,211,153,0.16); color: #6ee7b7; border: 1px solid rgba(52,211,153,0.35); }
+  .status-pill.closed { background: rgba(251,113,133,0.16); color: #fda4af; border: 1px solid rgba(251,113,133,0.35); }
+  .status-pill.frozen { background: rgba(56,189,248,0.16); color: #7dd3fc; border: 1px solid rgba(56,189,248,0.35); }
+  .json-pre {
+    font-family: Consolas, monospace; font-size: 11px; background: #030711; border: 1px solid #182740;
+    border-radius: 8px; padding: 9px; max-height: 360px; overflow: auto; line-height: 1.42;
+    color: #93c5fd; white-space: pre; user-select: text; margin: 6px 0 0;
+  }
+  button.gold { background: linear-gradient(135deg, #d97706, #b45309); border-color: #fbbf24; color: #fffbeb; }
+  button.danger { background: linear-gradient(135deg, #9f1239, #881337); border-color: #fb7185; color: #fff1f2; }
+  button:disabled { opacity: 0.45; cursor: not-allowed; }
+  button.sm { padding: 3px 7px; font-size: 11px; border-radius: 6px; }
+
   .layout {
     flex: 1 1 0; min-height: 0; display: grid; grid-template-columns: minmax(0, 1fr) 316px;
     grid-template-rows: minmax(0, 1fr); gap: 10px;
@@ -1231,9 +2467,11 @@ public sealed class WebCanvasBattleHost : IDisposable
 
   body.is-fullscreen { padding: 0; gap: 0; background: #010308; }
   body.is-fullscreen .header,
+  body.is-fullscreen .tab-panel:not(#panel-arena),
   body.is-fullscreen .side-card,
   body.is-fullscreen .banner,
   body.is-fullscreen .toolbar { display: none !important; }
+  body.is-fullscreen #panel-arena { display: block !important; width: 100vw; height: 100dvh; }
   body.is-fullscreen .layout { display: block; width: 100vw; height: 100dvh; }
   body.is-fullscreen .arena-card {
     position: fixed; inset: 0; width: 100vw; height: 100dvh;
@@ -1245,6 +2483,7 @@ public sealed class WebCanvasBattleHost : IDisposable
   @media (max-width: 960px) {
     body:not(.is-fullscreen) { height: auto; overflow: auto; }
     body:not(.is-fullscreen) .layout { grid-template-columns: 1fr; grid-template-rows: auto; }
+    body:not(.is-fullscreen) .grid-2 { grid-template-columns: 1fr; }
     body:not(.is-fullscreen) .canvas-stage { container-type: inline-size; aspect-ratio: 16 / 9; }
     body:not(.is-fullscreen) .canvas-wrap { width: 100%; height: 100%; }
   }
@@ -1253,66 +2492,209 @@ public sealed class WebCanvasBattleHost : IDisposable
 <body>
   <div class="header">
     <div class="brand">
-      <div class="title">SPACE BATTLE – DEEP SECTOR ARENA</div>
-      <span class="pill-live">60 FPS · 20 HZ · 48-DIR VECTOR</span>
+      <div class="title">SPACE BATTLE – DEFENSE CONSOLE</div>
+      <span class="pill-live">60 FPS · 20 HZ · 48-DIR</span>
+    </div>
+    <div class="tab-bar">
+      <button tabindex="-1" class="tab-btn active" id="tab-btn-arena" onclick="switchTab('arena', this)">⚔️ Арена (3+4)</button>
+      <button tabindex="-1" class="tab-btn" id="tab-btn-ocp" onclick="switchTab('ocp', this)">🧩 OCP-сравнение</button>
+      <button tabindex="-1" class="tab-btn" id="tab-btn-tournament" onclick="switchTab('tournament', this)">🏆 Турнир (5)</button>
+      <button tabindex="-1" class="tab-btn" id="tab-btn-snapshot" onclick="switchTab('snapshot', this)">💾 JSON и Воркеры</button>
     </div>
     <div class="badges">
       <div class="badge">FPS: <strong id="b-fps">60</strong></div>
       <div class="badge">Тик: <strong id="b-tick">0</strong></div>
-      <div class="badge" id="badge-worker">Поток: <strong id="b-worker">-</strong> (#<strong id="b-thread">0</strong> · G<strong id="b-gen">0</strong>)</div>
+      <div class="badge" id="badge-worker">S<strong id="b-srv">1</strong> · <strong id="b-worker">-</strong> (#<strong id="b-thread">0</strong> · G<strong id="b-gen">0</strong>)</div>
       <div class="badge">Статус: <strong id="b-status">Running</strong></div>
     </div>
   </div>
 
-  <div class="layout">
-    <div class="card arena-card">
-      <div class="canvas-stage">
-        <div class="canvas-wrap" id="canvas-wrap">
-          <canvas id="arena"></canvas>
-          <div class="fs-hud">
-            <div class="fs-ships" id="fs-ships-panel"></div>
-            <div class="fs-top-right">
-              <div class="fs-pill fs-meta" id="fs-badge-worker">
-                <strong id="fs-fps">60</strong> FPS · T <strong id="fs-tick">0</strong> · <strong id="fs-worker">-</strong> #<strong id="fs-thread">0</strong> · G<strong id="fs-gen">0</strong>
+  <div class="tab-panel active" id="panel-arena">
+    <div class="layout">
+      <div class="card arena-card">
+        <div class="canvas-stage">
+          <div class="canvas-wrap" id="canvas-wrap">
+            <canvas id="arena"></canvas>
+            <div class="fs-hud">
+              <div class="fs-ships" id="fs-ships-panel"></div>
+              <div class="fs-top-right">
+                <div class="fs-pill fs-meta" id="fs-badge-worker">
+                  <strong id="fs-fps">60</strong> FPS · T <strong id="fs-tick">0</strong> · <strong id="fs-worker">-</strong> #<strong id="fs-thread">0</strong> · G<strong id="fs-gen">0</strong>
+                </div>
+                <div class="fs-pill fs-actions">
+                  <button tabindex="-1" class="accent" onclick="migrateThread(this)" title="Перенести поток (M/Ь)">⇄ Поток</button>
+                  <button tabindex="-1" onclick="controlOp('pause', this)" id="fs-btn-pause" title="Пауза (P/З)">⏸</button>
+                  <button tabindex="-1" onclick="restartBattle({mode: currentHuman ? 'bots' : 'human'}, this)" id="fs-btn-mode">Ты/ИИ</button>
+                  <button tabindex="-1" onclick="restartBattle({}, this)" title="Рестарт (R/К)">↻</button>
+                  <button tabindex="-1" class="fs-btn" onclick="toggleFullscreen(this)" title="Выйти (V/М/Esc)">✕ Выйти</button>
+                </div>
               </div>
-              <div class="fs-pill fs-actions">
-                <button tabindex="-1" class="accent" onclick="migrateThread(this)" title="Перенести поток (M/Ь)">⇄ Поток</button>
-                <button tabindex="-1" onclick="controlOp('pause', this)" id="fs-btn-pause" title="Пауза (P/З)">⏸</button>
-                <button tabindex="-1" onclick="restartBattle({mode: currentHuman ? 'bots' : 'human'}, this)" id="fs-btn-mode">Ты/ИИ</button>
-                <button tabindex="-1" onclick="restartBattle({}, this)" title="Рестарт (R/К)">↻</button>
-                <button tabindex="-1" class="fs-btn" onclick="toggleFullscreen(this)" title="Выйти (V/М/Esc)">✕ Выйти</button>
-              </div>
+              <div class="fs-pill fs-hint" id="fs-hint">W/Ц – газ · A/Ф, D/В – вираж · Space/А – торпеды · M/Ь – поток · V/М – выход</div>
             </div>
-            <div class="fs-pill fs-hint" id="fs-hint">W/Ц – газ · A/Ф, D/В – вираж · Space/А – торпеды · M/Ь – поток · V/М – выход</div>
           </div>
         </div>
+        <div class="banner" id="banner">Подключение к BattleExecutionServer...</div>
+        <div class="toolbar">
+          <button tabindex="-1" class="primary" id="btn-move" onpointerdown="event.preventDefault(); setHoldButton('thrust', true)" onpointerup="setHoldButton('thrust', false)" onpointerleave="setHoldButton('thrust', false)" onpointercancel="setHoldButton('thrust', false)">▲ Газ (W/Ц)</button>
+          <button tabindex="-1" id="btn-left" onpointerdown="event.preventDefault(); setHoldButton('left', true)" onpointerup="setHoldButton('left', false)" onpointerleave="setHoldButton('left', false)" onpointercancel="setHoldButton('left', false)">↺ Лево (A/Ф)</button>
+          <button tabindex="-1" id="btn-right" onpointerdown="event.preventDefault(); setHoldButton('right', true)" onpointerup="setHoldButton('right', false)" onpointerleave="setHoldButton('right', false)" onpointercancel="setHoldButton('right', false)">↻ Право (D/В)</button>
+          <button tabindex="-1" class="fire" id="btn-fire" onpointerdown="event.preventDefault(); setHoldButton('fire', true)" onpointerup="setHoldButton('fire', false)" onpointerleave="setHoldButton('fire', false)" onpointercancel="setHoldButton('fire', false)">★ ОГОНЬ (Space/А)</button>
+          <button tabindex="-1" class="accent" onclick="migrateThread(this)">⇄ Поток (M/Ь)</button>
+          <button tabindex="-1" onclick="scaleWorkers('add', null, this)" title="Добавить воркер в пул">+W</button>
+          <button tabindex="-1" onclick="scaleWorkers('remove', null, this)" title="Убрать воркер (с эвакуацией)">−W</button>
+          <button tabindex="-1" onclick="runLiveSnapshot(this, false)" title="JSON-снимок -> Рестарт сервера -> Продолжить">📸 JSON</button>
+          <button tabindex="-1" onclick="controlOp('pause', this)" id="btn-pause">Пауза (P/З)</button>
+          <button tabindex="-1" onclick="restartBattle({mode: currentHuman ? 'bots' : 'human'}, this)" id="btn-mode">Режим: Ты vs ИИ</button>
+          <button tabindex="-1" class="rules-on" onclick="restartBattle({rules: currentRules ? 'off' : 'on'}, this)" id="btn-rules">RuleBus: ON</button>
+          <button tabindex="-1" class="gold" id="btn-publish-arena" onclick="publishArenaFromToolbar(this)" disabled title="Опубликовать завершённый бой Арены в Турнир (Контекст 5)">🏆 В Турнир</button>
+          <button tabindex="-1" onclick="restartBattle({}, this)">↻ Рестарт (R/К)</button>
+          <button tabindex="-1" class="fs-btn" onclick="toggleFullscreen(this)" id="btn-fs">⛶ Полный экран (V/М)</button>
+        </div>
       </div>
-      <div class="banner" id="banner">Подключение к BattleExecutionServer...</div>
-      <div class="toolbar">
-        <button tabindex="-1" class="primary" id="btn-move" onpointerdown="event.preventDefault(); setHoldButton('thrust', true)" onpointerup="setHoldButton('thrust', false)" onpointerleave="setHoldButton('thrust', false)" onpointercancel="setHoldButton('thrust', false)">▲ Газ (W/Ц)</button>
-        <button tabindex="-1" id="btn-left" onpointerdown="event.preventDefault(); setHoldButton('left', true)" onpointerup="setHoldButton('left', false)" onpointerleave="setHoldButton('left', false)" onpointercancel="setHoldButton('left', false)">↺ Лево (A/Ф)</button>
-        <button tabindex="-1" id="btn-right" onpointerdown="event.preventDefault(); setHoldButton('right', true)" onpointerup="setHoldButton('right', false)" onpointerleave="setHoldButton('right', false)" onpointercancel="setHoldButton('right', false)">↻ Право (D/В)</button>
-        <button tabindex="-1" class="fire" id="btn-fire" onpointerdown="event.preventDefault(); setHoldButton('fire', true)" onpointerup="setHoldButton('fire', false)" onpointerleave="setHoldButton('fire', false)" onpointercancel="setHoldButton('fire', false)">★ ОГОНЬ (Space/А)</button>
-        <button tabindex="-1" class="accent" onclick="migrateThread(this)">⇄ Поток (M/Ь)</button>
-        <button tabindex="-1" onclick="controlOp('pause', this)" id="btn-pause">Пауза (P/З)</button>
-        <button tabindex="-1" onclick="restartBattle({mode: currentHuman ? 'bots' : 'human'}, this)" id="btn-mode">Режим: Ты vs ИИ</button>
-        <button tabindex="-1" class="rules-on" onclick="restartBattle({rules: currentRules ? 'off' : 'on'}, this)" id="btn-rules">RuleBus: ON</button>
-        <button tabindex="-1" onclick="restartBattle({}, this)">↻ Рестарт (R/К)</button>
-        <button tabindex="-1" class="fs-btn" onclick="toggleFullscreen(this)" id="btn-fs">⛶ Полный экран (V/М)</button>
+
+      <div class="card side-card">
+        <div class="section-title" style="margin-top:0">Управление (RU и EN)</div>
+        <div class="guide">
+          • <b>Плавный полёт:</b> зажимай вместе <kbd>W</kbd>/<kbd>Ц</kbd>/<kbd>↑</kbd> (тяга), <kbd>A</kbd>/<kbd>Ф</kbd> и <kbd>D</kbd>/<kbd>В</kbd> (плавный вираж 48 курсов) и <kbd>Space</kbd>/<kbd>А</kbd> (торпеды).<br/>
+          • <b>Орбитальные танкеры:</b> бирюзовый заправляет твой истребитель, янтарно-алый – вражеский.<br/>
+          • <kbd>V</kbd>/<kbd>М</kbd> – полный экран, <kbd>M</kbd>/<kbd>Ь</kbd> – перенос потока, <kbd>P</kbd>/<kbd>З</kbd> – пауза, <kbd>R</kbd>/<kbd>К</kbd> – рестарт.
+        </div>
+        <div class="section-title">Пул воркеров (клик – перенос)</div>
+        <div class="worker-chips" id="arena-workers-bar"></div>
+        <div class="section-title">Корабли и ресурсы</div>
+        <div id="ships-panel"></div>
+        <div class="section-title" id="logs-title">Журнал плагинов (RuleBus: ON)</div>
+        <div class="logs" id="logs-panel">Загрузка плагинов...</div>
       </div>
     </div>
+  </div>
 
-    <div class="card side-card">
-      <div class="section-title" style="margin-top:0">Управление (RU и EN)</div>
-      <div class="guide">
-        • <b>Плавный полёт:</b> зажимай вместе <kbd>W</kbd>/<kbd>Ц</kbd>/<kbd>↑</kbd> (тяга), <kbd>A</kbd>/<kbd>Ф</kbd> и <kbd>D</kbd>/<kbd>В</kbd> (плавный вираж 48 курсов) и <kbd>Space</kbd>/<kbd>А</kbd> (торпеды).<br/>
-        • <b>Орбитальные танкеры:</b> бирюзовый заправляет твой истребитель, янтарно-алый – вражеский.<br/>
-        • <kbd>V</kbd>/<kbd>М</kbd> – полноэкранный режим со стеклянным HUD, <kbd>M</kbd>/<kbd>Ь</kbd> – перенос потока, <kbd>P</kbd>/<kbd>З</kbd> – пауза, <kbd>R</kbd>/<kbd>К</kbd> – рестарт.
+  <div class="tab-panel" id="panel-ocp">
+    <div class="tab-panel-scroll">
+      <div class="defense-card">
+        <div class="defense-bar">
+          <div>
+            <div style="font-size:15px;font-weight:800;color:#7dd3fc">Сценарий 2: Проверка OCP на одном Seed (Pure BattleCore vs Full RuleBus)</div>
+            <div style="font-size:12px;color:var(--muted);margin-top:2px">Два одинаковых боя (HunterBot vs SniperBot) на идентичном Seed: слева чистый <code style="color:#cbd5e1">NoOpRuleExecutionPipeline</code>, справа 4 подключаемых плагина Контекста 4 (Топливо, Боекомплект, Метеориты, Заправщики) без единой правки ядра.</div>
+          </div>
+          <div class="defense-actions">
+            <label class="num-label">Seed: <input class="num-input" type="number" id="ocp-seed" value="777" min="1" max="999999" /></label>
+            <label class="num-label">Тиков: <input class="num-input" type="number" id="ocp-ticks" value="40" min="10" max="120" /></label>
+            <button tabindex="-1" class="primary" id="btn-ocp-run" onclick="runOcpComparison(this)">▶ Запустить OCP-сравнение</button>
+          </div>
+        </div>
+        <div class="banner" id="ocp-banner" style="margin-top:8px">Нажми «Запустить OCP-сравнение», чтобы прогнать оба боя бок о бок.</div>
       </div>
-      <div class="section-title">Корабли и ресурсы</div>
-      <div id="ships-panel"></div>
-      <div class="section-title" id="logs-title">Журнал плагинов (RuleBus: ON)</div>
-      <div class="logs" id="logs-panel">Загрузка плагинов...</div>
+
+      <div class="grid-2">
+        <div class="defense-card">
+          <div class="section-title" style="margin-top:0;color:#94a3b8">Pure BattleCore (NoOpRuleExecutionPipeline · 0 плагинов)</div>
+          <div class="kpi-row" id="ocp-pure-kpis"></div>
+          <div class="section-title">Состояние флотов на финише</div>
+          <div id="ocp-pure-fleets" class="guide">Нет данных – запусти сравнение.</div>
+        </div>
+
+        <div class="defense-card">
+          <div class="section-title" style="margin-top:0;color:#34d399">Full RuleBus (Контекст 4 · Топливо + БК + Метеориты + Заправщики)</div>
+          <div class="kpi-row" id="ocp-plug-kpis"></div>
+          <div class="section-title">Состояние флотов, угроз и заправок</div>
+          <div id="ocp-plug-fleets" class="guide">Нет данных – запусти сравнение.</div>
+          <div class="section-title">Подключённые плагины (по приоритету) и журнал RuleBus</div>
+          <div class="logs" id="ocp-plug-logs" style="max-height:220px">Нет данных.</div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div class="tab-panel" id="panel-tournament">
+    <div class="tab-panel-scroll">
+      <div class="defense-card">
+        <div class="defense-bar">
+          <div>
+            <div style="font-size:15px;font-weight:800;color:#fbbf24">Сценарий 3: Контекст 5 – Турнир, Elo, Идемпотентность, Flow 5.3 и Flow 5.4</div>
+            <div style="font-size:12px;color:var(--muted);margin-top:2px">Интеграционная шина <code style="color:#cbd5e1">BattleCore -> EventBus -> Tournament</code>: канонические блокировки пар (<code style="color:#cbd5e1">HS-10</code>), lock-free Top-100 (<code style="color:#cbd5e1">HS-11</code>), идемпотентность по <code style="color:#cbd5e1">SessionId</code>, деактивация с заморозкой (5.3) и закрытие сезона Memento (5.4).</div>
+          </div>
+          <div class="defense-actions">
+            <button tabindex="-1" class="primary" onclick="runTournamentAction('/api/tournament/mini', this)">▶ Мини-турнир (6 матчей)</button>
+            <button tabindex="-1" class="gold" id="btn-tourn-publish-arena" onclick="runTournamentAction('/api/tournament/publish-arena', this)">🏆 Опубликовать бой Арены</button>
+            <button tabindex="-1" class="accent" id="btn-tourn-dup" onclick="runTournamentAction('/api/tournament/duplicate', this)">🔁 Повторить дубль</button>
+            <button tabindex="-1" class="danger" id="btn-tourn-close" onclick="runTournamentAction('/api/tournament/close-season', this)">🔒 Закрыть сезон (5.4)</button>
+            <button tabindex="-1" onclick="runTournamentAction('/api/tournament/reset', this)">↻ Новый сезон</button>
+          </div>
+        </div>
+        <div class="banner" id="tourn-banner" style="margin-top:8px">Загрузка состояния турнирного сезона...</div>
+        <div class="kpi-row" id="tourn-kpis"></div>
+      </div>
+
+      <div class="grid-2">
+        <div class="defense-card">
+          <div class="section-title" style="margin-top:0">Top-100 Таблица лидеров (DeadlockFreeLeaderboardProxy · Volatile.Read)</div>
+          <table class="data-table">
+            <thead>
+              <tr><th>#</th><th>Позывной</th><th>Elo</th><th>Статус</th><th>Flow 5.3</th></tr>
+            </thead>
+            <tbody id="tourn-table-body">
+              <tr><td colspan="5" style="color:var(--muted)">Пока нет завершённых матчей. Запусти «Мини-турнир» или опубликуй бой Арены.</td></tr>
+            </tbody>
+          </table>
+          <div id="tourn-final-standings" style="display:none;margin-top:12px">
+            <div class="section-title" style="color:#fbbf24">Неизменяемый Memento: SeasonFinalStandings (Flow 5.4)</div>
+            <div class="guide" id="tourn-standings-body"></div>
+          </div>
+        </div>
+
+        <div class="defense-card">
+          <div class="section-title" style="margin-top:0">Связь с живой Ареной (Контекст 3 -> Контекст 5)</div>
+          <div class="guide" id="tourn-arena-status">Заверши бой на вкладке «Арена» (или в режиме «Демо 2×2»), и его событие <code style="color:#7dd3fc">BattleSessionCompletedEvent</code> можно будет отправить в рейтинг одной кнопкой (повторное нажатие покажет <code style="color:#fbbf24">SkippedDuplicateSession</code>).</div>
+          <div class="section-title">Журнал обработки событий EventBus</div>
+          <div class="logs" id="tourn-logs" style="max-height:290px">Событий пока нет.</div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div class="tab-panel" id="panel-snapshot">
+    <div class="tab-panel-scroll">
+      <div class="defense-card">
+        <div class="defense-bar">
+          <div>
+            <div style="font-size:15px;font-weight:800;color:#a78bfa">Сценарий 4 + LEC05: Динамический пул воркеров, SoftStop-эвакуация и JSON-снимок/восстановление</div>
+            <div style="font-size:12px;color:var(--muted);margin-top:2px">Управляй потоками <code style="color:#cbd5e1">BattleExecutionServer</code> на лету (удаление активного воркера эвакуирует живой бой через <code style="color:#cbd5e1">GameMigrationProxy</code>!), снимай реальный JSON-снимок сервера с выключением и побитово точным восстановлением.</div>
+          </div>
+          <div class="defense-actions">
+            <button tabindex="-1" class="rules-on" onclick="scaleWorkers('add', null, this)">+ Добавить воркер</button>
+            <button tabindex="-1" class="accent" onclick="migrateThread(this)">⇄ Перенести поток</button>
+            <button tabindex="-1" class="danger" onclick="scaleWorkers('remove', null, this)">− Убрать последний воркер</button>
+          </div>
+        </div>
+        <div class="kpi-row" id="snap-worker-kpis"></div>
+        <div class="section-title">Активные потоки (клик – миграция на воркер, ✕ – SoftStop и эвакуация боя)</div>
+        <div class="worker-chips" id="snap-workers-bar"></div>
+      </div>
+
+      <div class="grid-2">
+        <div class="defense-card">
+          <div class="defense-bar">
+            <div class="section-title" style="margin:0;color:#38bdf8">Живой JSON-снимок Арены -> Рестарт сервера -> Продолжить</div>
+            <button tabindex="-1" class="primary" id="btn-snap-live" onclick="runLiveSnapshot(this, true)">📸 Снять JSON и восстановить Арену</button>
+          </div>
+          <div class="banner" id="snap-live-banner" style="margin-top:8px">Нажми кнопку: текущий BattleExecutionServer выполнит Graceful Shutdown, сериализует состояние в JSON и поднимет новый экземпляр сервера с 100% Bit-Exact replay (работает даже для живого боя Ты vs ИИ!).</div>
+          <div class="kpi-row" id="snap-live-kpis"></div>
+          <div class="section-title">Реальный JSON снимка (ServerExecutionSnapshot · можно выделять и копировать)</div>
+          <pre class="json-pre" id="snap-json-view">Снимок ещё не снимался.</pre>
+        </div>
+
+        <div class="defense-card">
+          <div class="defense-bar">
+            <div class="section-title" style="margin:0;color:#34d399">Эталонный тест (Сценарий 4 из консоли · Split Tick 10 -> 24)</div>
+            <button tabindex="-1" class="fs-btn" id="btn-snap-demo" onclick="runReferenceSnapshotDemo(this)">✓ Запустить эталонный тест</button>
+          </div>
+          <div class="banner" id="snap-demo-banner" style="margin-top:8px">Прогоняет <code style="color:#fff">TournamentDemoFacade.RunJsonSnapshotAndRestoreDemoAsync(withRulePlugins: true)</code>: прерывает сервер на тике 10, сохраняет JSON, поднимает новый сервер и сверяет финал с непрерывным эталоном побитово.</div>
+          <div class="kpi-row" id="snap-demo-kpis"></div>
+          <div class="section-title">Лог эталонного прогона</div>
+          <pre class="json-pre" id="snap-demo-log" style="max-height:260px">Эталонный тест ещё не запускался.</pre>
+        </div>
+      </div>
     </div>
   </div>
 
@@ -1326,6 +2708,7 @@ const dom = {
   bFps: document.getElementById('b-fps'),
   fsFps: document.getElementById('fs-fps'),
   bTick: document.getElementById('b-tick'),
+  bSrv: document.getElementById('b-srv'),
   bWorker: document.getElementById('b-worker'),
   bThread: document.getElementById('b-thread'),
   bGen: document.getElementById('b-gen'),
@@ -1341,12 +2724,20 @@ const dom = {
   btnMode: document.getElementById('btn-mode'),
   fsBtnMode: document.getElementById('fs-btn-mode'),
   btnRules: document.getElementById('btn-rules'),
+  btnPublishArena: document.getElementById('btn-publish-arena'),
   btnFs: document.getElementById('btn-fs'),
+  arenaWorkersBar: document.getElementById('arena-workers-bar'),
+  snapWorkersBar: document.getElementById('snap-workers-bar'),
+  snapWorkerKpis: document.getElementById('snap-worker-kpis'),
   shipsPanel: document.getElementById('ships-panel'),
   fsShipsPanel: document.getElementById('fs-ships-panel'),
   logsTitle: document.getElementById('logs-title'),
   logsPanel: document.getElementById('logs-panel'),
 };
+
+let activeTab = 'arena';
+let ocpLoadedOnce = false;
+let lastWorkersKey = '';
 
 function syncCanvasResolution() {
   // Cap DPR at 1.5 (exact native 1920x1080 on 1080p fullscreen, avoids wasteful 2560x1440 fill-rate spikes)
@@ -2606,7 +3997,9 @@ function renderLoop() {
   lastFrameMs = now;
   updateFpsCounter(now);
   const t = advanceInterpolationWindow(now);
-  drawArena(now, dt, t);
+  if (activeTab === 'arena' || isFullscreen) {
+    drawArena(now, dt, t);
+  }
   requestAnimationFrame(renderLoop);
 }
 
@@ -3323,6 +4716,7 @@ function updateHud(state) {
     dom.fsBtnMode.textContent = state.humanMode ? 'Ты/ИИ' : '2×2';
   } else {
     dom.bTick.textContent = tickStr;
+    if (dom.bSrv) dom.bSrv.textContent = String(state.serverInstance || 1);
     dom.bWorker.textContent = state.workerId;
     dom.bThread.textContent = state.threadId;
     dom.bGen.textContent = state.generation;
@@ -3332,6 +4726,11 @@ function updateHud(state) {
     dom.btnRules.textContent = state.rulesEnabled ? 'RuleBus: ON' : 'RuleBus: OFF';
     dom.btnRules.classList.toggle('rules-on', !!state.rulesEnabled);
     dom.btnRules.classList.toggle('rules-off', !state.rulesEnabled);
+    if (dom.btnPublishArena) {
+      dom.btnPublishArena.disabled = !state.hasCompletedArenaEvent;
+      dom.btnPublishArena.textContent = state.arenaMatchPublished ? '✓ В Турнире (Дубль?)' : '🏆 В Турнир';
+    }
+    renderWorkerChips(state);
   }
 
   const bannerText = state.banner || '';
@@ -3473,7 +4872,11 @@ function setHoldButton(name, down) {
   void syncPilotIntent(false);
 }
 
-function migrateThread(btn) { if (btn) btn.blur(); fetch('/api/migrate', { method: 'POST' }).catch(() => {}); }
+function migrateThread(btn, targetWorkerId) {
+  if (btn) btn.blur();
+  const qs = targetWorkerId ? ('?target=' + encodeURIComponent(targetWorkerId)) : '';
+  fetch('/api/migrate' + qs, { method: 'POST' }).catch(() => {});
+}
 function controlOp(op, btn) { if (btn) btn.blur(); fetch('/api/control?op=' + encodeURIComponent(op), { method: 'POST' }).catch(() => {}); }
 async function restartBattle(opts, btn) {
   if (btn) btn.blur();
@@ -3482,6 +4885,324 @@ async function restartBattle(opts, btn) {
   await syncPilotIntent(true);
   const params = new URLSearchParams(opts || {});
   fetch('/api/restart?' + params.toString(), { method: 'POST' }).catch(() => {});
+}
+
+function escapeHtml(value) {
+  return String(value == null ? '' : value)
+    .replaceAll('&', '&amp;')
+    .replaceAll('<', '&lt;')
+    .replaceAll('>', '&gt;')
+    .replaceAll('"', '&quot;');
+}
+
+function switchTab(tab, btn) {
+  if (btn) btn.blur();
+  if (activeTab === tab) return;
+  activeTab = tab;
+  if (tab !== 'arena' && (heldKeys.size > 0 || heldButtons.thrust || heldButtons.left || heldButtons.right || heldButtons.fire)) {
+    heldKeys.clear();
+    heldButtons.thrust = heldButtons.left = heldButtons.right = heldButtons.fire = false;
+    void syncPilotIntent(true);
+  }
+  for (const name of ['arena', 'ocp', 'tournament', 'snapshot']) {
+    const p = document.getElementById('panel-' + name);
+    const b = document.getElementById('tab-btn-' + name);
+    if (p) p.classList.toggle('active', name === tab);
+    if (b) b.classList.toggle('active', name === tab);
+  }
+  if (tab === 'arena') {
+    syncCanvasResolution();
+  } else if (tab === 'tournament') {
+    void refreshTournamentState();
+  } else if (tab === 'ocp' && !ocpLoadedOnce) {
+    void runOcpComparison();
+  }
+}
+
+function renderWorkerChips(state) {
+  const workers = state.workers || [];
+  const key = `${state.serverInstance || 1}|${state.workerId}|${state.threadId}|${state.generation}|${workers.join(',')}`;
+  if (key === lastWorkersKey) return;
+  lastWorkersKey = key;
+
+  const buildChipsInto = (container, allowRemove) => {
+    if (!container) return;
+    container.replaceChildren();
+    for (const w of workers) {
+      const isAct = w === state.workerId;
+      const chip = document.createElement('span');
+      chip.className = 'worker-chip' + (isAct ? ' active' : '');
+      chip.title = isAct ? 'Активный поток боя' : `Нажми, чтобы перенести бой на ${w}`;
+      const label = document.createElement('span');
+      label.textContent = isAct ? `★ ${w}` : w;
+      label.onclick = () => { if (!isAct) migrateThread(null, w); };
+      chip.appendChild(label);
+      if (allowRemove && workers.length > 1) {
+        const rm = document.createElement('span');
+        rm.className = 'chip-x';
+        rm.textContent = '✕';
+        rm.title = isAct ? `Остановить ${w} и эвакуировать бой!` : `Остановить воркер ${w}`;
+        rm.onclick = (ev) => { ev.stopPropagation(); void scaleWorkers('remove', w); };
+        chip.appendChild(rm);
+      }
+      container.appendChild(chip);
+    }
+  };
+  buildChipsInto(dom.arenaWorkersBar, false);
+  buildChipsInto(dom.snapWorkersBar, true);
+
+  if (dom.snapWorkerKpis) {
+    dom.snapWorkerKpis.innerHTML =
+      `<div class="kpi"><span>Сервер</span><strong>#${escapeHtml(state.serverInstance || 1)}</strong></div>` +
+      `<div class="kpi"><span>Активный воркер</span><strong class="ok">${escapeHtml(state.workerId)}</strong></div>` +
+      `<div class="kpi"><span>OS Thread ID</span><strong>#${escapeHtml(state.threadId)}</strong></div>` +
+      `<div class="kpi"><span>Миграций (Gen)</span><strong>G${escapeHtml(state.generation)}</strong></div>` +
+      `<div class="kpi"><span>Воркеров в пуле</span><strong>${workers.length} / 8</strong></div>` +
+      `<div class="kpi"><span>Текущий тик</span><strong>${escapeHtml(state.tick)} / ${escapeHtml(state.maxTicks)}</strong></div>`;
+  }
+}
+
+async function scaleWorkers(op, workerId, btn) {
+  if (btn) btn.blur();
+  try {
+    const params = new URLSearchParams({ op });
+    if (workerId) params.set('workerId', workerId);
+    const res = await fetch('/api/workers/scale?' + params.toString(), { method: 'POST' });
+    const data = await res.json();
+    if (!data.ok && data.message && dom.banner) {
+      dom.banner.textContent = data.message;
+    }
+  } catch (e) {}
+}
+
+async function runLiveSnapshot(btn, stayOnSnapshotTab) {
+  if (btn) { btn.blur(); btn.disabled = true; }
+  const banner = document.getElementById('snap-live-banner');
+  if (banner) banner.textContent = 'Выполняется Graceful Shutdown -> JSON -> RestoreFromSnapshotAsync...';
+  try {
+    const res = await fetch('/api/snapshot/live', { method: 'POST' });
+    const data = await res.json();
+    if (!data.ok) {
+      if (banner) banner.textContent = data.message || 'Ошибка снимка.';
+      return;
+    }
+    if (banner) {
+      banner.textContent = `Сервер #${data.serverInstance} восстановлен на тике ${data.restoredTick} (${data.workerId} T#${data.threadId}) | JSON: ${data.jsonBytes} байт | Bit-Exact: ${data.bitExactMatch ? '100% ДА' : 'НЕТ'}`;
+    }
+    const kpis = document.getElementById('snap-live-kpis');
+    if (kpis) {
+      kpis.innerHTML =
+        `<div class="kpi"><span>Новый сервер</span><strong>#${escapeHtml(data.serverInstance)}</strong></div>` +
+        `<div class="kpi"><span>Тик (снимок -> восстановлен)</span><strong>${escapeHtml(data.capturedTick)} -> ${escapeHtml(data.restoredTick)}</strong></div>` +
+        `<div class="kpi"><span>Размер JSON</span><strong>${escapeHtml(data.jsonBytes)} B</strong></div>` +
+        `<div class="kpi"><span>Bit-Exact Match</span><strong class="${data.bitExactMatch ? 'ok' : 'bad'}">${data.bitExactMatch ? '100% EXACT' : 'MISMATCH'}</strong></div>` +
+        `<div class="kpi"><span>Воркер</span><strong>${escapeHtml(data.workerId)} (#${escapeHtml(data.threadId)})</strong></div>`;
+    }
+    const pre = document.getElementById('snap-json-view');
+    if (pre) pre.textContent = data.prettyJson || '{}';
+    if (!stayOnSnapshotTab && dom.banner) {
+      dom.banner.textContent = `JSON-снимок (${data.jsonBytes} B) -> Сервер #${data.serverInstance} восстановлен (Bit-Exact: ${data.bitExactMatch ? '100%' : 'нет'}). Подробности во вкладке «💾 JSON и Воркеры»!`;
+    }
+  } catch (e) {
+    if (banner) banner.textContent = 'Сетевая ошибка при снятии JSON-снимка.';
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
+async function runReferenceSnapshotDemo(btn) {
+  if (btn) { btn.blur(); btn.disabled = true; }
+  const banner = document.getElementById('snap-demo-banner');
+  if (banner) banner.textContent = 'Запуск эталонного теста Сценария 4 (тики 1..10 -> JSON -> 11..24 vs эталон)...';
+  try {
+    const res = await fetch('/api/snapshot/demo', { method: 'POST' });
+    const data = await res.json();
+    if (banner) {
+      banner.textContent = `Эталон vs Восстановленный: тики ${data.referenceTick}/${data.restoredTick}, исход ${data.referenceOutcome}/${data.restoredOutcome}, Bit-Exact: ${data.bitExactMatch ? '100% ДА' : 'НЕТ'}!`;
+    }
+    const kpis = document.getElementById('snap-demo-kpis');
+    if (kpis) {
+      kpis.innerHTML =
+        `<div class="kpi"><span>Split Tick</span><strong>${escapeHtml(data.splitTick)}</strong></div>` +
+        `<div class="kpi"><span>Финал (Эталон / Восст.)</span><strong>${escapeHtml(data.referenceTick)} / ${escapeHtml(data.restoredTick)}</strong></div>` +
+        `<div class="kpi"><span>Исход</span><strong>${escapeHtml(data.referenceOutcome)}</strong></div>` +
+        `<div class="kpi"><span>JSON Bytes</span><strong>${escapeHtml(data.jsonBytes)} B</strong></div>` +
+        `<div class="kpi"><span>Bit-Exact Replay</span><strong class="${data.bitExactMatch ? 'ok' : 'bad'}">${data.bitExactMatch ? '100% MATCH' : 'DIFF'}</strong></div>`;
+    }
+    const logEl = document.getElementById('snap-demo-log');
+    if (logEl) logEl.textContent = data.log || '';
+  } catch (e) {
+    if (banner) banner.textContent = 'Ошибка при запуске эталонного теста.';
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
+async function runOcpComparison(btn) {
+  if (btn) { btn.blur(); btn.disabled = true; }
+  const seed = document.getElementById('ocp-seed')?.value || '777';
+  const maxTicks = document.getElementById('ocp-ticks')?.value || '40';
+  const banner = document.getElementById('ocp-banner');
+  if (banner) banner.textContent = `Прогон Pure BattleCore vs Full RuleBus на Seed ${seed} (${maxTicks} тиков)...`;
+  try {
+    const res = await fetch(`/api/ocp/compare?seed=${encodeURIComponent(seed)}&maxTicks=${encodeURIComponent(maxTicks)}`, { method: 'POST' });
+    const data = await res.json();
+    ocpLoadedOnce = true;
+    const pure = data.pureCore;
+    const plug = data.withPlugins;
+    if (banner) {
+      banner.textContent = data.diverged
+        ? `OCP подтверждён (Seed ${data.seed}): на одном и том же ядре BattleCore плагины изменили ход боя (${plug.ruleLogEntries} записей RuleBus, ${plug.activeMeteorites} метеоритов, ${plug.totalRefuelTransfers} заправок)!`
+        : `Оба прогона завершены (Seed ${data.seed}, ${plug.ruleLogEntries} записей RuleBus). Попробуй другой Seed или больше тиков.`;
+    }
+    document.getElementById('ocp-pure-kpis').innerHTML =
+      `<div class="kpi"><span>Тиков</span><strong>${escapeHtml(pure.ticks)}</strong></div>` +
+      `<div class="kpi"><span>Исход</span><strong>${escapeHtml(pure.outcome)}</strong></div>` +
+      `<div class="kpi"><span>Победитель</span><strong class="ok">${escapeHtml(pure.winner || 'Ничья')}</strong></div>` +
+      `<div class="kpi"><span>Записей RuleBus</span><strong class="warn">0 (NoOp)</strong></div>`;
+    document.getElementById('ocp-pure-fleets').innerHTML =
+      `• <b>${escapeHtml(pure.fleet1Name)}:</b> живых ${pure.fleet1Alive}, Щит ${pure.fleet1Shield}, Корпус ${pure.fleet1Hull}<br/>` +
+      `• <b>${escapeHtml(pure.fleet2Name)}:</b> живых ${pure.fleet2Alive}, Щит ${pure.fleet2Shield}, Корпус ${pure.fleet2Hull}<br/>` +
+      `• <b>Ресурсы/Угрозы:</b> отключены (ядро не знает о топливе, боекомплекте, метеоритах и заправщиках).`;
+
+    document.getElementById('ocp-plug-kpis').innerHTML =
+      `<div class="kpi"><span>Тиков</span><strong>${escapeHtml(plug.ticks)}</strong></div>` +
+      `<div class="kpi"><span>Исход</span><strong>${escapeHtml(plug.outcome)}</strong></div>` +
+      `<div class="kpi"><span>Победитель</span><strong class="ok">${escapeHtml(plug.winner || 'Ничья')}</strong></div>` +
+      `<div class="kpi"><span>Записей RuleBus</span><strong class="ok">${escapeHtml(plug.ruleLogEntries)}</strong></div>`;
+    document.getElementById('ocp-plug-fleets').innerHTML =
+      `• <b>${escapeHtml(plug.fleet1Name)}:</b> живых ${plug.fleet1Alive}, Щит ${plug.fleet1Shield}, Корпус ${plug.fleet1Hull}, Топл. ${plug.fleet1Fuel}, Ракет ${plug.fleet1Ammo}<br/>` +
+      `• <b>${escapeHtml(plug.fleet2Name)}:</b> живых ${plug.fleet2Alive}, Щит ${plug.fleet2Shield}, Корпус ${plug.fleet2Hull}, Топл. ${plug.fleet2Fuel}, Ракет ${plug.fleet2Ammo}<br/>` +
+      `• <b>Космос и логистика:</b> активных метеоритов ${plug.activeMeteorites}, выполнено заправок ${plug.totalRefuelTransfers} (+${plug.totalFuelTransferred} топл.).`;
+    const pHeader = (plug.activePlugins || []).map(p => '• ' + p).join('\n');
+    const pLogs = (plug.recentLogs || []).join('\n');
+    document.getElementById('ocp-plug-logs').textContent = `${pHeader}\n---\n${pLogs || '(нет записей)'}`;
+  } catch (e) {
+    if (banner) banner.textContent = 'Ошибка при запуске OCP-сравнения.';
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
+function renderTournamentState(st, bannerMessage) {
+  if (!st) return;
+  const banner = document.getElementById('tourn-banner');
+  if (banner && bannerMessage) banner.textContent = bannerMessage;
+  else if (banner && !banner.dataset.initialized) {
+    banner.dataset.initialized = '1';
+    banner.textContent = `Сезон ${st.seasonId} (${st.status}) – готов к демонстрации Контекста 5.`;
+  }
+
+  const isOpen = st.status === 'Open';
+  const kpis = document.getElementById('tourn-kpis');
+  if (kpis) {
+    kpis.innerHTML =
+      `<div class="kpi"><span>Сезон</span><strong>${escapeHtml(st.seasonId)}</strong></div>` +
+      `<div class="kpi"><span>Статус</span><strong class="${isOpen ? 'ok' : 'bad'}">${escapeHtml(st.status)}</strong></div>` +
+      `<div class="kpi"><span>Версия снимка</span><strong>v${escapeHtml(st.version)}</strong></div>` +
+      `<div class="kpi"><span>Игроков</span><strong>${escapeHtml(st.totalPlayers)}</strong></div>` +
+      `<div class="kpi"><span>Событий EventBus</span><strong>${escapeHtml(st.processedReports)}</strong></div>` +
+      `<div class="kpi"><span>Дублей отброшено</span><strong class="warn">${escapeHtml(st.duplicatesSkipped)}</strong></div>` +
+      `<div class="kpi"><span>Экспортов аналитики</span><strong>${escapeHtml(st.analyticsExports)}</strong></div>`;
+  }
+
+  const btnDup = document.getElementById('btn-tourn-dup');
+  if (btnDup) btnDup.disabled = !st.hasLastEvent;
+  const btnClose = document.getElementById('btn-tourn-close');
+  if (btnClose) btnClose.disabled = !isOpen;
+  const btnArena = document.getElementById('btn-tourn-publish-arena');
+  if (btnArena) {
+    btnArena.disabled = !st.hasCompletedArenaMatch || !isOpen;
+    btnArena.textContent = st.arenaMatchPublished ? '🏆 Повторить бой Арены (Дубль)' : '🏆 Опубликовать бой Арены';
+  }
+
+  const arenaBox = document.getElementById('tourn-arena-status');
+  if (arenaBox) {
+    if (st.hasCompletedArenaMatch) {
+      arenaBox.innerHTML = `<b>Завершённый бой Арены готов:</b> ${escapeHtml(st.arenaSummary)}<br/>` +
+        (st.arenaMatchPublished
+          ? 'Статус: <b style="color:#34d399">уже опубликован</b>. Повторное нажатие докажет идемпотентность (<code style="color:#fbbf24">SkippedDuplicateSession</code>).'
+          : 'Статус: <b style="color:#fbbf24">ожидает публикации</b>. Нажми «🏆 Опубликовать бой Арены», чтобы обновить Elo и Top-100!');
+    } else {
+      arenaBox.innerHTML = 'Бой на Арене ещё не завершён. Доиграй матч или включи «Демо 2×2» на вкладке «Арена» – после завершения событие <code style="color:#7dd3fc">BattleSessionCompletedEvent</code> появится здесь.';
+    }
+  }
+
+  const tbody = document.getElementById('tourn-table-body');
+  if (tbody) {
+    const rows = st.leaderboard || [];
+    if (rows.length === 0) {
+      tbody.innerHTML = '<tr><td colspan="5" style="color:var(--muted)">Таблица пуста. Запусти «Мини-турнир (6 матчей)» или опубликуй бой Арены.</td></tr>';
+    } else {
+      tbody.innerHTML = rows.map(r => {
+        const badge = r.isDeactivated
+          ? '<span class="status-pill frozen">❄️ FROZEN (5.3)</span>'
+          : '<span class="status-pill open">ACTIVE</span>';
+        const actionBtn = (!r.isDeactivated && isOpen)
+          ? `<button tabindex="-1" class="sm" onclick="deactivatePlayer('${escapeHtml(r.playerId)}', this)">❄️ Заморозить (5.3)</button>`
+          : '<span style="color:var(--muted);font-size:11px">–</span>';
+        return `<tr><td><b>#${r.rank}</b></td><td>${escapeHtml(r.callsign)}</td><td><b style="color:#38bdf8">${r.rating}</b></td><td>${badge}</td><td>${actionBtn}</td></tr>`;
+      }).join('');
+    }
+  }
+
+  const standingsWrap = document.getElementById('tourn-final-standings');
+  const standingsBody = document.getElementById('tourn-standings-body');
+  if (standingsWrap && standingsBody) {
+    if (st.finalStandings) {
+      standingsWrap.style.display = 'block';
+      const fs = st.finalStandings;
+      const lines = (fs.entries || []).map(e => `#${e.rank} <b>${escapeHtml(e.callsign)}</b> – ${e.rating}${e.isDeactivated ? ' [FROZEN]' : ''}`).join('<br/>');
+      standingsBody.innerHTML =
+        `<b>Сезон:</b> ${escapeHtml(fs.seasonId)} · <b>Финальная версия:</b> v${fs.finalVersion} · <b>Игроков:</b> ${fs.totalPlayers} (заморожено: ${fs.deactivatedCount})<br/>` +
+        `<b>Закрыт (UTC):</b> ${escapeHtml(fs.closedAtUtc)}<br/><div style="margin-top:6px">${lines || 'Нет участников'}</div>`;
+    } else {
+      standingsWrap.style.display = 'none';
+    }
+  }
+
+  const logsEl = document.getElementById('tourn-logs');
+  if (logsEl) {
+    const logs = st.logs || [];
+    logsEl.textContent = logs.length > 0 ? logs.slice().reverse().join('\n') : 'Событий пока нет.';
+  }
+}
+
+async function refreshTournamentState() {
+  try {
+    const res = await fetch('/api/tournament/state');
+    if (res.ok) renderTournamentState(await res.json(), null);
+  } catch (e) {}
+}
+
+async function runTournamentAction(url, btn) {
+  if (btn) { btn.blur(); btn.disabled = true; }
+  let resultData = null;
+  let failed = false;
+  try {
+    const res = await fetch(url, { method: 'POST' });
+    resultData = await res.json();
+  } catch (e) {
+    failed = true;
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+  if (failed) {
+    const banner = document.getElementById('tourn-banner');
+    if (banner) banner.textContent = 'Ошибка при обращении к API Контекста 5.';
+  } else if (resultData) {
+    renderTournamentState(resultData.state, resultData.message || null);
+  }
+}
+
+async function deactivatePlayer(playerId, btn) {
+  await runTournamentAction('/api/tournament/deactivate?playerId=' + encodeURIComponent(playerId), btn);
+}
+
+async function publishArenaFromToolbar(btn) {
+  if (btn) btn.blur();
+  switchTab('tournament');
+  await runTournamentAction('/api/tournament/publish-arena', null);
 }
 
 function normalizeControlCode(e) {
@@ -3493,6 +5214,9 @@ function normalizeControlCode(e) {
 
 window.addEventListener('keydown', (e) => {
   if (e.ctrlKey || e.metaKey || e.altKey) return;
+  const tag = document.activeElement ? document.activeElement.tagName : '';
+  if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+  if (activeTab !== 'arena' && !isFullscreen) return;
   const code = normalizeControlCode(e);
   if (!code) return;
   if (['ArrowUp','ArrowDown','ArrowLeft','ArrowRight','Space'].includes(code)) e.preventDefault();

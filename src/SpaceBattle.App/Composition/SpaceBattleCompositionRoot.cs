@@ -714,7 +714,8 @@ public sealed class SpaceBattleCompositionRoot : IDisposable
         bool withRulePlugins,
         bool humanControlled,
         RealTimePilotCommandSource? humanPilot = null,
-        SectorBounds? arenaBounds = null)
+        SectorBounds? arenaBounds = null,
+        bool isRated = false)
     {
         SectorBounds bounds = arenaBounds ?? RealTimeArenaBounds;
         PlayerId p1 = CreateNamedPlayerId(humanControlled ? "ТЫ" : "Альфа-ИИ");
@@ -800,7 +801,36 @@ public sealed class SpaceBattleCompositionRoot : IDisposable
             LogCaptureIntervalTicks: 6,
             TrimRuleBusLog: true);
 
-        return AssembleFromBlueprint(blueprint, seed, maxTicks, isRated: false);
+        return AssembleFromBlueprint(blueprint, seed, maxTicks, isRated);
+    }
+
+    public AssembledBattleSetup AssembleSessionFromBlueprint(
+        BattleSessionBlueprint blueprint,
+        int seed,
+        int maxTicks,
+        bool isRated)
+    {
+        ArgumentNullException.ThrowIfNull(blueprint);
+        return AssembleFromBlueprint(blueprint, seed, maxTicks, isRated);
+    }
+
+    public RoutedSessionHandle BindRestoredRoutedSession(
+        BattleSessionExecutionProxy proxy,
+        AssembledBattleSetup setup)
+    {
+        ArgumentNullException.ThrowIfNull(proxy);
+        ArgumentNullException.ThrowIfNull(setup);
+
+        ActiveBattleChecker.MarkBattleStarted(setup.FirstPlayerId);
+        ActiveBattleChecker.MarkBattleStarted(setup.SecondPlayerId);
+        SessionRouter.RegisterRoute(setup.Session.Id, new ProxyMessageQueueWriterAdapter(proxy));
+        return new RoutedSessionHandle(
+            proxy,
+            SessionRouter,
+            ActiveBattleChecker,
+            setup.Session.Id,
+            setup.FirstPlayerId,
+            setup.SecondPlayerId);
     }
 
     public async Task<RoutedSessionHandle> RegisterRoutedGameAsync(

@@ -431,6 +431,7 @@ public sealed class RealTimePilotCommandSource : IBotCommandSource
     private readonly WeaponTypeId _weaponTypeId;
     private readonly int _weaponCooldownTicks;
     private readonly Lock _sequenceLock = new();
+    private readonly Dictionary<int, IReadOnlyList<IBattleCommand>> _recordedByTick = [];
     private string _lastClientId = string.Empty;
     private long _lastSequence;
     private int _packedIntent;
@@ -438,6 +439,7 @@ public sealed class RealTimePilotCommandSource : IBotCommandSource
     private int _oneShotTurnDelta;
     private int _oneShotThrustPending;
     private int _nextWeaponReadyTick;
+    private int _replayUntilTick;
 
     public RealTimePilotCommandSource(WeaponTypeId weaponTypeId, int weaponCooldownTicks = 2)
     {
@@ -536,12 +538,23 @@ public sealed class RealTimePilotCommandSource : IBotCommandSource
         _ = Interlocked.Exchange(ref _oneShotFirePending, 1);
     }
 
+    public void PrepareDeterministicReplay(int replayUpToTick)
+    {
+        lock (_sequenceLock)
+        {
+            _replayUntilTick = Math.Max(0, replayUpToTick);
+            Volatile.Write(ref _nextWeaponReadyTick, 0);
+        }
+    }
+
     public void Reset()
     {
         lock (_sequenceLock)
         {
             _lastClientId = string.Empty;
             _lastSequence = 0;
+            _recordedByTick.Clear();
+            _replayUntilTick = 0;
             Volatile.Write(ref _packedIntent, 0);
             _ = Interlocked.Exchange(ref _oneShotFirePending, 0);
             _ = Interlocked.Exchange(ref _oneShotTurnDelta, 0);
@@ -553,6 +566,34 @@ public sealed class RealTimePilotCommandSource : IBotCommandSource
     public IReadOnlyList<IBattleCommand> GetCommands(BotDecisionContext context)
     {
         ArgumentNullException.ThrowIfNull(context);
+
+        int replayUntil = Volatile.Read(ref _replayUntilTick);
+        if (replayUntil > 0 && context.TickNumber <= replayUntil)
+        {
+            IReadOnlyList<IBattleCommand>? replayed = null;
+            lock (_sequenceLock)
+            {
+                _ = _recordedByTick.TryGetValue(context.TickNumber, out replayed);
+                if (context.TickNumber >= _replayUntilTick)
+                {
+                    _replayUntilTick = 0;
+                }
+            }
+
+            if (replayed is not null)
+            {
+                for (int idx = 0; idx < replayed.Count; idx++)
+                {
+                    if (replayed[idx] is LaunchMissileCommand)
+                    {
+                        Volatile.Write(ref _nextWeaponReadyTick, context.TickNumber + _weaponCooldownTicks + 1);
+                        break;
+                    }
+                }
+
+                return replayed;
+            }
+        }
 
         int bits = Volatile.Read(ref _packedIntent);
         // Drain one-shot latches unconditionally before combining with held bits so releasing a held key never fires a phantom tick.
@@ -625,7 +666,13 @@ public sealed class RealTimePilotCommandSource : IBotCommandSource
             Volatile.Write(ref _nextWeaponReadyTick, context.TickNumber + _weaponCooldownTicks + 1);
         }
 
-        return Array.AsReadOnly(commands.ToArray());
+        IReadOnlyList<IBattleCommand> result = Array.AsReadOnly(commands.ToArray());
+        lock (_sequenceLock)
+        {
+            _recordedByTick[context.TickNumber] = result;
+        }
+
+        return result;
     }
 }
 

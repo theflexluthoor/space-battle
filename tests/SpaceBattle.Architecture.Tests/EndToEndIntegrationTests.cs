@@ -617,6 +617,200 @@ public sealed class EndToEndIntegrationTests
         }
     }
 
+    [Fact]
+    public async Task WebCanvasBattleHost_DefenseConsoleApis_ShouldSupportWorkerScalingOcpJsonRestoreAndFullTournamentLifecycle()
+    {
+        using SpaceBattleCompositionRoot root = new();
+        using WebCanvasBattleHost host = new(root, port: 0);
+        await host.StartAsync();
+
+        try
+        {
+            using HttpClient http = new() { BaseAddress = host.BaseUri };
+            using CancellationTokenSource cts = new(TimeSpan.FromSeconds(20));
+
+            // 1. Verify 4-tab Defense Console HTML shell
+            string html = await http.GetStringAsync(new Uri("/", UriKind.Relative), cts.Token);
+            Assert.Contains("panel-arena", html, StringComparison.Ordinal);
+            Assert.Contains("panel-ocp", html, StringComparison.Ordinal);
+            Assert.Contains("panel-tournament", html, StringComparison.Ordinal);
+            Assert.Contains("panel-snapshot", html, StringComparison.Ordinal);
+
+            // 2. Dynamic worker scaling + live evacuation of active worker + guard on last worker
+            using (JsonDocument addDoc = await PostJsonAsync(http, "/api/workers/scale?op=add", cts.Token))
+            {
+                Assert.True(addDoc.RootElement.GetProperty("ok").GetBoolean());
+                Assert.Equal(3, addDoc.RootElement.GetProperty("workers").GetArrayLength());
+            }
+
+            string activeWorkerAfterMigrate;
+            using (JsonDocument migDoc = await PostJsonAsync(http, "/api/migrate", cts.Token))
+            {
+                Assert.True(migDoc.RootElement.GetProperty("ok").GetBoolean());
+                string fromWorker = migDoc.RootElement.GetProperty("fromWorker").GetString()!;
+                activeWorkerAfterMigrate = migDoc.RootElement.GetProperty("toWorker").GetString()!;
+                Assert.NotEqual(fromWorker, activeWorkerAfterMigrate);
+            }
+
+            using (JsonDocument evacDoc = await PostJsonAsync(
+                http,
+                $"/api/workers/scale?op=remove&workerId={Uri.EscapeDataString(activeWorkerAfterMigrate)}",
+                cts.Token))
+            {
+                Assert.True(evacDoc.RootElement.GetProperty("ok").GetBoolean());
+                Assert.True(evacDoc.RootElement.GetProperty("evacuated").GetBoolean());
+                Assert.NotEqual(activeWorkerAfterMigrate, evacDoc.RootElement.GetProperty("activeWorkerId").GetString());
+                Assert.Equal(2, evacDoc.RootElement.GetProperty("workers").GetArrayLength());
+            }
+
+            using (JsonDocument shrinkDoc = await PostJsonAsync(http, "/api/workers/scale?op=remove", cts.Token))
+            {
+                Assert.True(shrinkDoc.RootElement.GetProperty("ok").GetBoolean());
+                Assert.Equal(1, shrinkDoc.RootElement.GetProperty("workers").GetArrayLength());
+            }
+
+            using (JsonDocument lastGuardDoc = await PostJsonAsync(http, "/api/workers/scale?op=remove", cts.Token))
+            {
+                Assert.False(lastGuardDoc.RootElement.GetProperty("ok").GetBoolean());
+                Assert.Equal(1, lastGuardDoc.RootElement.GetProperty("workers").GetArrayLength());
+            }
+
+            using (JsonDocument reAddDoc = await PostJsonAsync(http, "/api/workers/scale?op=add", cts.Token))
+            {
+                Assert.True(reAddDoc.RootElement.GetProperty("ok").GetBoolean());
+                Assert.Equal(2, reAddDoc.RootElement.GetProperty("workers").GetArrayLength());
+            }
+
+            // 3. Live Arena JSON snapshot -> graceful shutdown -> deterministic bit-exact restore (even with human input!)
+            _ = await PostJsonAsync(http, "/api/control?op=pause", cts.Token);
+            _ = await PostJsonAsync(http, "/api/input?thrust=1&left=1&right=0&fire=1&client=e2e&seq=1", cts.Token);
+            for (int step = 0; step < 4; step++)
+            {
+                _ = await PostJsonAsync(http, "/api/control?op=step", cts.Token);
+            }
+
+            int restoredTick;
+            using (JsonDocument snapDoc = await PostJsonAsync(http, "/api/snapshot/live", cts.Token))
+            {
+                Assert.True(snapDoc.RootElement.GetProperty("ok").GetBoolean());
+                Assert.Equal(2, snapDoc.RootElement.GetProperty("serverInstance").GetInt32());
+                int capturedTick = snapDoc.RootElement.GetProperty("capturedTick").GetInt32();
+                restoredTick = snapDoc.RootElement.GetProperty("restoredTick").GetInt32();
+                Assert.True(capturedTick >= 4);
+                Assert.Equal(capturedTick, restoredTick);
+                Assert.True(snapDoc.RootElement.GetProperty("bitExactMatch").GetBoolean());
+                Assert.True(snapDoc.RootElement.GetProperty("jsonBytes").GetInt32() > 200);
+                string prettyJson = snapDoc.RootElement.GetProperty("prettyJson").GetString()!;
+                using JsonDocument parsedSnapshot = JsonDocument.Parse(prettyJson);
+                Assert.Equal(JsonValueKind.Object, parsedSnapshot.RootElement.ValueKind);
+            }
+
+            // Confirm restored server continues stepping smoothly
+            _ = await PostJsonAsync(http, "/api/control?op=step", cts.Token);
+            using (JsonDocument afterStepDoc = await GetJsonAsync(http, "/api/state", cts.Token))
+            {
+                Assert.Equal(2, afterStepDoc.RootElement.GetProperty("serverInstance").GetInt32());
+                Assert.Equal(restoredTick + 1, afterStepDoc.RootElement.GetProperty("tick").GetInt32());
+            }
+
+            // Reference Scenario 4 deterministic restore demo
+            using (JsonDocument demoDoc = await PostJsonAsync(http, "/api/snapshot/demo", cts.Token))
+            {
+                Assert.True(demoDoc.RootElement.GetProperty("ok").GetBoolean());
+                Assert.True(demoDoc.RootElement.GetProperty("bitExactMatch").GetBoolean());
+                Assert.Equal(
+                    demoDoc.RootElement.GetProperty("referenceTick").GetInt32(),
+                    demoDoc.RootElement.GetProperty("restoredTick").GetInt32());
+            }
+
+            // 4. OCP comparison on identical seed (Pure BattleCore vs Full RuleBus)
+            using (JsonDocument ocpDoc = await PostJsonAsync(http, "/api/ocp/compare?seed=777&maxTicks=40", cts.Token))
+            {
+                Assert.True(ocpDoc.RootElement.GetProperty("ok").GetBoolean());
+                Assert.Equal(777, ocpDoc.RootElement.GetProperty("seed").GetInt32());
+                Assert.Equal(0, ocpDoc.RootElement.GetProperty("pureCore").GetProperty("ruleLogEntries").GetInt32());
+                JsonElement withPlugins = ocpDoc.RootElement.GetProperty("withPlugins");
+                Assert.True(withPlugins.GetProperty("ruleLogEntries").GetInt32() > 0);
+                Assert.True(withPlugins.GetProperty("activePlugins").GetArrayLength() >= 4);
+            }
+
+            // 5. Context 5 Tournament lifecycle: mini-tournament -> idempotency -> Flow 5.3 -> Flow 5.4 -> reset
+            string targetPlayerId;
+            using (JsonDocument miniDoc = await PostJsonAsync(http, "/api/tournament/mini", cts.Token))
+            {
+                Assert.True(miniDoc.RootElement.GetProperty("ok").GetBoolean());
+                Assert.Equal(6, miniDoc.RootElement.GetProperty("matchesExecuted").GetInt32());
+                Assert.Equal(1, miniDoc.RootElement.GetProperty("duplicatesSkippedInRun").GetInt32());
+                JsonElement state = miniDoc.RootElement.GetProperty("state");
+                Assert.Equal("Open", state.GetProperty("status").GetString());
+                JsonElement board = state.GetProperty("leaderboard");
+                Assert.Equal(4, board.GetArrayLength());
+                targetPlayerId = board[board.GetArrayLength() - 1].GetProperty("playerId").GetString()!;
+            }
+
+            using (JsonDocument dupDoc = await PostJsonAsync(http, "/api/tournament/duplicate", cts.Token))
+            {
+                Assert.True(dupDoc.RootElement.GetProperty("ok").GetBoolean());
+                Assert.Equal("SkippedDuplicateSession", dupDoc.RootElement.GetProperty("outcome").GetString());
+                Assert.True(dupDoc.RootElement.GetProperty("state").GetProperty("duplicatesSkipped").GetInt32() >= 2);
+            }
+
+            using (JsonDocument deactDoc = await PostJsonAsync(
+                http,
+                $"/api/tournament/deactivate?playerId={Uri.EscapeDataString(targetPlayerId)}",
+                cts.Token))
+            {
+                Assert.True(deactDoc.RootElement.GetProperty("ok").GetBoolean());
+                Assert.Equal("Deactivated", deactDoc.RootElement.GetProperty("status").GetString());
+                bool foundFrozen = false;
+                foreach (JsonElement row in deactDoc.RootElement.GetProperty("state").GetProperty("leaderboard").EnumerateArray())
+                {
+                    if (string.Equals(row.GetProperty("playerId").GetString(), targetPlayerId, StringComparison.Ordinal))
+                    {
+                        foundFrozen = row.GetProperty("isDeactivated").GetBoolean();
+                    }
+                }
+
+                Assert.True(foundFrozen, "Deactivated player must appear frozen in Top-100 leaderboard.");
+            }
+
+            using (JsonDocument closeDoc = await PostJsonAsync(http, "/api/tournament/close-season", cts.Token))
+            {
+                Assert.True(closeDoc.RootElement.GetProperty("ok").GetBoolean());
+                JsonElement state = closeDoc.RootElement.GetProperty("state");
+                Assert.Equal("Closed", state.GetProperty("status").GetString());
+                Assert.True(state.GetProperty("analyticsExports").GetInt32() >= 1);
+                Assert.Equal(4, state.GetProperty("finalStandings").GetProperty("entries").GetArrayLength());
+            }
+
+            using (JsonDocument resetDoc = await PostJsonAsync(http, "/api/tournament/reset", cts.Token))
+            {
+                Assert.True(resetDoc.RootElement.GetProperty("ok").GetBoolean());
+                JsonElement state = resetDoc.RootElement.GetProperty("state");
+                Assert.Equal("Open", state.GetProperty("status").GetString());
+                Assert.Equal(0, state.GetProperty("leaderboard").GetArrayLength());
+            }
+        }
+        finally
+        {
+            await host.StopAsync();
+        }
+    }
+
+    private static async Task<JsonDocument> PostJsonAsync(HttpClient http, string relativeUri, CancellationToken cancellationToken)
+    {
+        using HttpResponseMessage response = await http.PostAsync(new Uri(relativeUri, UriKind.Relative), content: null, cancellationToken);
+        _ = response.EnsureSuccessStatusCode();
+        string body = await response.Content.ReadAsStringAsync(cancellationToken);
+        return JsonDocument.Parse(body);
+    }
+
+    private static async Task<JsonDocument> GetJsonAsync(HttpClient http, string relativeUri, CancellationToken cancellationToken)
+    {
+        string body = await http.GetStringAsync(new Uri(relativeUri, UriKind.Relative), cancellationToken);
+        return JsonDocument.Parse(body);
+    }
+
     private static void AssertUniqueFullEntityIds(JsonElement root)
     {
         string[] collections = ["ships", "missiles", "meteorites", "refuelers"];

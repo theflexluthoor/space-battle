@@ -1,7 +1,11 @@
+using System.Collections.Concurrent;
 using System.Reflection;
 using System.Reflection.Metadata;
 using System.Reflection.PortableExecutable;
 using System.Runtime.CompilerServices;
+using System.Text.Json.Serialization;
+using System.Text.RegularExpressions;
+using SpaceBattle.BattleCore.Abstractions;
 using SpaceBattle.Contracts.Events;
 
 namespace SpaceBattle.Architecture.Tests;
@@ -29,6 +33,22 @@ public sealed class DomainConventionsTests
         ("System.DateTimeOffset", "get_Now"),
         ("System.DateTimeOffset", "get_UtcNow"),
         ("System.Random", "get_Shared"),
+        ("System.TimeProvider", "get_System"),
+        ("System.Environment", "get_TickCount"),
+        ("System.Environment", "get_TickCount64"),
+        ("System.Diagnostics.Stopwatch", "GetTimestamp"),
+    ];
+
+    private static readonly HashSet<Type> ForbiddenMutableStaticCollectionDefinitions =
+    [
+        typeof(Dictionary<,>),
+        typeof(List<>),
+        typeof(HashSet<>),
+        typeof(Queue<>),
+        typeof(Stack<>),
+        typeof(ConcurrentDictionary<,>),
+        typeof(ConcurrentQueue<>),
+        typeof(ConcurrentBag<>),
     ];
 
     [Fact]
@@ -343,6 +363,108 @@ public sealed class DomainConventionsTests
                     {
                         violations.Add($"{assemblyName} calls parameterless System.Random..ctor()");
                     }
+                }
+            }
+        }
+
+        Assert.Empty(violations);
+    }
+
+    [Fact]
+    public void AllSolutionTypes_ShouldNotContainMutableStaticCollectionFields()
+    {
+        List<string> violations = [];
+
+        foreach (Assembly assembly in SolutionAssemblies.AllSolutionAssemblies)
+        {
+            foreach (Type type in assembly.GetTypes().Where(IsUserDeclaredType))
+            {
+                FieldInfo[] staticFields = type.GetFields(
+                    BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static | BindingFlags.DeclaredOnly);
+
+                foreach (FieldInfo field in staticFields)
+                {
+                    Type fieldType = field.FieldType;
+                    if (fieldType.IsGenericType
+                        && ForbiddenMutableStaticCollectionDefinitions.Contains(fieldType.GetGenericTypeDefinition()))
+                    {
+                        violations.Add($"{type.FullName}.{field.Name} ({fieldType.Name})");
+                    }
+                }
+            }
+        }
+
+        Assert.Empty(violations);
+    }
+
+    [Fact]
+    public void AllBattleCoreCommands_ShouldBeCoveredByJsonDerivedTypeOnIBattleCommand()
+    {
+        HashSet<Type> declaredDerivedTypes = typeof(IBattleCommand)
+            .GetCustomAttributes<JsonDerivedTypeAttribute>(inherit: false)
+            .Select(static attr => attr.DerivedType)
+            .ToHashSet();
+
+        Type[] concreteCommands = SolutionAssemblies.BattleCore
+            .GetTypes()
+            .Where(static t => IsUserDeclaredType(t)
+                && !t.IsAbstract
+                && !t.IsInterface
+                && typeof(IBattleCommand).IsAssignableFrom(t))
+            .ToArray();
+
+        Assert.NotEmpty(concreteCommands);
+        string[] missing = concreteCommands
+            .Where(t => !declaredDerivedTypes.Contains(t))
+            .Select(static t => t.FullName ?? t.Name)
+            .ToArray();
+
+        Assert.True(
+            missing.Length == 0,
+            $"Every concrete BattleCore IBattleCommand must be listed in [JsonDerivedType] on IBattleCommand. Missing: {string.Join(", ", missing)}");
+    }
+
+    [Fact]
+    public void AllProductionSourceFiles_ShouldNotContainExecutableSwitchStatements()
+    {
+        string repoRoot = SolutionAssemblies.FindRepositoryRoot();
+        string srcRoot = Path.Combine(repoRoot, "src");
+        Assert.True(Directory.Exists(srcRoot), $"Source root not found: {srcRoot}");
+
+        Regex switchRegex = new(@"\bswitch\s*[\(\{]", RegexOptions.Compiled);
+        List<string> violations = [];
+
+        foreach (string filePath in Directory.EnumerateFiles(srcRoot, "*.cs", SearchOption.AllDirectories))
+        {
+            if (filePath.Contains($"{Path.DirectorySeparatorChar}obj{Path.DirectorySeparatorChar}", StringComparison.OrdinalIgnoreCase)
+                || filePath.Contains($"{Path.DirectorySeparatorChar}bin{Path.DirectorySeparatorChar}", StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            string[] lines = File.ReadAllLines(filePath);
+            bool insideRawString = false;
+            for (int i = 0; i < lines.Length; i++)
+            {
+                string trimmed = lines[i].Trim();
+                if (trimmed.Contains("\"\"\"", StringComparison.Ordinal))
+                {
+                    insideRawString = !insideRawString;
+                    continue;
+                }
+
+                if (insideRawString
+                    || trimmed.StartsWith("//", StringComparison.Ordinal)
+                    || trimmed.StartsWith('*')
+                    || trimmed.StartsWith("/*", StringComparison.Ordinal))
+                {
+                    continue;
+                }
+
+                if (switchRegex.IsMatch(trimmed))
+                {
+                    string relPath = Path.GetRelativePath(repoRoot, filePath);
+                    violations.Add($"{relPath}:{i + 1}: {trimmed}");
                 }
             }
         }

@@ -205,8 +205,13 @@ public sealed class TournamentRatingAndLeaderboardConsumer : IIntegrationEventCo
             return;
         }
 
-        PlayerProfile? profile = _profileRepository.FindById(playerId);
-        if (profile is null || profile.Status != PlayerProfileStatus.DeactivationRequested)
+        bool isDeactivationRequested = _profileRepository.ExecuteAtomic(playerId, scopedRepo =>
+        {
+            PlayerProfile? profile = scopedRepo.FindById(playerId);
+            return profile is not null && profile.Status == PlayerProfileStatus.DeactivationRequested;
+        });
+
+        if (!isDeactivationRequested)
         {
             return;
         }
@@ -221,19 +226,26 @@ public sealed class TournamentRatingAndLeaderboardConsumer : IIntegrationEventCo
 
     private void SyncPlayerToLeaderboard(PlayerId playerId, DateTimeOffset occurredAtUtc)
     {
-        PlayerProfile? profile = _profileRepository.FindById(playerId);
-        if (profile is null)
+        (bool found, bool isDeactivated, Rating currentRating) = _profileRepository.ExecuteAtomic(playerId, scopedRepo =>
+        {
+            PlayerProfile? profile = scopedRepo.FindById(playerId);
+            return profile is null
+                ? (false, false, default(Rating))
+                : (true, profile.IsDeactivated, profile.CurrentRating);
+        });
+
+        if (!found)
         {
             return;
         }
 
-        if (profile.IsDeactivated)
+        if (isDeactivated)
         {
-            _ = _leaderboard.FreezeDeactivatedPlayer(playerId, profile.CurrentRating, occurredAtUtc);
+            _ = _leaderboard.FreezeDeactivatedPlayer(playerId, currentRating, occurredAtUtc);
         }
         else
         {
-            _ = _leaderboard.UpsertPlayerRating(playerId, profile.CurrentRating, occurredAtUtc);
+            _ = _leaderboard.UpsertPlayerRating(playerId, currentRating, occurredAtUtc);
         }
     }
 }

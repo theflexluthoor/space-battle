@@ -43,7 +43,7 @@ public sealed class ConsoleBattleSpectator : IDisposable
     private const int GridHeight = 11;
     private const int MinDisplayWidth = 60;
 
-    private static readonly char[] HeadingGlyphs = ['>', '/', '^', '\\', '<', '/', 'v', '\\'];
+    private static readonly char[] HeadingGlyphs = ['→', '↗', '↑', '↖', '←', '↙', '↓', '↘'];
     private static readonly string[] DirectionShort = ["E", "NE", "N", "NW", "W", "SW", "S", "SE"];
     private static readonly string[] AnsiForegroundByStyle =
     [
@@ -294,7 +294,7 @@ public sealed class ConsoleBattleSpectator : IDisposable
             _ = sb.Append(rgb).Append(TruncateToWidth(fleetSummary, maxCols)).Append("\x1b[0m\x1b[K\r\n");
         }
 
-        // Line 19: RuleBus env summary (if active)
+        // Line 19: RuleBus env summary (if active) + optional recent log entry when ShowRuleLog is enabled
         if (ruleSnap is not null)
         {
             string envLine = TruncateToWidth(
@@ -303,6 +303,17 @@ public sealed class ConsoleBattleSpectator : IDisposable
                     $" RuleBus: Met={ruleSnap.Hazards.ActiveHazardCount} RefTx={ruleSnap.Refuelers.TotalCompletedTransfers} Log={ruleSnap.TotalRuleLogEntries}"),
                 maxCols);
             _ = sb.Append("\x1b[38;2;148;163;184m").Append(envLine).Append("\x1b[0m\x1b[K\r\n");
+
+            if (frame.ShowRuleLog && ruleSnap.RecentRuleLogs.Count > 0)
+            {
+                RuleExecutionLogEntry lastLog = ruleSnap.RecentRuleLogs[ruleSnap.RecentRuleLogs.Count - 1];
+                string logLine = TruncateToWidth(
+                    string.Create(
+                        CultureInfo.InvariantCulture,
+                        $" Log: T{lastLog.TickNumber} [{lastLog.RuleId.Value}] {lastLog.Outcome} {lastLog.Detail}"),
+                    maxCols);
+                _ = sb.Append("\x1b[38;2;100;116;139m").Append(logLine).Append("\x1b[0m\x1b[K\r\n");
+            }
         }
 
         // Line 20: Single-line Controls (no trailing newline to avoid bottom-row scroll!)

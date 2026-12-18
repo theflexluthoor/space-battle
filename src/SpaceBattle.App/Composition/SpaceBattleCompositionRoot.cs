@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Collections.Frozen;
 using System.Collections.Immutable;
 using System.Diagnostics.CodeAnalysis;
 using System.Security.Cryptography;
@@ -443,22 +444,24 @@ public sealed class SpaceBattleCompositionRoot : IDisposable
     public static readonly SectorBounds StandardArenaBounds = SectorBounds.Create(minX: 0.0, maxX: 100.0, minY: 0.0, maxY: 60.0).Value;
     public static readonly SectorBounds RealTimeArenaBounds = SectorBounds.Create(minX: 0.0, maxX: 144.0, minY: 0.0, maxY: 81.0).Value;
 
-    private static readonly Dictionary<string, ShipClassId> RealTimeClassMap = new(StringComparer.OrdinalIgnoreCase)
-    {
-        ["interceptor"] = RtInterceptorClassId,
-        ["rt-interceptor"] = RtInterceptorClassId,
-        ["starfighter"] = StarfighterClassId,
-        ["cruiser"] = RtCruiserClassId,
-        ["rt-cruiser"] = RtCruiserClassId,
-    };
+    private static readonly FrozenDictionary<string, ShipClassId> RealTimeClassMap =
+        new Dictionary<string, ShipClassId>(StringComparer.OrdinalIgnoreCase)
+        {
+            ["interceptor"] = RtInterceptorClassId,
+            ["rt-interceptor"] = RtInterceptorClassId,
+            ["starfighter"] = StarfighterClassId,
+            ["cruiser"] = RtCruiserClassId,
+            ["rt-cruiser"] = RtCruiserClassId,
+        }.ToFrozenDictionary(StringComparer.OrdinalIgnoreCase);
 
-    private static readonly Dictionary<string, Func<IBotCommandSource>> EnemyAiFactoryMap = new(StringComparer.OrdinalIgnoreCase)
-    {
-        ["ace"] = static () => new ArenaAceBot(RapidPlasmaId, weaponCooldownTicks: 4),
-        ["hunter"] = static () => new HunterBot(RtTorpedoId),
-        ["kiter"] = static () => new KiterBot(RtLaserId),
-        ["sniper"] = static () => new SniperBot(RtLaserId),
-    };
+    private static readonly FrozenDictionary<string, Func<IBotCommandSource>> EnemyAiFactoryMap =
+        new Dictionary<string, Func<IBotCommandSource>>(StringComparer.OrdinalIgnoreCase)
+        {
+            ["ace"] = static () => new ArenaAceBot(RapidPlasmaId, weaponCooldownTicks: 4),
+            ["hunter"] = static () => new HunterBot(RtTorpedoId),
+            ["kiter"] = static () => new KiterBot(RtLaserId),
+            ["sniper"] = static () => new SniperBot(RtLaserId),
+        }.ToFrozenDictionary(StringComparer.OrdinalIgnoreCase);
 
     private readonly ConcurrentRuleScope _rootScope;
     private readonly DictionaryRuleScope _initialBaseRulesScope;

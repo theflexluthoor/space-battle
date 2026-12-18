@@ -1,3 +1,4 @@
+using System.Collections.Frozen;
 using System.Diagnostics.CodeAnalysis;
 
 using SpaceBattle.Contracts.Results;
@@ -15,13 +16,13 @@ internal static class PlayerProfileStates
 
     internal static readonly IPlayerProfileState Deactivated = new DeactivatedPlayerProfileState();
 
-    private static readonly Dictionary<PlayerProfileStatus, IPlayerProfileState> ByStatus =
-        new()
+    private static readonly FrozenDictionary<PlayerProfileStatus, IPlayerProfileState> ByStatus =
+        new Dictionary<PlayerProfileStatus, IPlayerProfileState>
         {
             [PlayerProfileStatus.Active] = Active,
             [PlayerProfileStatus.DeactivationRequested] = DeactivationRequested,
             [PlayerProfileStatus.Deactivated] = Deactivated,
-        };
+        }.ToFrozenDictionary();
 
     internal static bool TryResolve(
         PlayerProfileStatus status,

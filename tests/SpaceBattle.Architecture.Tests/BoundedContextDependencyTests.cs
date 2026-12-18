@@ -37,13 +37,67 @@ public sealed class BoundedContextDependencyTests
 
         TestResult sessionDependencyResult = Types.InAssembly(SolutionAssemblies.Rules)
             .ShouldNot()
-            .HaveDependencyOn($"{SolutionAssemblies.BattleCoreName}.Session")
+            .HaveDependencyOnAny($"{SolutionAssemblies.BattleCoreName}.Session", $"{SolutionAssemblies.BattleCoreName}.Execution")
             .GetResult();
 
         Assert.True(
             sessionDependencyResult.IsSuccessful,
-            $"{SolutionAssemblies.RulesName} must not depend on {SolutionAssemblies.BattleCoreName}.Session. " +
+            $"{SolutionAssemblies.RulesName} must not depend on {SolutionAssemblies.BattleCoreName}.Session or Execution. " +
             $"Failing types: {FormatFailingTypes(sessionDependencyResult)}");
+    }
+
+    [Fact]
+    public void DomainAndContractAssemblies_ShouldNotDependOnFileSystemOrNetworkIo()
+    {
+        string[] forbiddenIoTypes =
+        [
+            "System.Net.Http",
+            "System.Net.Sockets",
+            "System.IO.File",
+            "System.IO.Directory",
+        ];
+
+        foreach (Assembly assembly in SolutionAssemblies.AllDomainAndContractAssemblies)
+        {
+            string assemblyName = assembly.GetName().Name ?? assembly.FullName ?? "Unknown";
+            TestResult result = Types.InAssembly(assembly)
+                .ShouldNot()
+                .HaveDependencyOnAny(forbiddenIoTypes)
+                .GetResult();
+
+            Assert.True(
+                result.IsSuccessful,
+                $"{assemblyName} must not depend on file system or network I/O. Failing types: {FormatFailingTypes(result)}");
+        }
+    }
+
+    [Fact]
+    public void DomainAndContractProjects_ShouldNotReferenceExternalNuGetPackages()
+    {
+        string repoRoot = SolutionAssemblies.FindRepositoryRoot();
+        string[] domainProjects =
+        [
+            SolutionAssemblies.ContractsName,
+            SolutionAssemblies.BattleCoreName,
+            SolutionAssemblies.RulesName,
+            SolutionAssemblies.TournamentName,
+        ];
+
+        foreach (string projectName in domainProjects)
+        {
+            string csprojPath = Path.Combine(repoRoot, "src", projectName, $"{projectName}.csproj");
+            Assert.True(File.Exists(csprojPath), $"Expected project file not found: {csprojPath}");
+
+            XDocument document = XDocument.Load(csprojPath);
+            string[] packages = document
+                .Descendants("PackageReference")
+                .Select(static element => element.Attribute("Include")?.Value ?? "(unnamed)")
+                .ToArray();
+
+            Assert.True(
+                packages.Length == 0,
+                $"Pure domain/contract project '{projectName}.csproj' must not reference external NuGet packages: {string.Join(", ", packages)}");
+        }
     }
 
     [Fact]

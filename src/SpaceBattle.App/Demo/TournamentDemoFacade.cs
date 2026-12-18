@@ -700,9 +700,26 @@ public sealed class TournamentDemoFacade
             return string.Create(CultureInfo.InvariantCulture, $"Battle finished: {finish} | Hits: {hits}");
         }
 
-        return string.Create(
+        string? notice = null;
+        for (int i = 0; i < report.TickEvents.Count; i++)
+        {
+            if (report.TickEvents[i] is BattleCommandBlockedEvent blocked)
+            {
+                notice = string.Create(CultureInfo.InvariantCulture, $"BLOCKED[{blocked.ErrorCode}]: {blocked.Reason}");
+                break;
+            }
+
+            if (report.TickEvents[i] is BattleCommandRejectedEvent rejected)
+            {
+                notice = string.Create(CultureInfo.InvariantCulture, $"REJECTED[{rejected.ErrorCode}]: {rejected.Reason}");
+                break;
+            }
+        }
+
+        string baseSummary = string.Create(
             CultureInfo.InvariantCulture,
             $"Tick {report.TickNumber} | Fired: {launched} | Hits: {hits} | Missiles: {report.RadarSnapshot.ActiveMissiles.Count}");
+        return notice is null ? baseSummary : $"{baseSummary} | {notice}";
     }
 
     private static async Task<string> ToggleWorkerMigrationAsync(

@@ -1,3 +1,5 @@
+using System.Collections.Frozen;
+
 using SpaceBattle.Contracts.Events;
 
 namespace SpaceBattle.Tournament.RatingSystem;
@@ -7,12 +9,12 @@ namespace SpaceBattle.Tournament.RatingSystem;
 /// </summary>
 public sealed class EloRatingCalculator : IRatingCalculator
 {
-    private static readonly Dictionary<BattleOutcome, Func<RatingCalculationRequest, (double First, double Second)>> OutcomeScorers =
-        new()
+    private static readonly FrozenDictionary<BattleOutcome, Func<RatingCalculationRequest, (double First, double Second)>> OutcomeScorers =
+        new Dictionary<BattleOutcome, Func<RatingCalculationRequest, (double First, double Second)>>
         {
             [BattleOutcome.Victory] = ScoreVictory,
             [BattleOutcome.Draw] = ScoreDraw,
-        };
+        }.ToFrozenDictionary();
 
     public EloRatingCalculator(EloRatingConfig? config = null)
     {

@@ -92,6 +92,11 @@ public sealed class FuelConsumptionInterceptor : IBattleActionInterceptor
         }
 
         long requiredFuel = policy.CalculateRequiredFuel(context);
+        if (requiredFuel == 0)
+        {
+            return;
+        }
+
         _ = tank.Consume(requiredFuel);
 
         IReadOnlyList<IDomainEvent> events = tank.DomainEvents;

@@ -843,6 +843,116 @@ public sealed class EndToEndIntegrationTests
         }
     }
 
+    [Fact]
+    public async Task WebCanvasBattleHost_Package2GameplayApis_ShouldSupportWeaponsClassesFogOfWarModularPluginsHs10AndHistory()
+    {
+        using SpaceBattleCompositionRoot root = new();
+        using WebCanvasBattleHost host = new(root, port: 0);
+        await host.StartAsync();
+
+        try
+        {
+            using HttpClient http = new() { BaseAddress = host.BaseUri };
+            using CancellationTokenSource cts = new(TimeSpan.FromSeconds(20));
+
+            // 1. Live weapon switching (/api/weapon)
+            using (JsonDocument laserDoc = await PostJsonAsync(http, "/api/weapon?id=rt-laser", cts.Token))
+            {
+                Assert.True(laserDoc.RootElement.GetProperty("ok").GetBoolean());
+                Assert.Equal("rt-laser", laserDoc.RootElement.GetProperty("weaponId").GetString());
+                Assert.Equal(2, laserDoc.RootElement.GetProperty("cooldown").GetInt32());
+            }
+
+            using (JsonDocument badWpnDoc = await PostJsonAsync(http, "/api/weapon?id=unknown-gun", cts.Token))
+            {
+                Assert.False(badWpnDoc.RootElement.GetProperty("ok").GetBoolean());
+            }
+
+            // 2. Tactical restart: Interceptor + Hunter AI + 2v2 + Fog of War (3.12) + Piercing (3.9) + Rotate=Fuel (4.2) + modular plugins (4.7)
+            using (JsonDocument restartDoc = await PostJsonAsync(
+                http,
+                "/api/restart?mode=human&shipClass=interceptor&ai=hunter&format=2v2&fog=on&damage=piercing&rotateFuel=on&fuel=on&ammo=on&meteorites=off&refueler=on",
+                cts.Token))
+            {
+                Assert.True(restartDoc.RootElement.GetProperty("restarted").GetBoolean());
+                Assert.Equal("interceptor", restartDoc.RootElement.GetProperty("shipClass").GetString());
+                Assert.Equal("hunter", restartDoc.RootElement.GetProperty("ai").GetString());
+                Assert.True(restartDoc.RootElement.GetProperty("twoVsTwo").GetBoolean());
+                Assert.True(restartDoc.RootElement.GetProperty("fogOfWar").GetBoolean());
+                Assert.True(restartDoc.RootElement.GetProperty("armorPiercing").GetBoolean());
+                Assert.True(restartDoc.RootElement.GetProperty("rotateCostsFuel").GetBoolean());
+                Assert.False(restartDoc.RootElement.GetProperty("plugins").GetProperty("meteorites").GetBoolean());
+            }
+
+            // Verify server-side Fog of War filters out distant enemy ships (> 48u away) and exposes friendly 2v2 ships
+            using (JsonDocument fogStateDoc = await GetJsonAsync(http, "/api/state", cts.Token))
+            {
+                JsonElement rootEl = fogStateDoc.RootElement;
+                Assert.True(rootEl.GetProperty("fogOfWar").GetBoolean());
+                Assert.Equal(48.0, rootEl.GetProperty("visionRadius").GetDouble(), 3);
+                Assert.Equal("rt-laser", rootEl.GetProperty("activeWeapon").GetString());
+                JsonElement ships = rootEl.GetProperty("ships");
+                Assert.Equal(2, ships.GetArrayLength());
+                Assert.Equal("rt-interceptor", ships[0].GetProperty("shipClass").GetString());
+                Assert.All(ships.EnumerateArray(), static s => Assert.Equal(0, s.GetProperty("fleetIndex").GetInt32()));
+                // Modular Flow 4.7: meteorite plugin was disabled!
+                Assert.DoesNotContain(
+                    rootEl.GetProperty("activePlugins").EnumerateArray().Select(static p => p.GetString() ?? string.Empty),
+                    static p => p.Contains("meteorite", StringComparison.OrdinalIgnoreCase));
+            }
+
+            // Step 3 ticks in 2v2 human+wingman mode (verifies wingman commands route through BattleEndpointGateway!)
+            _ = await PostJsonAsync(http, "/api/control?op=pause", cts.Token);
+            _ = await PostJsonAsync(http, "/api/input?thrust=1&left=0&right=0&fire=1&client=p2&seq=1", cts.Token);
+            for (int i = 0; i < 3; i++)
+            {
+                _ = await PostJsonAsync(http, "/api/control?op=step", cts.Token);
+            }
+
+            using (JsonDocument afterStepDoc = await GetJsonAsync(http, "/api/state", cts.Token))
+            {
+                Assert.Equal(3, afterStepDoc.RootElement.GetProperty("tick").GetInt32());
+                Assert.True(afterStepDoc.RootElement.GetProperty("endpointMetrics").GetProperty("accepted").GetInt32() >= 3);
+                // Verify launched missile carries weaponType metadata
+                JsonElement missiles = afterStepDoc.RootElement.GetProperty("missiles");
+                if (missiles.GetArrayLength() > 0)
+                {
+                    Assert.False(string.IsNullOrEmpty(missiles[0].GetProperty("weaponType").GetString()));
+                }
+            }
+
+            // 3. Context 5 HS-10 Anti-Win-Trading demo + PlayerRatedMatchHistory endpoint
+            using (JsonDocument hs10Doc = await PostJsonAsync(http, "/api/tournament/anti-win-trading", cts.Token))
+            {
+                Assert.True(hs10Doc.RootElement.GetProperty("ok").GetBoolean());
+                JsonElement matches = hs10Doc.RootElement.GetProperty("matches");
+                Assert.Equal(7, matches.GetArrayLength());
+                Assert.True(matches[1].GetProperty("shortMatchPenalty").GetBoolean());
+                Assert.Equal(0.0, matches[1].GetProperty("gainMultiplier").GetDouble(), 6);
+                Assert.True(matches[3].GetProperty("pairFrequencyPenalty").GetBoolean());
+                Assert.Equal(0.5, matches[3].GetProperty("gainMultiplier").GetDouble(), 6);
+                Assert.Equal(0.0, matches[6].GetProperty("gainMultiplier").GetDouble(), 6);
+            }
+
+            PlayerId aceId = root.CreateNamedPlayerId("ace-vega");
+            using (JsonDocument histDoc = await GetJsonAsync(
+                http,
+                $"/api/tournament/history?playerId={Uri.EscapeDataString(aceId.Value.ToString("D"))}",
+                cts.Token))
+            {
+                Assert.True(histDoc.RootElement.GetProperty("ok").GetBoolean());
+                Assert.Equal("ace-vega", histDoc.RootElement.GetProperty("callsign").GetString());
+                Assert.Equal(7, histDoc.RootElement.GetProperty("totalMatches").GetInt32());
+                Assert.Equal(7, histDoc.RootElement.GetProperty("wins").GetInt32());
+                Assert.Equal(7, histDoc.RootElement.GetProperty("entries").GetArrayLength());
+            }
+        }
+        finally
+        {
+            await host.StopAsync();
+        }
+    }
+
     private static async Task<JsonDocument> PostJsonAsync(HttpClient http, string relativeUri, CancellationToken cancellationToken)
     {
         using HttpResponseMessage response = await http.PostAsync(new Uri(relativeUri, UriKind.Relative), content: null, cancellationToken);

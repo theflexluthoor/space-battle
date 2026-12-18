@@ -888,6 +888,8 @@ public sealed class BattleSession
         private readonly FleetAggregate _fleet;
         private readonly DateTimeOffset _tickTimestamp;
         private readonly List<IDomainEvent> _tickEvents;
+        private readonly HashSet<ShipId> _movedShipsThisTick = [];
+        private readonly HashSet<ShipId> _rotatedShipsThisTick = [];
 
         public SessionBattleCommandContext(
             BattleSession session,
@@ -909,6 +911,15 @@ public sealed class BattleSession
                 return DomainResult.Failure(shipResult.Error);
             }
 
+            if (_movedShipsThisTick.Contains(shipId))
+            {
+                DomainError alreadyMovedError = new(
+                    "BattleSession.AlreadyMovedThisTick",
+                    $"Ship '{shipId}' has already moved on tick {_session.CurrentTick}.");
+                RecordRejected(shipId, MoveShipCommand.CanonicalType, alreadyMovedError);
+                return DomainResult.Failure(alreadyMovedError);
+            }
+
             SpaceShip ship = shipResult.Value;
             Vector2D nextPosition = ship.Position.Add(ship.Velocity);
             if (!_session.Config.SectorBounds.ContainsCircle(nextPosition, ship.ShipClass.HitboxRadius))
@@ -920,6 +931,24 @@ public sealed class BattleSession
                 return DomainResult.Failure(boundsError);
             }
 
+            foreach (SpaceShip other in _session._shipsById.Values)
+            {
+                if (other.Id == ship.Id || !other.IsAlive)
+                {
+                    continue;
+                }
+
+                double minClearance = ship.ShipClass.HitboxRadius + other.ShipClass.HitboxRadius;
+                if (nextPosition.DistanceTo(other.Position) < minClearance)
+                {
+                    DomainError collisionError = new(
+                        "BattleSession.ShipCollisionBlocked",
+                        $"Ship '{shipId}' cannot move into occupied space of ship '{other.Id}'.");
+                    RecordRejected(shipId, MoveShipCommand.CanonicalType, collisionError);
+                    return DomainResult.Failure(collisionError);
+                }
+            }
+
             BattleActionContext actionContext = CreateActionContext(ship, MoveShipCommand.CanonicalType);
             ActionInterceptionDecision decision = _session._rulePipeline.BeforeAction(actionContext);
             if (decision.IsBlocked)
@@ -929,6 +958,7 @@ public sealed class BattleSession
             }
 
             _ = ship.MoveStraight();
+            _ = _movedShipsThisTick.Add(shipId);
             _session._rulePipeline.AfterActionCommitted(actionContext);
             DrainEvents(ship.DomainEvents, ship.ClearDomainEvents, _tickEvents);
             return DomainResult.Success();
@@ -940,6 +970,15 @@ public sealed class BattleSession
             if (shipResult.IsFailure)
             {
                 return DomainResult.Failure(shipResult.Error);
+            }
+
+            if (_rotatedShipsThisTick.Contains(shipId))
+            {
+                DomainError alreadyRotatedError = new(
+                    "BattleSession.AlreadyRotatedThisTick",
+                    $"Ship '{shipId}' has already rotated on tick {_session.CurrentTick}.");
+                RecordRejected(shipId, RotateShipCommand.CanonicalType, alreadyRotatedError);
+                return DomainResult.Failure(alreadyRotatedError);
             }
 
             SpaceShip ship = shipResult.Value;
@@ -964,6 +1003,7 @@ public sealed class BattleSession
             }
 
             _ = ship.Rotate(direction, steps);
+            _ = _rotatedShipsThisTick.Add(shipId);
             _session._rulePipeline.AfterActionCommitted(actionContext);
             DrainEvents(ship.DomainEvents, ship.ClearDomainEvents, _tickEvents);
             return DomainResult.Success();

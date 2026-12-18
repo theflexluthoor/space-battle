@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Collections.Frozen;
 using System.Globalization;
 using System.Net;
 using System.Net.Sockets;
@@ -11,6 +12,7 @@ using SpaceBattle.App.Composition;
 using SpaceBattle.App.Demo;
 using SpaceBattle.App.Endpoint;
 using SpaceBattle.BattleCore.Abstractions;
+using SpaceBattle.BattleCore.Catalogs;
 using SpaceBattle.BattleCore.Entities;
 using SpaceBattle.BattleCore.Execution;
 using SpaceBattle.BattleCore.Policies;
@@ -23,6 +25,7 @@ using SpaceBattle.Rules.Meteorites;
 using SpaceBattle.Rules.Refueling;
 using SpaceBattle.Tournament.Leaderboard;
 using SpaceBattle.Tournament.Profiles;
+using SpaceBattle.Tournament.RatingSystem;
 using SpaceBattle.Tournament.Services;
 
 namespace SpaceBattle.App.Presentation;
@@ -50,13 +53,44 @@ public sealed class WebCanvasBattleHost : IDisposable
         WriteIndented = true,
     };
 
-    private static readonly Dictionary<(bool HasAction, bool HasTick), string> PluginHookLabels = new()
-    {
-        [(true, true)] = "action+tick",
-        [(true, false)] = "action",
-        [(false, true)] = "tick",
-        [(false, false)] = "passive",
-    };
+    private static readonly FrozenDictionary<(bool HasAction, bool HasTick), string> PluginHookLabels =
+        new Dictionary<(bool HasAction, bool HasTick), string>
+        {
+            [(true, true)] = "action+tick",
+            [(true, false)] = "action",
+            [(false, true)] = "tick",
+            [(false, false)] = "passive",
+        }.ToFrozenDictionary();
+
+    private static readonly FrozenDictionary<string, WeaponTypeId> WebWeaponMap =
+        new Dictionary<string, WeaponTypeId>(StringComparer.OrdinalIgnoreCase)
+        {
+            ["rapid-plasma"] = SpaceBattleCompositionRoot.RapidPlasmaId,
+            ["plasma"] = SpaceBattleCompositionRoot.RapidPlasmaId,
+            ["rt-laser"] = SpaceBattleCompositionRoot.RtLaserId,
+            ["laser"] = SpaceBattleCompositionRoot.RtLaserId,
+            ["rt-torpedo"] = SpaceBattleCompositionRoot.RtTorpedoId,
+            ["torpedo"] = SpaceBattleCompositionRoot.RtTorpedoId,
+        }.ToFrozenDictionary(StringComparer.OrdinalIgnoreCase);
+
+    private static readonly FrozenDictionary<string, string> ShipClassAliases =
+        new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+        {
+            ["starfighter"] = "starfighter",
+            ["interceptor"] = "interceptor",
+            ["rt-interceptor"] = "interceptor",
+            ["cruiser"] = "cruiser",
+            ["rt-cruiser"] = "cruiser",
+        }.ToFrozenDictionary(StringComparer.OrdinalIgnoreCase);
+
+    private static readonly FrozenDictionary<string, string> EnemyAiAliases =
+        new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+        {
+            ["ace"] = "ace",
+            ["hunter"] = "hunter",
+            ["kiter"] = "kiter",
+            ["sniper"] = "sniper",
+        }.ToFrozenDictionary(StringComparer.OrdinalIgnoreCase);
 
     private readonly SpaceBattleCompositionRoot _root;
     private readonly HttpListener _listener = new();
@@ -75,14 +109,23 @@ public sealed class WebCanvasBattleHost : IDisposable
     private BattleSessionExecutionProxy? _proxy;
     private AssembledBattleSetup? _setup;
     private RealTimePilotCommandSource? _humanPilot;
+    private ArenaAceBot? _wingmanBot;
     private SectorRadarSnapshot? _latestRadar;
     private IReadOnlyList<IDomainEvent> _latestTickEvents = [];
     private BattleSessionCompletedEvent? _lastCompletedArenaEvent;
     private BattleSessionCompletedEvent? _lastTournamentEvent;
     private SeasonFinalStandings? _closedSeasonStandings;
     private string _activeWorkerId = "worker-1";
+    private string _playerShipClass = "starfighter";
+    private string _enemyAiType = "ace";
     private bool _humanControlled = true;
     private bool _withRulePlugins = true;
+    private bool _twoVsTwo;
+    private bool _fogOfWar;
+    private bool _armorPiercing;
+    private bool _rotateCostsFuel;
+    private RulePluginSelection _pluginSelection = RulePluginSelection.All;
+    private WeaponTypeId _activeWeaponId = SpaceBattleCompositionRoot.RapidPlasmaId;
     private bool _realTimeRunning = true;
     private bool _waitingFirstInput = true;
     private bool _arenaMatchPublished;
@@ -125,6 +168,7 @@ public sealed class WebCanvasBattleHost : IDisposable
             ["/api/stream"] = HandleSseStreamAsync,
             ["/api/input"] = HandleInputStateAsync,
             ["/api/command"] = HandleOneShotCommandAsync,
+            ["/api/weapon"] = HandleSelectWeaponAsync,
             ["/api/migrate"] = HandleMigrateAsync,
             ["/api/control"] = HandleControlAsync,
             ["/api/restart"] = HandleRestartAsync,
@@ -136,6 +180,8 @@ public sealed class WebCanvasBattleHost : IDisposable
             ["/api/tournament/mini"] = HandleTournamentMiniAsync,
             ["/api/tournament/publish-arena"] = HandleTournamentPublishArenaAsync,
             ["/api/tournament/duplicate"] = HandleTournamentDuplicateAsync,
+            ["/api/tournament/anti-win-trading"] = HandleTournamentAntiWinTradingAsync,
+            ["/api/tournament/history"] = HandleTournamentHistoryAsync,
             ["/api/tournament/deactivate"] = HandleTournamentDeactivateAsync,
             ["/api/tournament/close-season"] = HandleTournamentCloseSeasonAsync,
             ["/api/tournament/reset"] = HandleTournamentResetAsync,
@@ -252,8 +298,24 @@ public sealed class WebCanvasBattleHost : IDisposable
         _lastCompletedArenaEvent = null;
         _arenaMatchPublished = false;
 
-        RealTimePilotCommandSource pilot = new(SpaceBattleCompositionRoot.RapidPlasmaId, weaponCooldownTicks: 4);
+        WeaponType activeWeapon = _root.WeaponCatalog.TryGet(_activeWeaponId, out WeaponType? foundWeapon)
+            ? foundWeapon
+            : _root.WeaponCatalog.GetAll()[0];
+        RealTimePilotCommandSource pilot = new(activeWeapon.Id, weaponCooldownTicks: activeWeapon.CooldownTicks);
         Volatile.Write(ref _humanPilot, pilot);
+        _wingmanBot = _humanControlled && _twoVsTwo
+            ? new ArenaAceBot(SpaceBattleCompositionRoot.RtLaserId, weaponCooldownTicks: 3)
+            : null;
+
+        RulePluginSelection effectiveSelection = _withRulePlugins ? _pluginSelection : RulePluginSelection.None;
+        RealTimeArenaOptions arenaOptions = new(
+            PlayerShipClass: _playerShipClass,
+            EnemyAiType: _enemyAiType,
+            TwoVsTwo: _twoVsTwo,
+            FogOfWar: _fogOfWar,
+            ArmorPiercing: _armorPiercing,
+            RotateCostsFuel: _rotateCostsFuel,
+            PluginSelection: effectiveSelection);
 
         SessionId sessionId = SessionId.New();
         // Human pilot commands flow strictly through BattleEndpointGateway (O(1) routing + Rate Limiter + JSON ExecutedCommands).
@@ -261,10 +323,11 @@ public sealed class WebCanvasBattleHost : IDisposable
             sessionId,
             _seed,
             maxTicks: MaxTicksPerMatch,
-            withRulePlugins: _withRulePlugins,
+            withRulePlugins: _withRulePlugins && effectiveSelection.AnyEnabled,
             humanControlled: _humanControlled,
             humanPilot: null,
-            isRated: true);
+            isRated: true,
+            options: arenaOptions);
 
         _routedHandle = await _root
             .RegisterRoutedGameAsync(_server, _setup, preferredWorkerId: _activeWorkerId, cancellationToken)
@@ -274,11 +337,18 @@ public sealed class WebCanvasBattleHost : IDisposable
         _latestRadar = await _proxy.GetSnapshotAsync(cancellationToken).ConfigureAwait(false);
         _latestTickEvents = [];
 
-        string modeLabel = _humanControlled ? "Ты vs ИИ" : "Демо 2×2 (Боты)";
-        string rulesLabel = _withRulePlugins ? "RuleBus: ON" : "RuleBus: OFF (чистый BattleCore)";
+        string modeLabel = _humanControlled
+            ? (_twoVsTwo ? "Ты + Ведомый (2×2)" : "Ты vs ИИ")
+            : "Демо 2×2 (Боты)";
+        string rulesLabel = _withRulePlugins && effectiveSelection.AnyEnabled
+            ? "RuleBus: ON"
+            : "RuleBus: OFF (чистый BattleCore)";
+        string tacticalNote = string.Create(
+            CultureInfo.InvariantCulture,
+            $"{_playerShipClass} vs {_enemyAiType}{(_fogOfWar ? " | Fog3.12" : string.Empty)}{(_armorPiercing ? " | Piercing3.9" : string.Empty)}");
         _lastBanner = _waitingFirstInput
-            ? string.Create(CultureInfo.InvariantCulture, $"Готов ({modeLabel} | {rulesLabel}) – нажми W/A/D/Space (Ц/Ф/В/А) для старта, V/М – полный экран!")
-            : string.Create(CultureInfo.InvariantCulture, $"Бой запущен ({modeLabel} | {rulesLabel} | 60 FPS | 144×81 | Seed {_seed})");
+            ? string.Create(CultureInfo.InvariantCulture, $"Готов ({modeLabel} | {tacticalNote} | {rulesLabel}) – нажми W/A/D/Space (Ц/Ф/В/А), [1/2/3] оружие!")
+            : string.Create(CultureInfo.InvariantCulture, $"Бой запущен ({modeLabel} | {tacticalNote} | {rulesLabel} | Seed {_seed})");
 
         return JsonSerializer.Serialize(BuildStatePayload(_latestRadar, _latestTickEvents), WebJsonOptions);
     }
@@ -339,23 +409,51 @@ public sealed class WebCanvasBattleHost : IDisposable
             return (null, null);
         }
 
-        // Route every live human pilot command through BattleEndpointGateway (O(1) IoC router + SlidingWindowRateLimiter + ExecutedCommands).
+        // Route every live human pilot (and optional 2v2 AI wingman) command through BattleEndpointGateway.
         if (_humanControlled
             && _humanPilot is not null
             && _endpointGateway is not null
             && _setup is not null
             && _latestRadar.Fleets.Count > 0)
         {
+            FleetTelemetrySnapshot friendlyFleet = _latestRadar.Fleets[0];
+            int nextTick = _latestRadar.TickNumber + 1;
             IReadOnlyList<IBattleCommand> humanCommands = _humanPilot.ConsumeIntentCommandsForTick(
-                _latestRadar.Fleets[0].Ships,
-                _latestRadar.TickNumber + 1,
-                includeIdleHold: false);
+                friendlyFleet.Ships,
+                nextTick,
+                includeIdleHold: false,
+                flagshipOnly: _twoVsTwo);
             for (int idx = 0; idx < humanCommands.Count; idx++)
             {
                 _ = _endpointGateway.SubmitUserMessage(
                     "web-pilot",
                     _setup.Session.Id,
                     new SubmitFleetCommandMessage(_setup.FirstFleetId, humanCommands[idx]));
+            }
+
+            if (_twoVsTwo && _wingmanBot is not null && friendlyFleet.Ships.Count > 1)
+            {
+                ShipTelemetry[] wingmen = new ShipTelemetry[friendlyFleet.Ships.Count - 1];
+                for (int w = 1; w < friendlyFleet.Ships.Count; w++)
+                {
+                    wingmen[w - 1] = friendlyFleet.Ships[w];
+                }
+
+                BotDecisionContext wingContext = new(
+                    _setup.FirstFleetId,
+                    nextTick,
+                    _latestRadar.SectorBounds,
+                    wingmen,
+                    friendlyFleet.Visibility.VisibleEnemyShips,
+                    friendlyFleet.Visibility.VisibleMissiles);
+                IReadOnlyList<IBattleCommand> wingCommands = _wingmanBot.GetCommands(wingContext);
+                for (int idx = 0; idx < wingCommands.Count; idx++)
+                {
+                    _ = _endpointGateway.SubmitUserMessage(
+                        "web-wingman",
+                        _setup.Session.Id,
+                        new SubmitFleetCommandMessage(_setup.FirstFleetId, wingCommands[idx]));
+                }
             }
         }
 
@@ -712,6 +810,62 @@ public sealed class WebCanvasBattleHost : IDisposable
 
         string responseJson = JsonSerializer.Serialize(new { accepted, action }, WebJsonOptions);
         await WriteTextResponseAsync(context.Response, 200, "application/json; charset=utf-8", responseJson)
+            .ConfigureAwait(false);
+    }
+
+    private async Task HandleSelectWeaponAsync(HttpListenerContext context, CancellationToken cancellationToken)
+    {
+        string rawId = context.Request.QueryString["id"] ?? string.Empty;
+        object payload;
+        string? broadcastJson = null;
+
+        await _sessionGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            if (!WebWeaponMap.TryGetValue(rawId, out WeaponTypeId weaponId)
+                || !_root.WeaponCatalog.TryGet(weaponId, out WeaponType? weapon))
+            {
+                payload = new
+                {
+                    ok = false,
+                    message = "Неизвестное оружие. Используй rapid-plasma, rt-laser или rt-torpedo.",
+                };
+            }
+            else
+            {
+                _activeWeaponId = weapon.Id;
+                _humanPilot?.SetActiveWeapon(weapon.Id, weapon.CooldownTicks);
+                _lastBanner = string.Create(
+                    CultureInfo.InvariantCulture,
+                    $"Оружие переключено: {weapon.Name} (Урон {weapon.Damage}, Скор. {weapon.MissileSpeed:F1}, КД {weapon.CooldownTicks} тик.)");
+                if (_latestRadar is not null)
+                {
+                    broadcastJson = JsonSerializer.Serialize(BuildStatePayload(_latestRadar, []), WebJsonOptions);
+                }
+
+                payload = new
+                {
+                    ok = true,
+                    weaponId = weapon.Id.Value,
+                    name = weapon.Name,
+                    damage = weapon.Damage,
+                    speed = weapon.MissileSpeed,
+                    cooldown = weapon.CooldownTicks,
+                };
+            }
+        }
+        finally
+        {
+            _ = _sessionGate.Release();
+        }
+
+        if (broadcastJson is not null)
+        {
+            BroadcastSseJson(broadcastJson);
+        }
+
+        string json = JsonSerializer.Serialize(payload, WebJsonOptions);
+        await WriteTextResponseAsync(context.Response, 200, "application/json; charset=utf-8", json)
             .ConfigureAwait(false);
     }
 
@@ -1482,6 +1636,158 @@ public sealed class WebCanvasBattleHost : IDisposable
             .ConfigureAwait(false);
     }
 
+    private async Task HandleTournamentAntiWinTradingAsync(HttpListenerContext context, CancellationToken cancellationToken)
+    {
+        (bool hasCompleted, bool published, string? arenaSummary) = await CaptureArenaCompletionSummaryAsync(cancellationToken)
+            .ConfigureAwait(false);
+
+        object payload;
+        await _tournamentGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            if (_root.Leaderboard.Status == SeasonStatus.Closed)
+            {
+                ResetTournamentStateUnderLock();
+                AppendTournamentLog("Сезон был закрыт -> автоматически открыт новый сезон для теста HS-10.");
+            }
+
+            PlayerId first = _root.CreateNamedPlayerId("ace-vega");
+            PlayerId second = _root.CreateNamedPlayerId("cmdr-orion");
+            int[] tickSequence = [35, 4, 35, 35, 35, 35, 35];
+            List<object> matchResults = new(tickSequence.Length);
+
+            for (int idx = 0; idx < tickSequence.Length; idx++)
+            {
+                int ticks = tickSequence[idx];
+                DateTimeOffset occurredAt = _root.TimeProvider.GetUtcNow().AddSeconds(idx);
+                BattleSessionCompletedEvent evt = BattleSessionCompletedEvent.CreateVictory(
+                    SessionId.New(),
+                    _root.SeasonId,
+                    first,
+                    second,
+                    first,
+                    isRated: true,
+                    totalTicks: ticks,
+                    occurredAtUtc: occurredAt);
+
+                int reportsBefore = _root.TournamentConsumer.Reports.Count;
+                await _root.EventBus.PublishAsync(evt, cancellationToken).ConfigureAwait(false);
+                _lastTournamentEvent = evt;
+
+                if (_root.TournamentConsumer.Reports.Count > reportsBefore)
+                {
+                    BattleSessionProcessingReport rep = _root.TournamentConsumer.Reports[reportsBefore];
+                    AntiWinTradingEvaluation? eval = rep.AntiWinTradingEvaluation;
+                    int delta = rep.FirstPlayerRatingUpdated?.AppliedDelta ?? 0;
+                    double mult = eval?.GainMultiplier ?? 1.0;
+                    bool shortPen = eval?.IsShortMatchPenaltyApplied ?? false;
+                    bool freqPen = eval?.IsPairFrequencyPenaltyApplied ?? false;
+                    int recentPair = eval?.RecentPairMatchCount ?? 0;
+
+                    matchResults.Add(new
+                    {
+                        match = idx + 1,
+                        ticks,
+                        gainMultiplier = mult,
+                        recentPairMatches = recentPair,
+                        shortMatchPenalty = shortPen,
+                        pairFrequencyPenalty = freqPen,
+                        winnerDelta = delta,
+                    });
+
+                    AppendTournamentLog(string.Create(
+                        CultureInfo.InvariantCulture,
+                        $"HS-10 #{idx + 1} (ace-vega vs cmdr-orion, {ticks} тик.): x{mult:0.###}, delta={delta:+#;-#;0}{(shortPen ? " [SHORT<10]" : string.Empty)}{(freqPen ? " [PAIR-DAMP]" : string.Empty)}"));
+                }
+            }
+
+            payload = new
+            {
+                ok = true,
+                matches = matchResults,
+                message = "HS-10 (Anti-Win-Trading): 7 матчей пары ace-vega vs cmdr-orion -> штраф <10 тиков (x0.0), экспоненциальный спад (x0.5 -> x0.25 -> x0.125) и блок на 7-м матче (x0.0)!",
+                state = BuildTournamentStatePayloadUnderLock(hasCompleted, published, arenaSummary),
+            };
+        }
+        finally
+        {
+            _ = _tournamentGate.Release();
+        }
+
+        string json = JsonSerializer.Serialize(payload, WebJsonOptions);
+        await WriteTextResponseAsync(context.Response, 200, "application/json; charset=utf-8", json)
+            .ConfigureAwait(false);
+    }
+
+    private async Task HandleTournamentHistoryAsync(HttpListenerContext context, CancellationToken cancellationToken)
+    {
+        string rawPlayerId = context.Request.QueryString["playerId"] ?? string.Empty;
+        object payload;
+
+        await _tournamentGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            if (!Guid.TryParse(rawPlayerId, out Guid parsedGuid) || parsedGuid == Guid.Empty)
+            {
+                payload = new { ok = false, message = "Некорректный playerId для истории матчей." };
+            }
+            else
+            {
+                PlayerId playerId = PlayerId.From(parsedGuid);
+                PlayerProfile? profile = _root.ProfileRepository.FindById(playerId);
+                if (profile is null)
+                {
+                    payload = new { ok = false, message = "Профиль игрока пока не найден в текущем сезоне." };
+                }
+                else
+                {
+                    PlayerRatedMatchHistory history = PlayerRatedMatchHistory.FromProfile(profile);
+                    List<object> entries = new(history.Entries.Count);
+                    for (int i = 0; i < history.Entries.Count; i++)
+                    {
+                        PlayerRatedMatchEntry entry = history.Entries[i];
+                        entries.Add(new
+                        {
+                            sessionId = entry.SessionId.Value.ToString("N")[..8],
+                            opponent = _root.ResolvePlayerCallsign(entry.OpponentId),
+                            outcome = entry.Outcome.ToString(),
+                            ratingBefore = entry.RatingBefore.Value,
+                            ratingAfter = entry.RatingAfter.Value,
+                            rawDelta = entry.RawDelta,
+                            appliedDelta = entry.AppliedDelta,
+                            multiplier = entry.AntiWinTradingMultiplier,
+                            ticks = entry.TotalTicks,
+                            occurredAtUtc = entry.OccurredAtUtc.ToString("HH:mm:ss", CultureInfo.InvariantCulture),
+                        });
+                    }
+
+                    payload = new
+                    {
+                        ok = true,
+                        playerId = playerId.Value.ToString("D"),
+                        callsign = _root.ResolvePlayerCallsign(playerId),
+                        currentRating = history.CurrentRating.Value,
+                        status = history.Status.ToString(),
+                        frozenRating = history.FrozenRating?.Value,
+                        totalMatches = history.TotalMatches,
+                        wins = history.Wins,
+                        losses = history.Losses,
+                        draws = history.Draws,
+                        entries,
+                    };
+                }
+            }
+        }
+        finally
+        {
+            _ = _tournamentGate.Release();
+        }
+
+        string json = JsonSerializer.Serialize(payload, WebJsonOptions);
+        await WriteTextResponseAsync(context.Response, 200, "application/json; charset=utf-8", json)
+            .ConfigureAwait(false);
+    }
+
     private async Task HandleTournamentDeactivateAsync(HttpListenerContext context, CancellationToken cancellationToken)
     {
         string rawPlayerId = context.Request.QueryString["playerId"] ?? string.Empty;
@@ -1708,9 +2014,26 @@ public sealed class WebCanvasBattleHost : IDisposable
     {
         string? mode = context.Request.QueryString["mode"];
         string? rules = context.Request.QueryString["rules"];
+        string? shipClass = context.Request.QueryString["shipClass"];
+        string? ai = context.Request.QueryString["ai"];
+        string? format = context.Request.QueryString["format"];
+        string? fog = context.Request.QueryString["fog"];
+        string? damage = context.Request.QueryString["damage"];
+        string? rotateFuel = context.Request.QueryString["rotateFuel"];
+        string? fuelPlugin = context.Request.QueryString["fuel"];
+        string? ammoPlugin = context.Request.QueryString["ammo"];
+        string? meteoritesPlugin = context.Request.QueryString["meteorites"];
+        string? refuelerPlugin = context.Request.QueryString["refueler"];
         bool humanAfter;
         bool rulesAfter;
         int seedAfter;
+        string shipClassAfter;
+        string aiAfter;
+        bool twoVsTwoAfter;
+        bool fogAfter;
+        bool piercingAfter;
+        bool rotateFuelAfter;
+        RulePluginSelection pluginsAfter;
         string initialJson;
 
         await _sessionGate.WaitAsync(cancellationToken).ConfigureAwait(false);
@@ -1730,16 +2053,97 @@ public sealed class WebCanvasBattleHost : IDisposable
             if (string.Equals(rules, "on", StringComparison.OrdinalIgnoreCase))
             {
                 _withRulePlugins = true;
+                if (!_pluginSelection.AnyEnabled)
+                {
+                    _pluginSelection = RulePluginSelection.All;
+                }
             }
             else if (string.Equals(rules, "off", StringComparison.OrdinalIgnoreCase))
             {
                 _withRulePlugins = false;
             }
 
+            if (!string.IsNullOrWhiteSpace(shipClass) && ShipClassAliases.TryGetValue(shipClass, out string? normalizedClass))
+            {
+                _playerShipClass = normalizedClass;
+            }
+
+            if (!string.IsNullOrWhiteSpace(ai) && EnemyAiAliases.TryGetValue(ai, out string? normalizedAi))
+            {
+                _enemyAiType = normalizedAi;
+            }
+
+            if (string.Equals(format, "2v2", StringComparison.OrdinalIgnoreCase))
+            {
+                _twoVsTwo = true;
+            }
+            else if (string.Equals(format, "1v1", StringComparison.OrdinalIgnoreCase))
+            {
+                _twoVsTwo = false;
+            }
+
+            if (TryParseToggle(fog, out bool fogToggle))
+            {
+                _fogOfWar = fogToggle;
+            }
+
+            if (string.Equals(damage, "piercing", StringComparison.OrdinalIgnoreCase))
+            {
+                _armorPiercing = true;
+            }
+            else if (string.Equals(damage, "standard", StringComparison.OrdinalIgnoreCase))
+            {
+                _armorPiercing = false;
+            }
+
+            if (TryParseToggle(rotateFuel, out bool rotateFuelToggle))
+            {
+                _rotateCostsFuel = rotateFuelToggle;
+            }
+
+            bool pluginFlagSpecified = false;
+            RulePluginSelection nextSelection = _pluginSelection;
+            if (TryParseToggle(fuelPlugin, out bool enableFuel))
+            {
+                nextSelection = nextSelection with { EnableFuel = enableFuel };
+                pluginFlagSpecified = true;
+            }
+
+            if (TryParseToggle(ammoPlugin, out bool enableAmmo))
+            {
+                nextSelection = nextSelection with { EnableAmmo = enableAmmo };
+                pluginFlagSpecified = true;
+            }
+
+            if (TryParseToggle(meteoritesPlugin, out bool enableMeteorites))
+            {
+                nextSelection = nextSelection with { EnableMeteorites = enableMeteorites };
+                pluginFlagSpecified = true;
+            }
+
+            if (TryParseToggle(refuelerPlugin, out bool enableRefueler))
+            {
+                nextSelection = nextSelection with { EnableRefueler = enableRefueler };
+                pluginFlagSpecified = true;
+            }
+
+            if (pluginFlagSpecified)
+            {
+                _pluginSelection = nextSelection;
+                _withRulePlugins = nextSelection.AnyEnabled;
+            }
+
             _seed++;
             humanAfter = _humanControlled;
-            rulesAfter = _withRulePlugins;
+            rulesAfter = _withRulePlugins && _pluginSelection.AnyEnabled;
             seedAfter = _seed;
+            shipClassAfter = _playerShipClass;
+            aiAfter = _enemyAiType;
+            twoVsTwoAfter = _twoVsTwo;
+            fogAfter = _fogOfWar;
+            piercingAfter = _armorPiercing;
+            rotateFuelAfter = _rotateCostsFuel;
+            pluginsAfter = _pluginSelection;
             initialJson = await InitializeBattleUnderLockAsync(cancellationToken).ConfigureAwait(false);
         }
         finally
@@ -1750,7 +2154,26 @@ public sealed class WebCanvasBattleHost : IDisposable
         BroadcastSseJson(initialJson);
 
         string json = JsonSerializer.Serialize(
-            new { restarted = true, seed = seedAfter, human = humanAfter, rules = rulesAfter },
+            new
+            {
+                restarted = true,
+                seed = seedAfter,
+                human = humanAfter,
+                rules = rulesAfter,
+                shipClass = shipClassAfter,
+                ai = aiAfter,
+                twoVsTwo = twoVsTwoAfter,
+                fogOfWar = fogAfter,
+                armorPiercing = piercingAfter,
+                rotateCostsFuel = rotateFuelAfter,
+                plugins = new
+                {
+                    fuel = pluginsAfter.EnableFuel,
+                    ammo = pluginsAfter.EnableAmmo,
+                    meteorites = pluginsAfter.EnableMeteorites,
+                    refueler = pluginsAfter.EnableRefueler,
+                },
+            },
             WebJsonOptions);
         await WriteTextResponseAsync(context.Response, 200, "application/json; charset=utf-8", json)
             .ConfigureAwait(false);
@@ -1800,6 +2223,27 @@ public sealed class WebCanvasBattleHost : IDisposable
         // Strictly Thread-Confined read: only consumes the immutable Volatile.Read snapshot published by BattleWorker.
         RuleTelemetrySnapshot? ruleSnap = _setup?.RuleBundle?.CaptureLatestSnapshot();
         double dockingRadius = _setup?.RuleBundle?.RefuelerDockingRadius ?? 10.0;
+        bool applyFogFilter = _fogOfWar
+            && _humanControlled
+            && radar.Status == BattleSessionStatus.Running
+            && radar.Fleets.Count > 0;
+        HashSet<ShipId>? visibleEnemyShips = null;
+        HashSet<MissileId>? visibleMissiles = null;
+        if (applyFogFilter)
+        {
+            FleetVisibilitySnapshot vis = radar.Fleets[0].Visibility;
+            visibleEnemyShips = new HashSet<ShipId>(vis.VisibleEnemyShips.Count);
+            for (int i = 0; i < vis.VisibleEnemyShips.Count; i++)
+            {
+                _ = visibleEnemyShips.Add(vis.VisibleEnemyShips[i].Id);
+            }
+
+            visibleMissiles = new HashSet<MissileId>(vis.VisibleMissiles.Count);
+            for (int i = 0; i < vis.VisibleMissiles.Count; i++)
+            {
+                _ = visibleMissiles.Add(vis.VisibleMissiles[i].Id);
+            }
+        }
 
         Dictionary<ShipId, (ShipTelemetry Telemetry, int FleetIndex)> shipPositions = [];
         List<object> shipsPayload = [];
@@ -1811,6 +2255,11 @@ public sealed class WebCanvasBattleHost : IDisposable
             {
                 ShipTelemetry ship = fleet.Ships[s];
                 shipPositions[ship.Id] = (ship, f);
+
+                if (applyFogFilter && f > 0 && visibleEnemyShips is not null && !visibleEnemyShips.Contains(ship.Id))
+                {
+                    continue;
+                }
 
                 int fuel = 0;
                 int fuelCap = 0;
@@ -1856,10 +2305,16 @@ public sealed class WebCanvasBattleHost : IDisposable
             }
 
             int fleetIdx = radar.Fleets.Count > 0 && missile.OwnerFleetId == radar.Fleets[0].FleetId ? 0 : 1;
+            if (applyFogFilter && fleetIdx > 0 && visibleMissiles is not null && !visibleMissiles.Contains(missile.Id))
+            {
+                continue;
+            }
+
             missilesPayload.Add(new
             {
                 id = missile.Id.Value.ToString("N"),
                 fleetIndex = fleetIdx,
+                weaponType = missile.WeaponTypeId.Value,
                 x = missile.Position.X,
                 y = missile.Position.Y,
                 vx = missile.Velocity.X,
@@ -1894,6 +2349,11 @@ public sealed class WebCanvasBattleHost : IDisposable
             {
                 RefuelerTelemetry unit = ruleSnap.Refuelers.Refuelers[i];
                 int fleetIdx = radar.Fleets.Count > 0 && unit.FleetId == radar.Fleets[0].FleetId ? 0 : 1;
+                if (applyFogFilter && fleetIdx > 0 && !IsWithinFriendlySensors(unit.Position, radar.Fleets[0].Ships, 48.0))
+                {
+                    continue;
+                }
+
                 refuelersPayload.Add(new
                 {
                     id = unit.RefuelerId.Value.ToString("N"),
@@ -1993,7 +2453,22 @@ public sealed class WebCanvasBattleHost : IDisposable
             paused = !_realTimeRunning,
             waitingStart = _waitingFirstInput,
             humanMode = _humanControlled,
-            rulesEnabled = _withRulePlugins,
+            rulesEnabled = _withRulePlugins && _pluginSelection.AnyEnabled,
+            playerShipClass = _playerShipClass,
+            enemyAi = _enemyAiType,
+            twoVsTwo = _twoVsTwo,
+            fogOfWar = _fogOfWar,
+            visionRadius = _fogOfWar ? 48.0 : 0.0,
+            armorPiercing = _armorPiercing,
+            rotateCostsFuel = _rotateCostsFuel,
+            activeWeapon = _activeWeaponId.Value,
+            plugins = new
+            {
+                fuel = _pluginSelection.EnableFuel,
+                ammo = _pluginSelection.EnableAmmo,
+                meteorites = _pluginSelection.EnableMeteorites,
+                refueler = _pluginSelection.EnableRefueler,
+            },
             hasCompletedArenaEvent = _lastCompletedArenaEvent is not null,
             arenaMatchPublished = _arenaMatchPublished,
             cooldownRemaining,
@@ -2280,6 +2755,53 @@ public sealed class WebCanvasBattleHost : IDisposable
         return recentLogs;
     }
 
+    private static bool TryParseToggle(string? raw, out bool value)
+    {
+        if (string.Equals(raw, "on", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(raw, "1", StringComparison.Ordinal)
+            || string.Equals(raw, "true", StringComparison.OrdinalIgnoreCase))
+        {
+            value = true;
+            return true;
+        }
+
+        if (string.Equals(raw, "off", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(raw, "0", StringComparison.Ordinal)
+            || string.Equals(raw, "false", StringComparison.OrdinalIgnoreCase))
+        {
+            value = false;
+            return true;
+        }
+
+        value = false;
+        return false;
+    }
+
+    private static bool IsWithinFriendlySensors(
+        BattleCore.Primitives.Vector2D target,
+        IReadOnlyList<ShipTelemetry> friendlyShips,
+        double radius)
+    {
+        double radiusSq = radius * radius;
+        for (int i = 0; i < friendlyShips.Count; i++)
+        {
+            ShipTelemetry ship = friendlyShips[i];
+            if (ship.Status != ShipStatus.Alive)
+            {
+                continue;
+            }
+
+            double dx = target.X - ship.Position.X;
+            double dy = target.Y - ship.Position.Y;
+            if ((dx * dx) + (dy * dy) <= radiusSq)
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
     private static int ParseIntOrDefault(string? raw, int defaultValue, int minValue, int maxValue)
     {
         if (int.TryParse(raw, NumberStyles.Integer, CultureInfo.InvariantCulture, out int parsed))
@@ -2521,6 +3043,20 @@ public sealed class WebCanvasBattleHost : IDisposable
   button.fs-btn { background: linear-gradient(135deg, #0f766e, #115e59); border-color: #2dd4bf; }
   button.rules-on { background: linear-gradient(135deg, #065f46, #047857); border-color: #34d399; color: #ecfdf5; }
   button.rules-off { background: #141a26; border-color: #475569; color: #94a3b8; }
+  button.wpn-btn { padding: 4px 8px; font-size: 11px; }
+  button.wpn-btn.active { background: linear-gradient(135deg, #0369a1, #4f46e5); border-color: #7dd3fc; color: #f0f9ff; box-shadow: 0 0 10px rgba(56,189,248,0.35); }
+  .cfg-box {
+    background: rgba(5, 10, 22, 0.90); border: 1px solid #1b3052; border-radius: 9px;
+    padding: 7px 8px; font-size: 11px; display: flex; flex-direction: column; gap: 6px;
+  }
+  .cfg-row { display: grid; grid-template-columns: 1fr 1fr; gap: 5px; }
+  .cfg-select {
+    width: 100%; background: #071021; color: var(--text); border: 1px solid #2a436d;
+    border-radius: 6px; padding: 3px 6px; font-size: 11px;
+  }
+  .cfg-checks { display: flex; flex-wrap: wrap; gap: 6px 8px; font-size: 10.5px; color: #cbd5e1; }
+  .cfg-checks label { display: inline-flex; align-items: center; gap: 3px; cursor: pointer; }
+  .cfg-checks input { accent-color: #38bdf8; margin: 0; }
 
   .side-card {
     display: flex; flex-direction: column; min-height: 0; overflow-y: auto; padding: 10px 12px;
@@ -2661,6 +3197,9 @@ public sealed class WebCanvasBattleHost : IDisposable
           <button tabindex="-1" id="btn-left" onpointerdown="event.preventDefault(); setHoldButton('left', true)" onpointerup="setHoldButton('left', false)" onpointerleave="setHoldButton('left', false)" onpointercancel="setHoldButton('left', false)">↺ Лево (A/Ф)</button>
           <button tabindex="-1" id="btn-right" onpointerdown="event.preventDefault(); setHoldButton('right', true)" onpointerup="setHoldButton('right', false)" onpointerleave="setHoldButton('right', false)" onpointercancel="setHoldButton('right', false)">↻ Право (D/В)</button>
           <button tabindex="-1" class="fire" id="btn-fire" onpointerdown="event.preventDefault(); setHoldButton('fire', true)" onpointerup="setHoldButton('fire', false)" onpointerleave="setHoldButton('fire', false)" onpointercancel="setHoldButton('fire', false)">★ ОГОНЬ (Space/А)</button>
+          <button tabindex="-1" class="wpn-btn active" id="btn-wpn-plasma" onclick="selectWeapon('rapid-plasma', this)" title="Rapid Plasma: урон 24, скор. 4.0, КД 4">[1] Плазма</button>
+          <button tabindex="-1" class="wpn-btn" id="btn-wpn-laser" onclick="selectWeapon('rt-laser', this)" title="Pulse Laser: урон 14, скор. 5.8, КД 2">[2] Лазер</button>
+          <button tabindex="-1" class="wpn-btn" id="btn-wpn-torpedo" onclick="selectWeapon('rt-torpedo', this)" title="Heavy Torpedo: урон 48, скор. 2.8, КД 8">[3] Торпеда</button>
           <button tabindex="-1" class="accent" onclick="migrateThread(this)">⇄ Поток (M/Ь)</button>
           <button tabindex="-1" onclick="scaleWorkers('add', null, this)" title="Добавить воркер в пул">+W</button>
           <button tabindex="-1" onclick="scaleWorkers('remove', null, this)" title="Убрать воркер (с эвакуацией)">−W</button>
@@ -2680,6 +3219,40 @@ public sealed class WebCanvasBattleHost : IDisposable
           • <b>Плавный полёт:</b> зажимай вместе <kbd>W</kbd>/<kbd>Ц</kbd>/<kbd>↑</kbd> (тяга), <kbd>A</kbd>/<kbd>Ф</kbd> и <kbd>D</kbd>/<kbd>В</kbd> (плавный вираж 48 курсов) и <kbd>Space</kbd>/<kbd>А</kbd> (торпеды).<br/>
           • <b>Орбитальные танкеры:</b> бирюзовый заправляет твой истребитель, янтарно-алый – вражеский.<br/>
           • <kbd>V</kbd>/<kbd>М</kbd> – полный экран, <kbd>M</kbd>/<kbd>Ь</kbd> – перенос потока, <kbd>P</kbd>/<kbd>З</kbd> – пауза, <kbd>R</kbd>/<kbd>К</kbd> – рестарт.
+        </div>
+        <div class="section-title">Тактическая настройка (Контексты 3+4)</div>
+        <div class="cfg-box">
+          <div class="cfg-row">
+            <select id="cfg-ship-class" class="cfg-select" title="Класс твоего корабля (ShipClassCatalog)">
+              <option value="starfighter">Starfighter (Баланс)</option>
+              <option value="interceptor">Interceptor (Быстрый)</option>
+              <option value="cruiser">Cruiser (Бронированный)</option>
+            </select>
+            <select id="cfg-enemy-ai" class="cfg-select" title="Стратегия ИИ противника (Strategy/LSP)">
+              <option value="ace">ИИ: ArenaAce</option>
+              <option value="hunter">ИИ: Hunter</option>
+              <option value="kiter">ИИ: Kiter</option>
+              <option value="sniper">ИИ: Sniper</option>
+            </select>
+          </div>
+          <div class="cfg-row">
+            <select id="cfg-format" class="cfg-select" title="Формат боя">
+              <option value="1v1">Формат: 1×1 Дуэль</option>
+              <option value="2v2">Формат: 2×2 (с ведомым)</option>
+            </select>
+            <button tabindex="-1" class="primary sm" onclick="applyTacticalConfig(this)">▶ Применить бой</button>
+          </div>
+          <div class="cfg-checks">
+            <label title="Flow 3.12: серверный радар PeriodicSensorPolicy (радиус 48u)"><input type="checkbox" id="cfg-fog" /> Туман 3.12</label>
+            <label title="Flow 3.9: ShieldFirstDamageModel (35% бронебойность)"><input type="checkbox" id="cfg-piercing" /> Пробитие 3.9</label>
+            <label title="Flow 4.2: расход топлива на поворот"><input type="checkbox" id="cfg-rot-fuel" /> Поворот=Топл.</label>
+          </div>
+          <div class="cfg-checks" title="Flow 4.7: независимое подключение плагинов RuleBus">
+            <label><input type="checkbox" id="cfg-p-fuel" checked /> Fuel</label>
+            <label><input type="checkbox" id="cfg-p-ammo" checked /> Ammo</label>
+            <label><input type="checkbox" id="cfg-p-meteor" checked /> Meteorites</label>
+            <label><input type="checkbox" id="cfg-p-refuel" checked /> Refueler</label>
+          </div>
         </div>
         <div class="section-title">Пул воркеров (клик – перенос)</div>
         <div class="worker-chips" id="arena-workers-bar"></div>
@@ -2740,6 +3313,7 @@ public sealed class WebCanvasBattleHost : IDisposable
             <button tabindex="-1" class="primary" onclick="runTournamentAction('/api/tournament/mini', this)">▶ Мини-турнир (6 матчей)</button>
             <button tabindex="-1" class="gold" id="btn-tourn-publish-arena" onclick="runTournamentAction('/api/tournament/publish-arena', this)">🏆 Опубликовать бой Арены</button>
             <button tabindex="-1" class="accent" id="btn-tourn-dup" onclick="runTournamentAction('/api/tournament/duplicate', this)">🔁 Повторить дубль</button>
+            <button tabindex="-1" class="fs-btn" onclick="runTournamentAction('/api/tournament/anti-win-trading', this)" title="7 матчей одной пары: короткий матч <10 тиков + спад x0.5 -> x0.25 -> x0.125 -> x0.0">⚡ Тест HS-10</button>
             <button tabindex="-1" class="danger" id="btn-tourn-close" onclick="runTournamentAction('/api/tournament/close-season', this)">🔒 Закрыть сезон (5.4)</button>
             <button tabindex="-1" onclick="runTournamentAction('/api/tournament/reset', this)">↻ Новый сезон</button>
           </div>
@@ -2753,12 +3327,20 @@ public sealed class WebCanvasBattleHost : IDisposable
           <div class="section-title" style="margin-top:0">Top-100 Таблица лидеров (DeadlockFreeLeaderboardProxy · Volatile.Read)</div>
           <table class="data-table">
             <thead>
-              <tr><th>#</th><th>Позывной</th><th>Elo</th><th>Статус</th><th>Flow 5.3</th></tr>
+              <tr><th>#</th><th>Позывной</th><th>Elo</th><th>Статус</th><th>Действия</th></tr>
             </thead>
             <tbody id="tourn-table-body">
               <tr><td colspan="5" style="color:var(--muted)">Пока нет завершённых матчей. Запусти «Мини-турнир» или опубликуй бой Арены.</td></tr>
             </tbody>
           </table>
+          <div id="tourn-history-wrap" style="display:none;margin-top:12px">
+            <div class="section-title" style="color:#7dd3fc" id="tourn-history-title">История матчей (PlayerRatedMatchHistory)</div>
+            <div class="guide" id="tourn-history-summary"></div>
+            <table class="data-table">
+              <thead><tr><th>Матч</th><th>Соперник</th><th>Исход</th><th>Elo</th><th>HS-10</th><th>Тики</th></tr></thead>
+              <tbody id="tourn-history-body"></tbody>
+            </table>
+          </div>
           <div id="tourn-final-standings" style="display:none;margin-top:12px">
             <div class="section-title" style="color:#fbbf24">Неизменяемый Memento: SeasonFinalStandings (Flow 5.4)</div>
             <div class="guide" id="tourn-standings-body"></div>
@@ -3385,9 +3967,71 @@ function ensureSpriteCache() {
     sctx.beginPath(); sctx.ellipse(5.5, 0, 3.0, 1.25, 0, 0, Math.PI * 2); sctx.fill();
   });
 
+  const bakeInterceptorSprite = (isFriendly) => makeOffscreenSprite(64, 64, 2, (sctx) => {
+    const mainCol = isFriendly ? '#38bdf8' : '#fb7185';
+    const bodyGrad = sctx.createLinearGradient(-14, -10, 22, 10);
+    bodyGrad.addColorStop(0, isFriendly ? '#1e293b' : '#261420');
+    bodyGrad.addColorStop(0.55, isFriendly ? '#bae6fd' : '#f43f5e');
+    bodyGrad.addColorStop(1, isFriendly ? '#e0f2fe' : '#fda4af');
+    sctx.fillStyle = bodyGrad;
+    sctx.beginPath();
+    sctx.moveTo(26, 0);
+    sctx.lineTo(2, -5.5);
+    sctx.lineTo(-14, -17);
+    sctx.lineTo(-10, -4);
+    sctx.lineTo(-15, 0);
+    sctx.lineTo(-10, 4);
+    sctx.lineTo(-14, 17);
+    sctx.lineTo(2, 5.5);
+    sctx.closePath();
+    sctx.fill();
+    sctx.strokeStyle = mainCol;
+    sctx.lineWidth = 1.0;
+    sctx.stroke();
+    sctx.fillStyle = isFriendly ? '#0c4a6e' : '#78350f';
+    sctx.beginPath(); sctx.ellipse(9, 0, 5.2, 1.9, 0, 0, Math.PI * 2); sctx.fill();
+  });
+
+  const bakeCruiserSprite = (isFriendly) => makeOffscreenSprite(76, 76, 2, (sctx) => {
+    const trimCol = isFriendly ? '#38bdf8' : '#f43f5e';
+    const hullGrad = sctx.createLinearGradient(-20, -16, 24, 16);
+    hullGrad.addColorStop(0, isFriendly ? '#1e293b' : '#1f1218');
+    hullGrad.addColorStop(0.5, isFriendly ? '#64748b' : '#4c1d2e');
+    hullGrad.addColorStop(1, isFriendly ? '#cbd5e1' : '#9f1239');
+    sctx.fillStyle = hullGrad;
+    sctx.beginPath();
+    sctx.moveTo(25, -5.5);
+    sctx.lineTo(19, -11.5);
+    sctx.lineTo(-6, -18.5);
+    sctx.lineTo(-20, -14.5);
+    sctx.lineTo(-22, -6);
+    sctx.lineTo(-18, 0);
+    sctx.lineTo(-22, 6);
+    sctx.lineTo(-20, 14.5);
+    sctx.lineTo(-6, 18.5);
+    sctx.lineTo(19, 11.5);
+    sctx.lineTo(25, 5.5);
+    sctx.lineTo(16, 3.0);
+    sctx.lineTo(16, -3.0);
+    sctx.closePath();
+    sctx.fill();
+    sctx.strokeStyle = trimCol;
+    sctx.lineWidth = 1.1;
+    sctx.stroke();
+    sctx.fillStyle = isFriendly ? '#0284c7' : '#fbbf24';
+    sctx.fillRect(-4, -3.8, 12, 7.6);
+    sctx.strokeStyle = 'rgba(255,255,255,0.45)';
+    sctx.lineWidth = 0.8;
+    sctx.strokeRect(-4, -3.8, 12, 7.6);
+  });
+
   sprites = {
     vanguard,
     talon,
+    interceptorFriendly: bakeInterceptorSprite(true),
+    interceptorEnemy: bakeInterceptorSprite(false),
+    cruiserFriendly: bakeCruiserSprite(true),
+    cruiserEnemy: bakeCruiserSprite(false),
     tankerFriendly: bakeTankerChassis(true),
     tankerEnemy: bakeTankerChassis(false),
     torpedoFriendly: bakeTorpedoSprite(true),
@@ -3676,6 +4320,7 @@ function prepareTransitionVfx(prev, next) {
           endX: pm.x + pm.vx, endY: pm.y + pm.vy,
           vx: pm.vx, vy: pm.vy,
           fleetIndex: pm.fleetIndex,
+          weaponType: pm.weaponType || 'rapid-plasma',
           trail: trailPts,
           age: 0, duration: (next.tickMs || 50) / 1000,
         });
@@ -4017,31 +4662,69 @@ function drawAsteroid(now, dt, m, mx, my, mr, tailDx, tailDy) {
   ctx.restore();
 }
 
-function drawTorpedo(px, py, vx, vy, fleetIndex, trailPts) {
+function drawShipHull(now, moved, isFriendly, shipClass) {
+  const sp = ensureSpriteCache();
+  if (shipClass === 'rt-interceptor' || shipClass === 'interceptor') {
+    ctx.save();
+    ctx.globalCompositeOperation = 'lighter';
+    const pLen = moved ? (18 + Math.sin(now * 0.07) * 4.5) : 6;
+    const gSpr = isFriendly ? sp.glowCyan : sp.glowRose;
+    ctx.drawImage(gSpr, -24, -10, 20, 20);
+    ctx.fillStyle = isFriendly ? 'rgba(56,189,248,0.85)' : 'rgba(251,113,133,0.85)';
+    ctx.beginPath(); ctx.moveTo(-14, -3); ctx.lineTo(-14 - pLen, 0); ctx.lineTo(-14, 3); ctx.closePath(); ctx.fill();
+    ctx.restore();
+    ctx.drawImage(isFriendly ? sp.interceptorFriendly : sp.interceptorEnemy, -32, -32, 64, 64);
+    return;
+  }
+  if (shipClass === 'rt-cruiser' || shipClass === 'cruiser') {
+    ctx.save();
+    ctx.globalCompositeOperation = 'lighter';
+    const pLen = moved ? (14 + Math.sin(now * 0.045) * 3.0) : 5;
+    const gSpr = isFriendly ? sp.glowCyan : sp.glowRose;
+    for (const ey of [-9, 0, 9]) {
+      ctx.drawImage(gSpr, -28, ey - 7, 14, 14);
+      ctx.fillStyle = isFriendly ? 'rgba(56,189,248,0.72)' : 'rgba(251,113,133,0.72)';
+      ctx.beginPath(); ctx.moveTo(-20, ey - 2.2); ctx.lineTo(-20 - pLen, ey); ctx.lineTo(-20, ey + 2.2); ctx.closePath(); ctx.fill();
+    }
+    ctx.restore();
+    ctx.drawImage(isFriendly ? sp.cruiserFriendly : sp.cruiserEnemy, -38, -38, 76, 76);
+    return;
+  }
+  if (isFriendly) {
+    drawVanguardFighter(now, moved);
+  } else {
+    drawCrimsonTalon(now, moved);
+  }
+}
+
+function drawTorpedo(px, py, vx, vy, fleetIndex, trailPts, weaponType) {
   const sp = ensureSpriteCache();
   const isFriendly = fleetIndex === 0;
   const ang = Math.atan2(-vy, vx);
+  const isLaser = weaponType === 'rt-laser' || weaponType === 'pulse-laser';
+  const isHeavyTorp = weaponType === 'rt-torpedo' || weaponType === 'plasma-torpedo';
 
-  // 1. Decaying multi-segment plasma wake trail (additive, zero string allocs)
   if (trailPts && trailPts.length >= 2) {
     ctx.save();
     ctx.globalCompositeOperation = 'lighter';
     ctx.lineCap = 'round';
-    const outerCol = isFriendly ? '#38bdf8' : '#fb7185';
+    const outerCol = isLaser
+      ? (isFriendly ? '#2dd4bf' : '#fbbf24')
+      : (isHeavyTorp ? (isFriendly ? '#a78bfa' : '#f97316') : (isFriendly ? '#38bdf8' : '#fb7185'));
     const coreCol = isFriendly ? '#e0f2fe' : '#fef3c7';
     for (let i = 1; i < trailPts.length; i++) {
       const f = i / (trailPts.length - 1);
       ctx.strokeStyle = outerCol;
-      ctx.globalAlpha = f * f * 0.45;
-      ctx.lineWidth = 1.5 + f * 5.2;
+      ctx.globalAlpha = f * f * (isLaser ? 0.62 : 0.45);
+      ctx.lineWidth = (isLaser ? 1.2 : (isHeavyTorp ? 2.4 : 1.5)) + f * (isHeavyTorp ? 6.8 : 4.8);
       ctx.beginPath();
       ctx.moveTo(trailPts[i - 1].x, trailPts[i - 1].y);
       ctx.lineTo(trailPts[i].x, trailPts[i].y);
       ctx.stroke();
 
       ctx.strokeStyle = coreCol;
-      ctx.globalAlpha = f * f * 0.75;
-      ctx.lineWidth = 0.8 + f * 1.6;
+      ctx.globalAlpha = f * f * 0.78;
+      ctx.lineWidth = 0.8 + f * (isHeavyTorp ? 2.2 : 1.5);
       ctx.beginPath();
       ctx.moveTo(trailPts[i - 1].x, trailPts[i - 1].y);
       ctx.lineTo(trailPts[i].x, trailPts[i].y);
@@ -4050,11 +4733,22 @@ function drawTorpedo(px, py, vx, vy, fleetIndex, trailPts) {
     ctx.restore();
   }
 
-  // 2. Pre-rendered 2x torpedo dart + warhead bloom sprite (1 GPU blit)
   ctx.save();
   ctx.translate(px, py);
   ctx.rotate(ang);
-  ctx.drawImage(isFriendly ? sp.torpedoFriendly : sp.torpedoEnemy, -18, -18, 36, 36);
+  if (isLaser) {
+    ctx.globalCompositeOperation = 'lighter';
+    ctx.fillStyle = isFriendly ? '#2dd4bf' : '#fbbf24';
+    ctx.fillRect(-14, -2.1, 28, 4.2);
+    ctx.fillStyle = '#ffffff';
+    ctx.fillRect(-10, -0.9, 22, 1.8);
+  } else if (isHeavyTorp) {
+    ctx.drawImage(isFriendly ? sp.torpedoFriendly : sp.torpedoEnemy, -23, -23, 46, 46);
+    ctx.globalCompositeOperation = 'lighter';
+    ctx.drawImage(isFriendly ? sp.glowTeal : sp.glowAmber, -10, -10, 20, 20);
+  } else {
+    ctx.drawImage(isFriendly ? sp.torpedoFriendly : sp.torpedoEnemy, -18, -18, 36, 36);
+  }
   ctx.restore();
 }
 
@@ -4438,7 +5132,7 @@ function drawArena(now, dt, t) {
       pts.push({ x: px, y: py });
       if (pts.length > 10) pts.shift();
     }
-    drawTorpedo(px, py, ms.vx, ms.vy, ms.fleetIndex, pts);
+    drawTorpedo(px, py, ms.vx, ms.vy, ms.fleetIndex, pts, ms.weaponType);
   }
   for (const id of missileTrails.keys()) { if (!activeMsIds.has(id)) missileTrails.delete(id); }
 
@@ -4449,7 +5143,7 @@ function drawArena(now, dt, t) {
     const [px, py] = toScreen(b, lerp(dm.startX, dm.endX, u), lerp(dm.startY, dm.endY, u));
     dm.trail.push({ x: px, y: py });
     if (dm.trail.length > 10) dm.trail.shift();
-    drawTorpedo(px, py, dm.vx, dm.vy, dm.fleetIndex, dm.trail);
+    drawTorpedo(px, py, dm.vx, dm.vy, dm.fleetIndex, dm.trail, dm.weaponType);
     if (dm.age >= dm.duration) dyingMissiles.splice(i, 1);
   }
 
@@ -4524,6 +5218,22 @@ function drawArena(now, dt, t) {
       ctx.setLineDash([]);
     }
 
+    // Fog of War (Flow 3.12): radar sensor perimeter around friendly fleet
+    if (state.fogOfWar && state.visionRadius > 0 && isFriendly) {
+      const vrPx = state.visionRadius * scaleX;
+      ctx.save();
+      ctx.strokeStyle = 'rgba(45, 212, 191, 0.30)';
+      ctx.lineWidth = 1.4;
+      ctx.setLineDash([8, 6]);
+      ctx.beginPath(); ctx.arc(sx, sy, vrPx, 0, Math.PI * 2); ctx.stroke();
+      ctx.setLineDash([]);
+      const sweepAng = (now * 0.0018) % (Math.PI * 2);
+      ctx.strokeStyle = 'rgba(45, 212, 191, 0.18)';
+      ctx.lineWidth = 2.0;
+      ctx.beginPath(); ctx.moveTo(sx, sy); ctx.lineTo(sx + Math.cos(sweepAng) * vrPx, sy + Math.sin(sweepAng) * vrPx); ctx.stroke();
+      ctx.restore();
+    }
+
     ctx.save();
     ctx.translate(sx, sy);
     ctx.rotate(-iAng);
@@ -4549,11 +5259,7 @@ function drawArena(now, dt, t) {
       ctx.stroke();
     }
 
-    if (isFriendly) {
-      drawVanguardFighter(now, moved);
-    } else {
-      drawCrimsonTalon(now, moved);
-    }
+    drawShipHull(now, moved, isFriendly, sh.shipClass);
     ctx.restore();
 
     // Compact tactical callsign & micro hull/shield bar
@@ -4852,6 +5558,12 @@ function updateHud(state) {
       dom.btnPublishArena.disabled = !state.hasCompletedArenaEvent;
       dom.btnPublishArena.textContent = state.arenaMatchPublished ? '✓ В Турнире (Дубль?)' : '🏆 В Турнир';
     }
+    const wpn = state.activeWeapon || 'rapid-plasma';
+    const wMap = { 'rapid-plasma': 'btn-wpn-plasma', 'rt-laser': 'btn-wpn-laser', 'rt-torpedo': 'btn-wpn-torpedo' };
+    for (const [k, btnId] of Object.entries(wMap)) {
+      const wb = document.getElementById(btnId);
+      if (wb) wb.classList.toggle('active', k === wpn);
+    }
     renderWorkerChips(state);
   }
 
@@ -4992,6 +5704,26 @@ async function flushPilotIntent() {
 function setHoldButton(name, down) {
   heldButtons[name] = down;
   void syncPilotIntent(false);
+}
+
+function selectWeapon(weaponId, btn) {
+  if (btn) btn.blur();
+  fetch('/api/weapon?id=' + encodeURIComponent(weaponId), { method: 'POST' }).catch(() => {});
+}
+
+function applyTacticalConfig(btn) {
+  if (btn) btn.blur();
+  const shipClass = document.getElementById('cfg-ship-class')?.value || 'starfighter';
+  const ai = document.getElementById('cfg-enemy-ai')?.value || 'ace';
+  const format = document.getElementById('cfg-format')?.value || '1v1';
+  const fog = document.getElementById('cfg-fog')?.checked ? 'on' : 'off';
+  const damage = document.getElementById('cfg-piercing')?.checked ? 'piercing' : 'standard';
+  const rotateFuel = document.getElementById('cfg-rot-fuel')?.checked ? 'on' : 'off';
+  const fuel = document.getElementById('cfg-p-fuel')?.checked ? 'on' : 'off';
+  const ammo = document.getElementById('cfg-p-ammo')?.checked ? 'on' : 'off';
+  const meteorites = document.getElementById('cfg-p-meteor')?.checked ? 'on' : 'off';
+  const refueler = document.getElementById('cfg-p-refuel')?.checked ? 'on' : 'off';
+  void restartBattle({ shipClass, ai, format, fog, damage, rotateFuel, fuel, ammo, meteorites, refueler }, btn);
 }
 
 function migrateThread(btn, targetWorkerId) {
@@ -5267,9 +5999,10 @@ function renderTournamentState(st, bannerMessage) {
             : (r.inActiveBattle
               ? '<span class="status-pill open">⚔️ В БОЮ</span>'
               : '<span class="status-pill open">ACTIVE</span>'));
+        const histBtn = `<button tabindex="-1" class="sm" onclick="loadPlayerHistory('${escapeHtml(r.playerId)}', this)">📜 История</button>`;
         const actionBtn = (!r.isDeactivated && !isPending && isOpen)
-          ? `<button tabindex="-1" class="sm" onclick="deactivatePlayer('${escapeHtml(r.playerId)}', this)">❄️ Заморозить (5.3)</button>`
-          : '<span style="color:var(--muted);font-size:11px">–</span>';
+          ? `${histBtn} <button tabindex="-1" class="sm" onclick="deactivatePlayer('${escapeHtml(r.playerId)}', this)">❄️ 5.3</button>`
+          : histBtn;
         return `<tr><td><b>#${r.rank}</b></td><td>${escapeHtml(r.callsign)}</td><td><b style="color:#38bdf8">${r.rating}</b></td><td>${badge}</td><td>${actionBtn}</td></tr>`;
       }).join('');
     }
@@ -5328,6 +6061,34 @@ async function deactivatePlayer(playerId, btn) {
   await runTournamentAction('/api/tournament/deactivate?playerId=' + encodeURIComponent(playerId), btn);
 }
 
+async function loadPlayerHistory(playerId, btn) {
+  if (btn) btn.blur();
+  try {
+    const res = await fetch('/api/tournament/history?playerId=' + encodeURIComponent(playerId));
+    const data = await res.json();
+    const wrap = document.getElementById('tourn-history-wrap');
+    const title = document.getElementById('tourn-history-title');
+    const summary = document.getElementById('tourn-history-summary');
+    const tbody = document.getElementById('tourn-history-body');
+    if (!wrap || !data.ok) return;
+    wrap.style.display = 'block';
+    if (title) title.textContent = `История матчей: ${data.callsign} (PlayerRatedMatchHistory)`;
+    if (summary) {
+      summary.innerHTML = `<b>Elo:</b> ${data.currentRating} · <b>Статус:</b> ${escapeHtml(data.status)} · <b>Матчей:</b> ${data.totalMatches} (W:${data.wins} / L:${data.losses} / D:${data.draws})`;
+    }
+    if (tbody) {
+      const entries = data.entries || [];
+      tbody.innerHTML = entries.length === 0
+        ? '<tr><td colspan="6" style="color:var(--muted)">Нет рейтинговых матчей.</td></tr>'
+        : entries.slice().reverse().map(e => {
+            const sign = e.appliedDelta >= 0 ? '+' : '';
+            const dampCol = e.multiplier < 1 ? '#fbbf24' : '#34d399';
+            return `<tr><td><code>${escapeHtml(e.sessionId)}</code></td><td>${escapeHtml(e.opponent)}</td><td>${escapeHtml(e.outcome)}</td><td>${e.ratingBefore} -> <b>${e.ratingAfter}</b> (${sign}${e.appliedDelta})</td><td style="color:${dampCol}">×${e.multiplier}</td><td>${e.ticks}</td></tr>`;
+          }).join('');
+    }
+  } catch (e) {}
+}
+
 async function publishArenaFromToolbar(btn) {
   if (btn) btn.blur();
   switchTab('tournament');
@@ -5335,7 +6096,7 @@ async function publishArenaFromToolbar(btn) {
 }
 
 function normalizeControlCode(e) {
-  const known = ['KeyW','ArrowUp','KeyA','ArrowLeft','KeyD','ArrowRight','Space','KeyF','KeyM','KeyP','KeyN','KeyR','KeyV','Escape'];
+  const known = ['KeyW','ArrowUp','KeyA','ArrowLeft','KeyD','ArrowRight','Space','KeyF','KeyM','KeyP','KeyN','KeyR','KeyV','Escape','Digit1','Digit2','Digit3'];
   if (known.includes(e.code)) return e.code;
   const low = (e.key || '').toLowerCase();
   return ruCharToCode[low] || '';
@@ -5364,6 +6125,9 @@ window.addEventListener('keydown', (e) => {
   else if (code === 'KeyN') controlOp('step');
   else if (code === 'KeyR') void restartBattle({});
   else if (code === 'KeyV') toggleFullscreen();
+  else if (code === 'Digit1') selectWeapon('rapid-plasma');
+  else if (code === 'Digit2') selectWeapon('rt-laser');
+  else if (code === 'Digit3') selectWeapon('rt-torpedo');
   else if (code === 'Escape' && isFullscreen) toggleFullscreen();
 });
 

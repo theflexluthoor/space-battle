@@ -96,6 +96,20 @@ public sealed class ShipAmmoBay
         return DomainResult.Success();
     }
 
+    public DomainResult<int> Refill(int amount)
+    {
+        if (amount <= 0)
+        {
+            return DomainResult.Failure<int>(
+                "AmmoBay.InvalidRefillAmount",
+                "Ammo refill amount must be strictly positive.");
+        }
+
+        int added = Math.Min(amount, Capacity - Count);
+        Count += added;
+        return DomainResult.Success(added);
+    }
+
     public void ClearDomainEvents()
     {
         _domainEvents.Clear();

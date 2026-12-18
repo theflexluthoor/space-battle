@@ -543,12 +543,12 @@ public sealed class RefuelerAutopilotTests
         Assert.Equal(RefuelerStateKind.Docking, refueler.StateKind);
         Assert.Single(t2.TickEvents.OfType<RefuelerMovedEvent>());
 
-        // Tick 3: Ship A still at x=25; refueler docks (dist = 5 <= 6) -> Transferring.
+        // Tick 3: Ship A still at x=25; refueler station-keeps (20 -> 25, dist = 0 <= 6) and docks -> Transferring.
         TickExecutionReport t3 = session.StepTick().Value;
         Assert.Equal(RefuelerStateKind.Transferring, refueler.StateKind);
         RefuelerDockedEvent docked = Assert.Single(t3.TickEvents.OfType<RefuelerDockedEvent>());
         Assert.Equal(shipAId, docked.TargetShipId);
-        Assert.Equal(5.0, docked.DistanceToTarget, 10);
+        Assert.Equal(0.0, docked.DistanceToTarget, 10);
 
         // Tick 4: Refueler transfers 6 fuel to Ship A (0 -> 6, refueler 30 -> 24) -> Cooldown (2 ticks).
         TickExecutionReport t4 = session.StepTick().Value;
@@ -960,6 +960,89 @@ public sealed class RefuelerAutopilotTests
         {
             return HideAll ? [] : inner.GetAll();
         }
+    }
+
+    [Fact]
+    public void RefuelerAutopilot_ShouldStationKeepReserveTargetsAcrossTankersAndResupplyAmmo()
+    {
+        FixedTimeProvider clock = new(BaseTimestamp);
+        FleetId fleetId = FleetId.New();
+        ShipId shipAId = ShipId.Parse("11111111-0000-0000-0000-000000000001");
+        ShipId shipBId = ShipId.Parse("11111111-0000-0000-0000-000000000002");
+
+        ShipFuelRegistry fuelRegistry = new();
+        ShipFuelTank tankA = ShipFuelTank.Create(shipAId, capacity: 40, initialBalance: 5, clock).Value;
+        ShipFuelTank tankB = ShipFuelTank.Create(shipBId, capacity: 40, initialBalance: 6, clock).Value;
+        Assert.True(fuelRegistry.Register(tankA).IsSuccess);
+        Assert.True(fuelRegistry.Register(tankB).IsSuccess);
+
+        ShipAmmoRegistry ammoRegistry = new();
+        ShipAmmoBay bayA = ShipAmmoBay.Create(shipAId, capacity: 10, initialCount: 2, clock).Value;
+        Assert.True(ammoRegistry.Register(bayA).IsSuccess);
+        // Deliberately leave shipB without an ammo bay to verify safe TryResupplyTargetAmmo miss path.
+
+        LowestFuelTargetSelector selector = new();
+        Assert.Throws<ArgumentOutOfRangeException>(() => new RefuelerAutopilot(fuelRegistry, selector, ammoRegistry, ammoResupplyPerTransfer: -1));
+
+        // DockingRadius = 10, Speed = 2.5 -> distance = 8.0 is > 0.5 * 10 (5.0) and <= 10.0 so station-keeping runs!
+        RefuelerConfig cfg = RefuelerConfig.Create(
+            fuelCapacity: 100,
+            dockingRadius: 10.0,
+            speed: 2.5,
+            transferPortion: 20,
+            lowFuelThresholdRatio: 0.5,
+            maxApproachTicks: 5,
+            cooldownTicks: 2).Value;
+
+        RefuelerUnit tanker1 = RefuelerUnit.CreateFull(
+            RefuelerId.Parse("aaaaaaaa-0000-0000-0000-000000000001"),
+            fleetId,
+            Vector2D.Create(12.0, 50.0).Value,
+            cfg,
+            clock).Value;
+        RefuelerUnit tanker2 = RefuelerUnit.CreateFull(
+            RefuelerId.Parse("aaaaaaaa-0000-0000-0000-000000000002"),
+            fleetId,
+            Vector2D.Create(62.0, 50.0).Value,
+            cfg,
+            clock).Value;
+
+        RefuelerAutopilot autopilot = new(fuelRegistry, selector, ammoRegistry, ammoResupplyPerTransfer: 4);
+        Assert.Same(ammoRegistry, autopilot.AmmoRegistry);
+        Assert.Equal(4, autopilot.AmmoResupplyPerTransfer);
+        Assert.True(autopilot.RegisterUnit(tanker1).IsSuccess);
+        Assert.True(autopilot.RegisterUnit(tanker2).IsSuccess);
+
+        FleetAggregate fleet = CreateMultiShipFleet(
+            fleetId,
+            PlayerId.New(),
+            [
+                (shipAId, Vector2D.Create(20.0, 50.0).Value),
+                (shipBId, Vector2D.Create(70.0, 50.0).Value),
+            ],
+            clock);
+
+        // Tick 1: tanker1 claims shipA (reserved!), tanker2 skips shipA and claims shipB! Both enter Docking (dist = 8 <= 10).
+        autopilot.Advance(new StubTickPhaseContext(TickPhase.EnvironmentMovement, 1, Arena, [fleet]));
+        Assert.Equal(shipAId, tanker1.CurrentTargetShipId);
+        Assert.Equal(shipBId, tanker2.CurrentTargetShipId);
+        Assert.Equal(RefuelerStateKind.Docking, tanker1.StateKind);
+        Assert.Equal(RefuelerStateKind.Docking, tanker2.StateKind);
+
+        // Tick 2: Docking station-keeps closer (x: 12 -> 14.5, dist becomes 5.5 > 5.0) and transitions to Transferring.
+        autopilot.Advance(new StubTickPhaseContext(TickPhase.EnvironmentMovement, 2, Arena, [fleet]));
+        Assert.Equal(RefuelerStateKind.Transferring, tanker1.StateKind);
+        Assert.Equal(RefuelerStateKind.Transferring, tanker2.StateKind);
+        Assert.True(tanker1.Position.X > 12.0);
+
+        // Tick 3: Transferring station-keeps again (dist 5.5 > 5.0 -> moves to 17.0), transfers fuel, and refills shipA's ammo!
+        autopilot.Advance(new StubTickPhaseContext(TickPhase.EnvironmentMovement, 3, Arena, [fleet]));
+        Assert.Equal(RefuelerStateKind.Cooldown, tanker1.StateKind);
+        Assert.Equal(RefuelerStateKind.Cooldown, tanker2.StateKind);
+        Assert.True(tanker1.Position.X > 14.5);
+        Assert.Equal(25, tankA.Balance);
+        Assert.Equal(26, tankB.Balance);
+        Assert.Equal(6, bayA.Count);
     }
 
     private sealed class StubTickPhaseContext : ITickPhaseContext

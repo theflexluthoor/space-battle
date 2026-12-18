@@ -456,9 +456,9 @@ public sealed class IdleBotCommandSource : IBotCommandSource
 /// </summary>
 public sealed class RealTimePilotCommandSource : IBotCommandSource
 {
-    private readonly WeaponTypeId _weaponTypeId;
-    private readonly int _weaponCooldownTicks;
     private readonly Lock _sequenceLock = new();
+    private WeaponTypeId _weaponTypeId;
+    private int _weaponCooldownTicks;
     private string _lastClientId = string.Empty;
     private long _lastSequence;
     private int _packedIntent;
@@ -480,7 +480,41 @@ public sealed class RealTimePilotCommandSource : IBotCommandSource
 
     public int NextWeaponReadyTick => Volatile.Read(ref _nextWeaponReadyTick);
 
-    public int WeaponCooldownInterval => _weaponCooldownTicks + 1;
+    public int WeaponCooldownInterval
+    {
+        get
+        {
+            lock (_sequenceLock)
+            {
+                return _weaponCooldownTicks + 1;
+            }
+        }
+    }
+
+    public WeaponTypeId ActiveWeaponTypeId
+    {
+        get
+        {
+            lock (_sequenceLock)
+            {
+                return _weaponTypeId;
+            }
+        }
+    }
+
+    public void SetActiveWeapon(WeaponTypeId weaponTypeId, int weaponCooldownTicks)
+    {
+        if (weaponTypeId.IsEmpty)
+        {
+            throw new ArgumentException("WeaponTypeId cannot be empty.", nameof(weaponTypeId));
+        }
+
+        lock (_sequenceLock)
+        {
+            _weaponTypeId = weaponTypeId;
+            _weaponCooldownTicks = Math.Max(0, weaponCooldownTicks);
+        }
+    }
 
     /// <summary>
     /// Orders concurrent HTTP input updates per client without blocking on the battle session lock,
@@ -581,9 +615,18 @@ public sealed class RealTimePilotCommandSource : IBotCommandSource
     public IReadOnlyList<IBattleCommand> ConsumeIntentCommandsForTick(
         IReadOnlyList<ShipTelemetry> friendlyShips,
         int tickNumber,
-        bool includeIdleHold = false)
+        bool includeIdleHold = false,
+        bool flagshipOnly = false)
     {
         ArgumentNullException.ThrowIfNull(friendlyShips);
+
+        WeaponTypeId activeWeapon;
+        int weaponCooldown;
+        lock (_sequenceLock)
+        {
+            activeWeapon = _weaponTypeId;
+            weaponCooldown = _weaponCooldownTicks;
+        }
 
         int bits = Volatile.Read(ref _packedIntent);
         // Drain one-shot latches unconditionally before combining with held bits so releasing a held key never fires a phantom tick.
@@ -614,8 +657,9 @@ public sealed class RealTimePilotCommandSource : IBotCommandSource
         bool canFireNow = fireRequested && tickNumber >= readyTick;
         bool firedAny = false;
 
-        List<IBattleCommand> commands = new(friendlyShips.Count);
-        for (int index = 0; index < friendlyShips.Count; index++)
+        int limit = flagshipOnly ? Math.Min(1, friendlyShips.Count) : friendlyShips.Count;
+        List<IBattleCommand> commands = new(limit);
+        for (int index = 0; index < limit; index++)
         {
             ShipTelemetry ship = friendlyShips[index];
             if (ship.Status != ShipStatus.Alive)
@@ -642,7 +686,7 @@ public sealed class RealTimePilotCommandSource : IBotCommandSource
             // Issue fire independently after movement macro so wall/fuel move rejections never cancel firing.
             if (canFireNow)
             {
-                commands.Add(LaunchMissileCommand.Create(ship.Id, _weaponTypeId).Value);
+                commands.Add(LaunchMissileCommand.Create(ship.Id, activeWeapon).Value);
                 firedAny = true;
             }
             else if (includeIdleHold && moveActions.Count == 0)
@@ -653,7 +697,7 @@ public sealed class RealTimePilotCommandSource : IBotCommandSource
 
         if (firedAny)
         {
-            Volatile.Write(ref _nextWeaponReadyTick, tickNumber + _weaponCooldownTicks + 1);
+            Volatile.Write(ref _nextWeaponReadyTick, tickNumber + weaponCooldown + 1);
         }
 
         return Array.AsReadOnly(commands.ToArray());

@@ -17,12 +17,14 @@ public sealed class ThresholdMeteoriteImpactPolicy : IMeteoriteImpactPolicy
         double fatalImpactForceThreshold,
         double nonFatalDamageMultiplier,
         bool destroyMeteoriteOnShipImpact,
-        bool destroyMeteoriteOnMissileImpact)
+        bool destroyMeteoriteOnMissileImpact,
+        double fatalDamageMultiplier)
     {
         FatalImpactForceThreshold = fatalImpactForceThreshold;
         NonFatalDamageMultiplier = nonFatalDamageMultiplier;
         DestroyMeteoriteOnShipImpact = destroyMeteoriteOnShipImpact;
         DestroyMeteoriteOnMissileImpact = destroyMeteoriteOnMissileImpact;
+        FatalDamageMultiplier = fatalDamageMultiplier;
     }
 
     public double FatalImpactForceThreshold { get; }
@@ -33,20 +35,24 @@ public sealed class ThresholdMeteoriteImpactPolicy : IMeteoriteImpactPolicy
 
     public bool DestroyMeteoriteOnMissileImpact { get; }
 
+    public double FatalDamageMultiplier { get; }
+
     public static ThresholdMeteoriteImpactPolicy CreateDefault()
     {
         return new ThresholdMeteoriteImpactPolicy(
             DefaultFatalImpactForceThreshold,
             DefaultNonFatalDamageMultiplier,
             destroyMeteoriteOnShipImpact: true,
-            destroyMeteoriteOnMissileImpact: false);
+            destroyMeteoriteOnMissileImpact: false,
+            fatalDamageMultiplier: 1.0);
     }
 
     public static DomainResult<ThresholdMeteoriteImpactPolicy> Create(
         double fatalImpactForceThreshold,
         double nonFatalDamageMultiplier,
         bool destroyMeteoriteOnShipImpact = true,
-        bool destroyMeteoriteOnMissileImpact = false)
+        bool destroyMeteoriteOnMissileImpact = false,
+        double fatalDamageMultiplier = 1.0)
     {
         if (!double.IsFinite(fatalImpactForceThreshold) || fatalImpactForceThreshold <= 0.0)
         {
@@ -62,11 +68,19 @@ public sealed class ThresholdMeteoriteImpactPolicy : IMeteoriteImpactPolicy
                 "Non-fatal damage multiplier must be a strictly positive finite number.");
         }
 
+        if (!double.IsFinite(fatalDamageMultiplier) || fatalDamageMultiplier < 1.0)
+        {
+            return DomainResult.Failure<ThresholdMeteoriteImpactPolicy>(
+                "MeteoriteImpactPolicy.InvalidFatalDamageMultiplier",
+                "Fatal damage multiplier must be a finite number greater than or equal to 1.0.");
+        }
+
         return DomainResult.Success(new ThresholdMeteoriteImpactPolicy(
             fatalImpactForceThreshold,
             nonFatalDamageMultiplier,
             destroyMeteoriteOnShipImpact,
-            destroyMeteoriteOnMissileImpact));
+            destroyMeteoriteOnMissileImpact,
+            fatalDamageMultiplier));
     }
 
     public MeteoriteShipImpactOutcome EvaluateShipImpact(MeteoriteEntity meteorite, SpaceShip ship)
@@ -78,8 +92,8 @@ public sealed class ThresholdMeteoriteImpactPolicy : IMeteoriteImpactPolicy
         int rawDamage;
         if (isFatal)
         {
-            long totalHitPoints = (long)ship.Shield.Current + ship.Hull.Current;
-            rawDamage = (int)Math.Clamp(totalHitPoints, 1L, int.MaxValue);
+            double lethalDamage = ((double)ship.Shield.Current + ship.Hull.Current) * FatalDamageMultiplier;
+            rawDamage = (int)Math.Clamp(Math.Ceiling(lethalDamage), 1.0, int.MaxValue);
         }
         else
         {

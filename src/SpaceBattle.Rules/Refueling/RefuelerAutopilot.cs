@@ -19,18 +19,34 @@ public sealed class RefuelerAutopilot
 
     public RefuelerAutopilot(
         IShipFuelRegistry fuelRegistry,
-        IRefuelingTargetSelector targetSelector)
+        IRefuelingTargetSelector targetSelector,
+        IShipAmmoRegistry? ammoRegistry = null,
+        int ammoResupplyPerTransfer = 0)
     {
         ArgumentNullException.ThrowIfNull(fuelRegistry);
         ArgumentNullException.ThrowIfNull(targetSelector);
 
+        if (ammoResupplyPerTransfer < 0)
+        {
+            throw new ArgumentOutOfRangeException(
+                nameof(ammoResupplyPerTransfer),
+                ammoResupplyPerTransfer,
+                "AmmoResupplyPerTransfer cannot be negative.");
+        }
+
         FuelRegistry = fuelRegistry;
         TargetSelector = targetSelector;
+        AmmoRegistry = ammoRegistry;
+        AmmoResupplyPerTransfer = ammoResupplyPerTransfer;
     }
 
     public IShipFuelRegistry FuelRegistry { get; }
 
     public IRefuelingTargetSelector TargetSelector { get; }
+
+    public IShipAmmoRegistry? AmmoRegistry { get; }
+
+    public int AmmoResupplyPerTransfer { get; }
 
     public IReadOnlyList<RefuelerUnit> Units => Array.AsReadOnly(_units.ToArray());
 
@@ -71,13 +87,35 @@ public sealed class RefuelerAutopilot
             fleetsById[fleet.Id] = fleet;
         }
 
+        HashSet<ShipId> reservedTargets = [];
+        for (int i = 0; i < _units.Count; i++)
+        {
+            if (_units[i].CurrentTargetShipId is { } activeTarget)
+            {
+                _ = reservedTargets.Add(activeTarget);
+            }
+        }
+
         for (int i = 0; i < _units.Count; i++)
         {
             RefuelerUnit unit = _units[i];
             _ = fleetsById.TryGetValue(unit.FleetId, out FleetAggregate? alliedFleet);
 
-            RefuelerStepContext stepContext = new(context, unit, alliedFleet, FuelRegistry, TargetSelector);
+            RefuelerStepContext stepContext = new(
+                context,
+                unit,
+                alliedFleet,
+                FuelRegistry,
+                TargetSelector,
+                reservedTargets,
+                AmmoRegistry,
+                AmmoResupplyPerTransfer);
             unit.ExecuteStep(stepContext);
+
+            if (unit.CurrentTargetShipId is { } updatedTarget)
+            {
+                _ = reservedTargets.Add(updatedTarget);
+            }
         }
     }
 

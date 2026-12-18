@@ -1304,6 +1304,90 @@ public sealed class BattleSessionTests
         }
     }
 
+    [Fact]
+    public void BattleSession_ShouldEnforceSingleMoveSingleRotatePerTickAndBlockShipCollisions()
+    {
+        FixedTimeProvider clock = new(BaseTimestamp);
+        WeaponCatalog weapons = CreateWeaponCatalog(clock);
+        ShipClass hullClass = CreateShipClass(maxHull: 20, maxShield: 0, speed: 5.0, hitboxRadius: 3.0);
+
+        FleetId fleetAId = FleetId.Parse("11111111-0000-0000-0000-000000000001");
+        FleetId fleetBId = FleetId.Parse("22222222-0000-0000-0000-000000000002");
+        PlayerId playerA = PlayerId.Parse("33333333-0000-0000-0000-000000000001");
+        PlayerId playerB = PlayerId.Parse("44444444-0000-0000-0000-000000000002");
+        ShipId shipA = ShipId.New();
+        ShipId shipB = ShipId.New();
+
+        // Distance between A (20, 50) and B (30, 50) is 10. Hitbox sum is 6.
+        // Moving once puts A at (25, 50) -> distance 5 < 6 -> blocked by ShipCollisionBlocked!
+        // First test duplicate move & duplicate rotate in a single tick with B far away at (80, 50).
+        FleetComposition compA = BuildSingleShipFleet(
+            fleetAId, playerA, shipA, hullClass, Vector2D.Create(20.0, 50.0).Value, DiscreteAngle.Create(0, 8).Value);
+        FleetComposition compBFar = BuildSingleShipFleet(
+            fleetBId, playerB, shipB, hullClass, Vector2D.Create(80.0, 50.0).Value, DiscreteAngle.Create(4, 8).Value);
+
+        BattleSession dupSession = BattleSession.Create(
+            CreateConfig(maxTicks: 5),
+            new BattleFleetParticipant(compA, new DelegateBotCommandSource(ctx => ctx.TickNumber == 1
+                ?
+                [
+                    MoveShipCommand.Create(shipA).Value,
+                    MoveShipCommand.Create(shipA).Value,
+                    RotateShipCommand.Create(shipA, RotationDirection.CounterClockwise, 1).Value,
+                    RotateShipCommand.Create(shipA, RotationDirection.CounterClockwise, 1).Value,
+                ]
+                : [])),
+            new BattleFleetParticipant(compBFar, new DelegateBotCommandSource(_ => [])),
+            weapons,
+            clock);
+
+        TickExecutionReport dupTick = dupSession.StepTick().Value;
+        BattleCommandRejectedEvent[] rejections = dupTick.TickEvents.OfType<BattleCommandRejectedEvent>().ToArray();
+        Assert.Contains(rejections, static r => r.ErrorCode == "BattleSession.AlreadyMovedThisTick");
+        Assert.Contains(rejections, static r => r.ErrorCode == "BattleSession.AlreadyRotatedThisTick");
+        Assert.Equal(25.0, dupSession.Fleets[0].Ships[0].Position.X, 6);
+        Assert.Equal(1, dupSession.Fleets[0].Ships[0].Heading.Direction);
+
+        // Now place shipB at (30, 50) and an already-destroyed wreck via laser on tick 2:
+        // Tick 1: A tries to move into (25, 50) -> dist 5 < 6 -> ShipCollisionBlocked!
+        // Tick 1 also fires laser -> kills fragile B (20 hull, laser deals 40) at tick 1.
+        // Add a second alive ship B2 far away so the battle stays Running on tick 2, and A can fly right over dead B!
+        ShipId shipB2 = ShipId.New();
+        FleetCompositionBuilder builderBClose = new();
+        _ = builderBClose
+            .ForFleet(fleetBId, playerB)
+            .WithinBounds(StandardArena)
+            .AddShip(shipB, hullClass, Vector2D.Create(30.0, 50.0).Value, DiscreteAngle.Create(4, 8).Value)
+            .AddShip(shipB2, hullClass, Vector2D.Create(180.0, 180.0).Value, DiscreteAngle.Create(4, 8).Value);
+        FleetComposition compBClose = builderBClose.Build().Value;
+
+        BattleSession collSession = BattleSession.Create(
+            CreateConfig(maxTicks: 5),
+            new BattleFleetParticipant(compA, new DelegateBotCommandSource(ctx => ctx.TickNumber switch
+            {
+                1 =>
+                [
+                    MoveShipCommand.Create(shipA).Value,
+                    LaunchMissileCommand.Create(shipA, LaserWeaponId).Value,
+                ],
+                2 => [MoveShipCommand.Create(shipA).Value],
+                _ => [],
+            })),
+            new BattleFleetParticipant(compBClose, new DelegateBotCommandSource(_ => [])),
+            weapons,
+            clock);
+
+        TickExecutionReport tick1 = collSession.StepTick().Value;
+        Assert.Contains(tick1.TickEvents.OfType<BattleCommandRejectedEvent>(), static r => r.ErrorCode == "BattleSession.ShipCollisionBlocked");
+        Assert.Equal(20.0, collSession.Fleets[0].Ships[0].Position.X, 6);
+        Assert.True(collSession.Fleets[1].TryGetShip(shipB, out SpaceShip? destroyedB));
+        Assert.False(destroyedB.IsAlive);
+
+        TickExecutionReport tick2 = collSession.StepTick().Value;
+        Assert.DoesNotContain(tick2.TickEvents.OfType<BattleCommandRejectedEvent>(), static r => r.ErrorCode == "BattleSession.ShipCollisionBlocked");
+        Assert.Equal(25.0, collSession.Fleets[0].Ships[0].Position.X, 6);
+    }
+
     private sealed record TestHookEvent(
         Guid EventId,
         DateTimeOffset OccurredAtUtc,

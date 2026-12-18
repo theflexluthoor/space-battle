@@ -9,9 +9,11 @@ using SpaceBattle.App.Endpoint;
 using SpaceBattle.App.Events;
 using SpaceBattle.BattleCore.Abstractions;
 using SpaceBattle.BattleCore.Catalogs;
+using SpaceBattle.BattleCore.Damage;
 using SpaceBattle.BattleCore.Entities;
 using SpaceBattle.BattleCore.Execution;
 using SpaceBattle.BattleCore.Extensions;
+using SpaceBattle.BattleCore.Policies;
 using SpaceBattle.BattleCore.Primitives;
 using SpaceBattle.BattleCore.Session;
 using SpaceBattle.Contracts.Identifiers;
@@ -225,6 +227,34 @@ public sealed class BattleRuleTelemetryBundle
 }
 
 /// <summary>
+/// Modular toggle set enabling individual Context 4 plugins on <see cref="RuleBus"/> (Flow 4.7, OCP).
+/// </summary>
+public readonly record struct RulePluginSelection(
+    bool EnableFuel = true,
+    bool EnableAmmo = true,
+    bool EnableMeteorites = true,
+    bool EnableRefueler = true)
+{
+    public static RulePluginSelection All => new(true, true, true, true);
+
+    public static RulePluginSelection None => new(false, false, false, false);
+
+    public bool AnyEnabled => EnableFuel || EnableAmmo || EnableMeteorites || EnableRefueler;
+}
+
+/// <summary>
+/// Configurable gameplay options for the 60 FPS Real-Time Arena (Contexts 3 and 4).
+/// </summary>
+public sealed record RealTimeArenaOptions(
+    string PlayerShipClass = "starfighter",
+    string EnemyAiType = "ace",
+    bool TwoVsTwo = false,
+    bool FogOfWar = false,
+    bool ArmorPiercing = false,
+    bool RotateCostsFuel = true,
+    RulePluginSelection? PluginSelection = null);
+
+/// <summary>
 /// Immutable blueprint describing a battle session's initial configuration for exact deterministic JSON restoration.
 /// </summary>
 public sealed record BattleSessionBlueprint(
@@ -238,7 +268,10 @@ public sealed record BattleSessionBlueprint(
     MeteoriteSpawnConfig? CustomMeteoriteConfig = null,
     RefuelerConfig? CustomRefuelerConfig = null,
     int LogCaptureIntervalTicks = 1,
-    bool TrimRuleBusLog = false);
+    bool TrimRuleBusLog = false,
+    RulePluginSelection? PluginSelection = null,
+    SensorProfile? SensorProfile = null,
+    DamageModelConfig? DamageModelConfig = null);
 
 /// <summary>
 /// Port storing session blueprints for IoC-driven JSON snapshot restoration (LEC05, DIP).
@@ -390,11 +423,32 @@ public sealed class SpaceBattleCompositionRoot : IDisposable
     public static readonly ShipClassId InterceptorClassId = ShipClassId.Create("interceptor");
     public static readonly ShipClassId CruiserClassId = ShipClassId.Create("cruiser");
     public static readonly ShipClassId StarfighterClassId = ShipClassId.Create("starfighter");
+    public static readonly ShipClassId RtInterceptorClassId = ShipClassId.Create("rt-interceptor");
+    public static readonly ShipClassId RtCruiserClassId = ShipClassId.Create("rt-cruiser");
     public static readonly WeaponTypeId PlasmaTorpedoId = WeaponTypeId.Create("plasma-torpedo");
     public static readonly WeaponTypeId PulseLaserId = WeaponTypeId.Create("pulse-laser");
     public static readonly WeaponTypeId RapidPlasmaId = WeaponTypeId.Create("rapid-plasma");
+    public static readonly WeaponTypeId RtLaserId = WeaponTypeId.Create("rt-laser");
+    public static readonly WeaponTypeId RtTorpedoId = WeaponTypeId.Create("rt-torpedo");
     public static readonly SectorBounds StandardArenaBounds = SectorBounds.Create(minX: 0.0, maxX: 100.0, minY: 0.0, maxY: 60.0).Value;
     public static readonly SectorBounds RealTimeArenaBounds = SectorBounds.Create(minX: 0.0, maxX: 144.0, minY: 0.0, maxY: 81.0).Value;
+
+    private static readonly Dictionary<string, ShipClassId> RealTimeClassMap = new(StringComparer.OrdinalIgnoreCase)
+    {
+        ["interceptor"] = RtInterceptorClassId,
+        ["rt-interceptor"] = RtInterceptorClassId,
+        ["starfighter"] = StarfighterClassId,
+        ["cruiser"] = RtCruiserClassId,
+        ["rt-cruiser"] = RtCruiserClassId,
+    };
+
+    private static readonly Dictionary<string, Func<IBotCommandSource>> EnemyAiFactoryMap = new(StringComparer.OrdinalIgnoreCase)
+    {
+        ["ace"] = static () => new ArenaAceBot(RapidPlasmaId, weaponCooldownTicks: 4),
+        ["hunter"] = static () => new HunterBot(RtTorpedoId),
+        ["kiter"] = static () => new KiterBot(RtLaserId),
+        ["sniper"] = static () => new SniperBot(RtLaserId),
+    };
 
     private readonly ConcurrentRuleScope _rootScope;
     private readonly ShipClass _interceptorClass;
@@ -446,6 +500,26 @@ public sealed class SpaceBattleCompositionRoot : IDisposable
             baseFuelCapacity: 480,
             baseAmmoCapacity: 40).Value).Value;
 
+        _ = ShipClassCatalog.RegisterAndPublish(ShipClass.Create(
+            RtInterceptorClassId,
+            "Valkyrie RT-Interceptor",
+            maxHull: 85,
+            maxShield: 65,
+            speed: 2.05,
+            hitboxRadius: 2.9,
+            baseFuelCapacity: 380,
+            baseAmmoCapacity: 32).Value);
+
+        _ = ShipClassCatalog.RegisterAndPublish(ShipClass.Create(
+            RtCruiserClassId,
+            "Aegis RT-Cruiser",
+            maxHull: 200,
+            maxShield: 150,
+            speed: 1.05,
+            hitboxRadius: 4.1,
+            baseFuelCapacity: 620,
+            baseAmmoCapacity: 56).Value);
+
         _ = WeaponCatalog.RegisterAndPublish(WeaponType.Create(
             PlasmaTorpedoId,
             "Plasma Torpedo",
@@ -469,6 +543,22 @@ public sealed class SpaceBattleCompositionRoot : IDisposable
             missileSpeed: 4.0,
             blastRadius: 3.4,
             cooldownTicks: 4).Value);
+
+        _ = WeaponCatalog.RegisterAndPublish(WeaponType.Create(
+            RtLaserId,
+            "Pulse Laser (RT)",
+            damage: 14,
+            missileSpeed: 5.8,
+            blastRadius: 2.6,
+            cooldownTicks: 2).Value);
+
+        _ = WeaponCatalog.RegisterAndPublish(WeaponType.Create(
+            RtTorpedoId,
+            "Heavy Torpedo (RT)",
+            damage: 48,
+            missileSpeed: 2.8,
+            blastRadius: 4.6,
+            cooldownTicks: 8).Value);
 
         // Context 5: Tournament services with deadlock-free synchronization proxies (HS-10, HS-11)
         ActiveBattleChecker = new InMemoryActiveBattleChecker();
@@ -746,28 +836,43 @@ public sealed class SpaceBattleCompositionRoot : IDisposable
         bool humanControlled,
         RealTimePilotCommandSource? humanPilot = null,
         SectorBounds? arenaBounds = null,
-        bool isRated = false)
+        bool isRated = false,
+        RealTimeArenaOptions? options = null)
     {
+        RealTimeArenaOptions resolved = options ?? new RealTimeArenaOptions(RotateCostsFuel: false);
         SectorBounds bounds = arenaBounds ?? RealTimeArenaBounds;
         PlayerId p1 = CreateNamedPlayerId(humanControlled ? "ТЫ" : "Альфа-ИИ");
         PlayerId p2 = CreateNamedPlayerId(humanControlled ? "Ас-ИИ" : "Омега-ИИ");
         FleetId f1 = FleetId.From(CreateDeterministicGuid(seed, 201));
         FleetId f2 = FleetId.From(CreateDeterministicGuid(seed, 202));
 
+        ShipClassId selectedClassId = RealTimeClassMap.GetValueOrDefault(resolved.PlayerShipClass, StarfighterClassId);
+        ShipClass playerClass = ShipClassCatalog.TryGet(selectedClassId, out ShipClass? foundClass)
+            ? foundClass
+            : _starfighterClass;
+        ShipClass wingmanClass = ShipClassCatalog.TryGet(RtInterceptorClassId, out ShipClass? wingClass)
+            ? wingClass
+            : _starfighterClass;
+        ShipClass enemyHeavyClass = ShipClassCatalog.TryGet(RtCruiserClassId, out ShipClass? heavyClass)
+            ? heavyClass
+            : _starfighterClass;
+
+        bool spawnTwoShips = !humanControlled || resolved.TwoVsTwo;
+
         FleetCompositionBuilder firstBuilder = new();
         _ = firstBuilder.ForFleet(f1, p1).WithinBounds(bounds);
         ShipId s1 = ShipId.From(CreateDeterministicGuid(seed, 211));
         _ = firstBuilder.AddShip(
             s1,
-            _starfighterClass,
+            playerClass,
             Vector2D.Create(bounds.MinX + (bounds.Width * 0.18), bounds.MinY + (bounds.Height * 0.50)).Value,
             DiscreteAngle.Create(0, RealTimeDirectionsNumber).Value);
 
-        if (!humanControlled)
+        if (spawnTwoShips)
         {
             _ = firstBuilder.AddShip(
                 ShipId.From(CreateDeterministicGuid(seed, 213)),
-                _starfighterClass,
+                wingmanClass,
                 Vector2D.Create(bounds.MinX + (bounds.Width * 0.22), bounds.MinY + (bounds.Height * 0.72)).Value,
                 DiscreteAngle.Create(0, RealTimeDirectionsNumber).Value);
         }
@@ -783,11 +888,11 @@ public sealed class SpaceBattleCompositionRoot : IDisposable
             Vector2D.Create(bounds.MinX + (bounds.Width * 0.82), bounds.MinY + (bounds.Height * 0.50)).Value,
             DiscreteAngle.Create(RealTimeDirectionsNumber / 2, RealTimeDirectionsNumber).Value);
 
-        if (!humanControlled)
+        if (spawnTwoShips)
         {
             _ = secondBuilder.AddShip(
                 ShipId.From(CreateDeterministicGuid(seed, 214)),
-                _starfighterClass,
+                enemyHeavyClass,
                 Vector2D.Create(bounds.MinX + (bounds.Width * 0.78), bounds.MinY + (bounds.Height * 0.28)).Value,
                 DiscreteAngle.Create(RealTimeDirectionsNumber / 2, RealTimeDirectionsNumber).Value);
         }
@@ -799,10 +904,14 @@ public sealed class SpaceBattleCompositionRoot : IDisposable
                 ? () => humanPilot
                 : (static () => new IdleBotCommandSource()))
             : (static () => new ArenaAceBot(RapidPlasmaId, weaponCooldownTicks: 4));
-        Func<IBotCommandSource> secondBotFactory = static () => new ArenaAceBot(RapidPlasmaId, weaponCooldownTicks: 4);
+        Func<IBotCommandSource> secondBotFactory = EnemyAiFactoryMap.GetValueOrDefault(
+            resolved.EnemyAiType,
+            static () => new ArenaAceBot(RapidPlasmaId, weaponCooldownTicks: 4));
 
-        // Real-time 20 Hz tuned rules: gentle fuel drain on thrust, free turning, slower majestic asteroids, agile tankers.
-        FuelConsumptionConfig rtFuel = FuelConsumptionConfig.Create(moveCost: 1, rotateCostPerStep: 0).Value;
+        // Real-time 20 Hz tuned rules: supports Flow 4.2 (rotate cost), Flow 4.7 (individual plugin toggles), Flow 3.9, Flow 3.12.
+        FuelConsumptionConfig rtFuel = FuelConsumptionConfig.Create(
+            moveCost: 1,
+            rotateCostPerStep: resolved.RotateCostsFuel ? 1 : 0).Value;
         MeteoriteSpawnConfig rtMeteor = MeteoriteSpawnConfig.Create(
             spawnIntervalTicks: 32,
             maxActiveMeteorites: 6,
@@ -821,18 +930,29 @@ public sealed class SpaceBattleCompositionRoot : IDisposable
             maxApproachTicks: 36,
             cooldownTicks: 12).Value;
 
+        RulePluginSelection selection = resolved.PluginSelection ?? (withRulePlugins ? RulePluginSelection.All : RulePluginSelection.None);
+        SensorProfile? sensorProfile = resolved.FogOfWar
+            ? SensorProfile.Create(visionRadius: 48.0, refreshIntervalTicks: 2).Value
+            : null;
+        DamageModelConfig? damageConfig = resolved.ArmorPiercing
+            ? DamageModelConfig.Create(shieldMultiplier: 1.0, hullMultiplier: 1.0, shieldPenetrationRatio: 0.35).Value
+            : null;
+
         BattleSessionBlueprint blueprint = new(
             sessionId,
             firstComposition,
             secondComposition,
             firstBotFactory,
             secondBotFactory,
-            withRulePlugins,
+            withRulePlugins && selection.AnyEnabled,
             rtFuel,
             rtMeteor,
             rtRefueler,
             LogCaptureIntervalTicks: 6,
-            TrimRuleBusLog: true);
+            TrimRuleBusLog: true,
+            PluginSelection: selection,
+            SensorProfile: sensorProfile,
+            DamageModelConfig: damageConfig);
 
         return AssembleFromBlueprint(blueprint, seed, maxTicks, isRated);
     }
@@ -911,10 +1031,12 @@ public sealed class SpaceBattleCompositionRoot : IDisposable
         MeteoriteSpawnConfig? meteoriteConfig = null,
         RefuelerConfig? refuelerConfig = null,
         int logCaptureIntervalTicks = 1,
-        bool trimRuleBusLog = false)
+        bool trimRuleBusLog = false,
+        RulePluginSelection? pluginSelection = null)
     {
         ArgumentNullException.ThrowIfNull(compositions);
 
+        RulePluginSelection selection = pluginSelection ?? RulePluginSelection.All;
         FuelConsumptionConfig resolvedFuel = fuelConfig ?? FuelConsumptionConfig.Standard;
         MeteoriteSpawnConfig resolvedMeteor = meteoriteConfig ?? MeteoriteSpawnConfig.Standard;
         RefuelerConfig resolvedRefueler = refuelerConfig ?? RefuelerConfig.Standard;
@@ -930,20 +1052,27 @@ public sealed class SpaceBattleCompositionRoot : IDisposable
         ThresholdMeteoriteImpactPolicy impactPolicy = ThresholdMeteoriteImpactPolicy.CreateDefault();
         MeteoriteRulePlugin meteoritePlugin = MeteoriteRulePlugin.Create(cluster, spawner, impactPolicy).Value;
 
-        RefuelerAutopilot autopilot = new(fuelRegistry, new LowestFuelTargetSelector());
-        for (int index = 0; index < compositions.Count; index++)
+        RefuelerAutopilot autopilot = new(
+            fuelRegistry,
+            new LowestFuelTargetSelector(),
+            ammoRegistry,
+            ammoResupplyPerTransfer: 3);
+        if (selection.EnableRefueler)
         {
-            FleetComposition comp = compositions[index];
-            double spawnX = index == 0 ? bounds.MinX + 8.0 : bounds.MaxX - 8.0;
-            double spawnY = bounds.MinY + (bounds.Height * 0.5);
-            RefuelerId refuelerId = RefuelerId.From(CreateDeterministicGuid(index + 1, 900 + index));
-            RefuelerUnit unit = RefuelerUnit.CreateFull(
-                refuelerId,
-                comp.FleetId,
-                Vector2D.Create(spawnX, spawnY).Value,
-                resolvedRefueler,
-                TimeProvider).Value;
-            _ = autopilot.RegisterUnit(unit);
+            for (int index = 0; index < compositions.Count; index++)
+            {
+                FleetComposition comp = compositions[index];
+                double spawnX = index == 0 ? bounds.MinX + 8.0 : bounds.MaxX - 8.0;
+                double spawnY = bounds.MinY + (bounds.Height * 0.5);
+                RefuelerId refuelerId = RefuelerId.From(CreateDeterministicGuid(index + 1, 900 + index));
+                RefuelerUnit unit = RefuelerUnit.CreateFull(
+                    refuelerId,
+                    comp.FleetId,
+                    Vector2D.Create(spawnX, spawnY).Value,
+                    resolvedRefueler,
+                    TimeProvider).Value;
+                _ = autopilot.RegisterUnit(unit);
+            }
         }
 
         RefuelerRulePlugin refuelerPlugin = RefuelerRulePlugin.Create(autopilot).Value;
@@ -956,12 +1085,27 @@ public sealed class SpaceBattleCompositionRoot : IDisposable
             trimRuleBusLog);
 
         RuleBusBuilder busBuilder = new(TimeProvider);
-        _ = busBuilder
-            .AddPlugin(fuelPlugin)
-            .AddPlugin(ammoPlugin)
-            .AddPlugin(meteoritePlugin)
-            .AddPlugin(refuelerPlugin)
-            .AddPlugin(observerPlugin);
+        if (selection.EnableFuel)
+        {
+            _ = busBuilder.AddPlugin(fuelPlugin);
+        }
+
+        if (selection.EnableAmmo)
+        {
+            _ = busBuilder.AddPlugin(ammoPlugin);
+        }
+
+        if (selection.EnableMeteorites)
+        {
+            _ = busBuilder.AddPlugin(meteoritePlugin);
+        }
+
+        if (selection.EnableRefueler)
+        {
+            _ = busBuilder.AddPlugin(refuelerPlugin);
+        }
+
+        _ = busBuilder.AddPlugin(observerPlugin);
 
         RuleBus ruleBus = busBuilder.Build().Value;
         observerPlugin.AttachRuleBusAndCaptureInitial(ruleBus);
@@ -993,7 +1137,9 @@ public sealed class SpaceBattleCompositionRoot : IDisposable
 
         BattleRuleTelemetryBundle? ruleBundle = null;
         IRuleExecutionPipeline pipeline = new NoOpRuleExecutionPipeline();
-        if (blueprint.WithRulePlugins)
+        RulePluginSelection selection = blueprint.PluginSelection
+            ?? (blueprint.WithRulePlugins ? RulePluginSelection.All : RulePluginSelection.None);
+        if (blueprint.WithRulePlugins && selection.AnyEnabled)
         {
             FleetComposition[] compositions = [blueprint.FirstComposition, blueprint.SecondComposition];
             ruleBundle = Container.Resolve<BattleRuleTelemetryBundle>(
@@ -1004,7 +1150,8 @@ public sealed class SpaceBattleCompositionRoot : IDisposable
                 blueprint.CustomMeteoriteConfig,
                 blueprint.CustomRefuelerConfig,
                 blueprint.LogCaptureIntervalTicks,
-                blueprint.TrimRuleBusLog).Value;
+                blueprint.TrimRuleBusLog,
+                selection).Value;
             pipeline = ruleBundle.RuleBus;
         }
 
@@ -1016,13 +1163,24 @@ public sealed class SpaceBattleCompositionRoot : IDisposable
             seed,
             isRated).Value;
 
+        BattleSessionPolicies policies = new()
+        {
+            RulePipeline = pipeline,
+            SensorPolicy = blueprint.SensorProfile is { } profile
+                ? PeriodicSensorPolicy.Create(profile, TimeProvider).Value
+                : null,
+            DamageModel = blueprint.DamageModelConfig is { } dmgCfg
+                ? ShieldFirstDamageModel.Create(dmgCfg, TimeProvider).Value
+                : null,
+        };
+
         BattleSession session = BattleSession.Create(
             config,
             new BattleFleetParticipant(blueprint.FirstComposition, firstQueuedSource),
             new BattleFleetParticipant(blueprint.SecondComposition, secondQueuedSource),
             WeaponCatalog,
             TimeProvider,
-            new BattleSessionPolicies { RulePipeline = pipeline });
+            policies);
 
         Dictionary<FleetId, QueuedBotCommandSource> sources = new()
         {
@@ -1054,7 +1212,10 @@ public sealed class SpaceBattleCompositionRoot : IDisposable
             RefuelerConfig? refuelCfg = args.Length >= 5 ? args[4] as RefuelerConfig? : null;
             int logInterval = args.Length >= 6 && args[5] is int parsedInterval ? parsedInterval : 1;
             bool trimLog = args.Length >= 7 && args[6] is bool parsedTrim && parsedTrim;
-            return BuildStandardRuleBundle(compositions, bounds, fuelCfg, meteorCfg, refuelCfg, logInterval, trimLog);
+            RulePluginSelection? selection = args.Length >= 8 && args[7] is RulePluginSelection parsedSel
+                ? parsedSel
+                : null;
+            return BuildStandardRuleBundle(compositions, bounds, fuelCfg, meteorCfg, refuelCfg, logInterval, trimLog, selection);
         }
 
         throw new InvalidOperationException("Invalid arguments for Rules.StandardBundleFactory.");

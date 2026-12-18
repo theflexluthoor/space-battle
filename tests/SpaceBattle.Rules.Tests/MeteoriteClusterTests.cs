@@ -1229,6 +1229,54 @@ public sealed class MeteoriteClusterTests
     }
 
     [Fact]
+    public void ThresholdMeteoriteImpactPolicy_ShouldValidateAndApplyFatalDamageMultiplier()
+    {
+        FixedTimeProvider clock = new(BaseTimestamp);
+
+        Assert.Equal(
+            "MeteoriteImpactPolicy.InvalidFatalDamageMultiplier",
+            ThresholdMeteoriteImpactPolicy.Create(80.0, 0.5, fatalDamageMultiplier: 0.9).Error!.Code);
+        Assert.Equal(
+            "MeteoriteImpactPolicy.InvalidFatalDamageMultiplier",
+            ThresholdMeteoriteImpactPolicy.Create(80.0, 0.5, fatalDamageMultiplier: double.NaN).Error!.Code);
+
+        ThresholdMeteoriteImpactPolicy armoredFatalPolicy = ThresholdMeteoriteImpactPolicy.Create(
+            fatalImpactForceThreshold: 80.0,
+            nonFatalDamageMultiplier: 0.5,
+            fatalDamageMultiplier: 2.0).Value;
+        Assert.Equal(2.0, armoredFatalPolicy.FatalDamageMultiplier);
+
+        ShipClass cruiser = ShipClass.Create(
+            ShipClassId.Create("heavy"),
+            "Heavy",
+            maxHull: 100,
+            maxShield: 50,
+            speed: 5.0,
+            hitboxRadius: 3.0,
+            baseFuelCapacity: 20,
+            baseAmmoCapacity: 10).Value.Publish().Value;
+        SpaceShip ship = SpaceShip.Create(
+            ShipId.New(),
+            FleetId.New(),
+            cruiser,
+            Vector2D.Create(50.0, 50.0).Value,
+            DiscreteAngle.Create(0, 8).Value,
+            clock).Value;
+        MeteoriteEntity fatalRock = MeteoriteEntity.Create(
+            MeteoriteId.New(),
+            Vector2D.Create(50.0, 50.0).Value,
+            Vector2D.Create(1.0, 0.0).Value,
+            radius: 3.0,
+            impactForce: 95.0,
+            1,
+            clock).Value;
+
+        MeteoriteShipImpactOutcome outcome = armoredFatalPolicy.EvaluateShipImpact(fatalRock, ship);
+        Assert.True(outcome.IsFatal);
+        Assert.Equal(300, outcome.RawDamage);
+    }
+
+    [Fact]
     public void MeteoriteTickPhaseHook_ShouldRespectGlobalChronologicalTimeOfImpactAgainstScheduledShipHits()
     {
         FixedTimeProvider clock = new(BaseTimestamp);

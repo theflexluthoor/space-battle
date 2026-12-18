@@ -773,6 +773,47 @@ public sealed class ResourceInterceptorsTests
             weaponTypeId);
     }
 
+    [Fact]
+    public void FuelZeroRotateCostAndShipAmmoBayRefill_ShouldSkipZeroConsumptionAndClampAmmoRefills()
+    {
+        FixedTimeProvider clock = new(BaseTimestamp);
+        ShipId shipId = ShipId.New();
+
+        // FuelConsumptionInterceptor skips 0-cost rotate without emitting FuelConsumedEvent
+        ShipFuelRegistry fuelRegistry = new();
+        ShipFuelTank tank = ShipFuelTank.Create(shipId, capacity: 20, initialBalance: 10, clock).Value;
+        Assert.True(fuelRegistry.Register(tank).IsSuccess);
+        FuelConsumptionConfig freeRotateConfig = FuelConsumptionConfig.Create(moveCost: 2, rotateCostPerStep: 0).Value;
+        FuelConsumptionInterceptor interceptor = FuelRulePlugin.Create(fuelRegistry, freeRotateConfig).Value.Interceptor;
+
+        List<IDomainEvent> events = [];
+        BattleActionContext rotateCtx = CreateActionContext(
+            shipId,
+            RotateShipCommand.CanonicalType,
+            events,
+            rotationDirection: RotationDirection.Clockwise,
+            rotationSteps: 1);
+        Assert.True(interceptor.BeforeAction(rotateCtx).IsAllowed);
+        interceptor.AfterActionCommitted(rotateCtx);
+        Assert.Equal(10, tank.Balance);
+        Assert.Empty(events);
+
+        // ShipAmmoBay.Refill validation, partial refill, and clamp to capacity
+        ShipAmmoBay bay = ShipAmmoBay.Create(shipId, capacity: 10, initialCount: 4, clock).Value;
+        Assert.Equal("AmmoBay.InvalidRefillAmount", bay.Refill(0).Error!.Code);
+        Assert.Equal("AmmoBay.InvalidRefillAmount", bay.Refill(-2).Error!.Code);
+
+        DomainResult<int> partialRefill = bay.Refill(3);
+        Assert.True(partialRefill.IsSuccess);
+        Assert.Equal(3, partialRefill.Value);
+        Assert.Equal(7, bay.Count);
+
+        DomainResult<int> clampedRefill = bay.Refill(20);
+        Assert.True(clampedRefill.IsSuccess);
+        Assert.Equal(3, clampedRefill.Value);
+        Assert.Equal(10, bay.Count);
+    }
+
     private sealed class DelegateBot(Func<BotDecisionContext, IReadOnlyList<IBattleCommand>> selector) : IBotCommandSource
     {
         public IReadOnlyList<IBattleCommand> GetCommands(BotDecisionContext context)

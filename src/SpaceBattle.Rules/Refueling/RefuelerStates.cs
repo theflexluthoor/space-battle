@@ -118,6 +118,14 @@ public static class RefuelerStates
                 return Approaching;
             }
 
+            // Smooth station-keeping while docked so moving friendly starfighters stay inside docking range.
+            if (distance > unit.Configuration.DockingRadius * 0.5)
+            {
+                _ = unit.MoveTowards(targetShip.Position, stepContext.SectorBounds);
+                stepContext.DrainUnitEvents();
+                distance = unit.Position.DistanceTo(targetShip.Position);
+            }
+
             stepContext.RecordEvent(new RefuelerDockedEvent(
                 Guid.NewGuid(),
                 stepContext.OccurredAtUtc,
@@ -156,8 +164,16 @@ public static class RefuelerStates
                 return Cooldown;
             }
 
+            if (distance > unit.Configuration.DockingRadius * 0.5)
+            {
+                _ = unit.MoveTowards(targetShip.Position, stepContext.SectorBounds);
+                stepContext.DrainUnitEvents();
+                distance = unit.Position.DistanceTo(targetShip.Position);
+            }
+
             int transferred = unit.TransferFuelTo(targetTank, distance).Value;
             stepContext.DrainTankEvents(targetTank);
+            stepContext.TryResupplyTargetAmmo(targetShip.Id);
 
             stepContext.RecordEvent(new RefuelerFuelTransferredEvent(
                 Guid.NewGuid(),

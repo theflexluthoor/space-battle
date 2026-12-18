@@ -18,19 +18,28 @@ public sealed class RefuelerStepContext
 {
     private readonly ITickPhaseContext _tickContext;
     private readonly FleetAggregate? _alliedFleet;
+    private readonly IReadOnlySet<ShipId> _reservedTargets;
+    private readonly IShipAmmoRegistry? _ammoRegistry;
+    private readonly int _ammoResupplyPerTransfer;
 
     internal RefuelerStepContext(
         ITickPhaseContext tickContext,
         RefuelerUnit unit,
         FleetAggregate? alliedFleet,
         IShipFuelRegistry fuelRegistry,
-        IRefuelingTargetSelector targetSelector)
+        IRefuelingTargetSelector targetSelector,
+        IReadOnlySet<ShipId> reservedTargets,
+        IShipAmmoRegistry? ammoRegistry = null,
+        int ammoResupplyPerTransfer = 0)
     {
         _tickContext = tickContext;
         Unit = unit;
         _alliedFleet = alliedFleet;
         FuelRegistry = fuelRegistry;
         TargetSelector = targetSelector;
+        _reservedTargets = reservedTargets;
+        _ammoRegistry = ammoRegistry;
+        _ammoResupplyPerTransfer = ammoResupplyPerTransfer;
     }
 
     public RefuelerUnit Unit { get; }
@@ -60,7 +69,9 @@ public sealed class RefuelerStepContext
         for (int i = 0; i < ships.Count; i++)
         {
             SpaceShip ship = ships[i];
-            if (!ship.IsAlive || Unit.IsTargetOnCooldown(ship.Id, TickNumber))
+            if (!ship.IsAlive
+                || Unit.IsTargetOnCooldown(ship.Id, TickNumber)
+                || _reservedTargets.Contains(ship.Id))
             {
                 continue;
             }
@@ -116,6 +127,16 @@ public sealed class RefuelerStepContext
         targetTank = tank;
         abortReason = default;
         return true;
+    }
+
+    public void TryResupplyTargetAmmo(ShipId targetShipId)
+    {
+        if (_ammoRegistry is not null
+            && _ammoResupplyPerTransfer > 0
+            && _ammoRegistry.TryGet(targetShipId, out ShipAmmoBay? ammoBay))
+        {
+            _ = ammoBay.Refill(_ammoResupplyPerTransfer);
+        }
     }
 
     public void AbortTarget(RefuelerAbortReason reason, bool putTargetOnCooldown)

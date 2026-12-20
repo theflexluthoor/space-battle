@@ -3475,25 +3475,35 @@ public sealed class WebCanvasBattleHost : IDisposable
   .toolbar { flex: 0 0 auto; display: flex; flex-wrap: wrap; align-items: center; gap: 4px; }
   .toolbar-sep { width: 1px; height: 18px; background: #1f3559; margin: 0 2px; }
   .side-details {
+    flex: 0 0 auto;
     background: rgba(5, 10, 22, 0.88); border: 1px solid #1b3052; border-radius: 9px;
     margin-bottom: 7px; overflow: hidden;
   }
   .side-details summary {
     cursor: pointer; list-style: none; padding: 6px 9px; font-size: 10.5px; font-weight: 700;
-    text-transform: uppercase; letter-spacing: 0.9px; color: #cbd5e1;
+    text-transform: uppercase; letter-spacing: 0.8px; color: #cbd5e1;
     display: flex; align-items: center; justify-content: space-between;
   }
   .side-details summary::-webkit-details-marker { display: none; }
   .side-details summary::after { content: '▸'; color: var(--cyan); font-size: 11px; transition: transform 0.14s; }
   .side-details[open] summary::after { transform: rotate(90deg); }
   .side-details[open] summary { border-bottom: 1px solid #162642; }
-  .side-details-body { padding: 7px 8px; display: flex; flex-direction: column; gap: 6px; }
+  .side-details-body { padding: 8px 9px; display: flex; flex-direction: column; gap: 7px; }
+  .key-list {
+    display: flex; flex-direction: column; gap: 4px; font-size: 11px; color: #cbd5e1;
+    background: rgba(56, 189, 248, 0.05); border: 1px solid rgba(56, 189, 248, 0.16);
+    border-radius: 8px; padding: 6px 8px;
+  }
+  .key-row { display: flex; align-items: center; justify-content: space-between; gap: 6px; line-height: 1.35; }
+  .key-row span:last-child { color: var(--muted); text-align: right; font-size: 10.5px; }
   .flight-pad { display: grid; grid-template-columns: repeat(2, 1fr); gap: 4px; }
   .section-row {
-    display: flex; align-items: center; justify-content: space-between; gap: 6px; margin: 6px 0 4px;
+    flex: 0 0 auto;
+    display: flex; align-items: center; justify-content: flex-start; gap: 8px; margin: 6px 0 4px;
   }
-  .section-row .section-title { margin: 0; }
-  .section-mini-actions { display: flex; gap: 4px; }
+  .section-row .section-title { margin: 0; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .section-mini-actions { display: flex; gap: 4px; flex-shrink: 0; }
+  .section-mini-actions button { white-space: nowrap; }
   button {
     background: #101c31; color: var(--text); border: 1px solid #263d63; border-radius: 8px;
     padding: 5px 9px; cursor: pointer; font-size: 12px; font-weight: 600;
@@ -3523,9 +3533,10 @@ public sealed class WebCanvasBattleHost : IDisposable
   .cfg-checks input { accent-color: #38bdf8; margin: 0; }
 
   .side-card {
-    display: flex; flex-direction: column; min-height: 0; overflow-y: auto; padding: 10px 12px;
+    display: flex; flex-direction: column; min-height: 0; overflow-x: hidden; overflow-y: auto; padding: 10px 12px;
     scrollbar-width: thin; scrollbar-color: #253b60 transparent;
   }
+  .side-card > * { flex-shrink: 0; }
   .section-title {
     font-size: 10px; text-transform: uppercase; letter-spacing: 1.2px;
     color: var(--muted); margin: 10px 0 5px; font-weight: 700;
@@ -3675,9 +3686,15 @@ public sealed class WebCanvasBattleHost : IDisposable
         <details class="side-details">
           <summary>Управление (RU/EN) · W/A/D + Space</summary>
           <div class="side-details-body">
-            <div class="guide">
-              • <b>Полёт:</b> <kbd>W</kbd>/<kbd>Ц</kbd>/<kbd>↑</kbd> (тяга), <kbd>A</kbd>/<kbd>Ф</kbd> и <kbd>D</kbd>/<kbd>В</kbd> (48 курсов), <kbd>Space</kbd>/<kbd>А</kbd> (огонь), <kbd>1–3</kbd> (оружие).<br/>
-              • <b>Горячие клавиши:</b> <kbd>V</kbd>/<kbd>М</kbd> – полный экран, <kbd>M</kbd>/<kbd>Ь</kbd> – поток, <kbd>P</kbd>/<kbd>З</kbd> – пауза, <kbd>R</kbd>/<kbd>К</kbd> – рестарт.
+            <div class="key-list">
+              <div class="key-row"><span><kbd>W</kbd>/<kbd>Ц</kbd>/<kbd>↑</kbd></span><span>Тяга вперёд</span></div>
+              <div class="key-row"><span><kbd>A</kbd>/<kbd>Ф</kbd> · <kbd>D</kbd>/<kbd>В</kbd></span><span>Поворот (48 курсов)</span></div>
+              <div class="key-row"><span><kbd>Space</kbd>/<kbd>А</kbd></span><span>Огонь</span></div>
+              <div class="key-row"><span><kbd>1</kbd> <kbd>2</kbd> <kbd>3</kbd></span><span>Выбор оружия</span></div>
+              <div class="key-row"><span><kbd>M</kbd>/<kbd>Ь</kbd></span><span>Перенос потока</span></div>
+              <div class="key-row"><span><kbd>P</kbd>/<kbd>З</kbd></span><span>Пауза</span></div>
+              <div class="key-row"><span><kbd>R</kbd>/<kbd>К</kbd></span><span>Рестарт боя</span></div>
+              <div class="key-row"><span><kbd>V</kbd>/<kbd>М</kbd></span><span>Полный экран</span></div>
             </div>
             <div class="flight-pad">
               <button tabindex="-1" class="primary sm" id="btn-move" onpointerdown="event.preventDefault(); setHoldButton('thrust', true)" onpointerup="setHoldButton('thrust', false)" onpointerleave="setHoldButton('thrust', false)" onpointercancel="setHoldButton('thrust', false)">▲ Газ (W/Ц)</button>
@@ -3692,9 +3709,9 @@ public sealed class WebCanvasBattleHost : IDisposable
           <div class="side-details-body">
             <div class="cfg-row">
               <select id="cfg-ship-class" class="cfg-select" title="Класс твоего корабля (ShipClassCatalog)">
-                <option value="starfighter">Starfighter (Баланс)</option>
-                <option value="interceptor">Interceptor (Быстрый)</option>
-                <option value="cruiser">Cruiser (Бронированный)</option>
+                <option value="starfighter">Starfighter</option>
+                <option value="interceptor">Interceptor</option>
+                <option value="cruiser">Cruiser</option>
               </select>
               <select id="cfg-enemy-ai" class="cfg-select" title="Стратегия ИИ противника (Strategy/LSP)">
                 <option value="ace">ИИ: ArenaAce</option>
@@ -3705,8 +3722,8 @@ public sealed class WebCanvasBattleHost : IDisposable
             </div>
             <div class="cfg-row">
               <select id="cfg-format" class="cfg-select" title="Формат боя">
-                <option value="1v1">Формат: 1×1 Дуэль</option>
-                <option value="2v2">Формат: 2×2 (с ведомым)</option>
+                <option value="1v1">1×1 Дуэль</option>
+                <option value="2v2">2×2 с ведомым</option>
               </select>
               <button tabindex="-1" class="primary sm" onclick="applyTacticalConfig(this)">▶ Применить бой</button>
             </div>
@@ -3724,7 +3741,7 @@ public sealed class WebCanvasBattleHost : IDisposable
           </div>
         </details>
         <div class="section-row">
-          <div class="section-title">Пул воркеров (клик – перенос)</div>
+          <div class="section-title" title="Клик по чипу воркера – перенос активного боя на этот поток">Воркеры</div>
           <div class="section-mini-actions">
             <button tabindex="-1" class="sm" onclick="scaleWorkers('add', null, this)" title="Добавить воркер в пул">+W</button>
             <button tabindex="-1" class="sm" onclick="scaleWorkers('remove', null, this)" title="Убрать воркер (с эвакуацией)">−W</button>

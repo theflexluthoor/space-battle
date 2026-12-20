@@ -105,7 +105,7 @@ if expected_single:
     if expected_single not in present:
         failed.append(f"{expected_single} (missing from coverage report)")
 else:
-    # SpaceBattle.App is the Step 15 demo host (template Program.cs until Step 15).
+    # SpaceBattle.App is the interactive host / composition root (excluded from the 100% domain coverage gate).
     excluded_modules = {"SpaceBattle.App"}
     src_dir = os.path.join(repo_root, "src")
     expected_modules = sorted(
@@ -156,7 +156,7 @@ if [ $# -eq 0 ]; then
     "-p:CoverletOutput=${MERGED_FILE}" \
     "-p:MergeWith=${MERGED_FILE}" \
     "-p:Include=[SpaceBattle.*]*" \
-    "-p:Exclude=[SpaceBattle.*.Tests]*" \
+    "-p:Exclude=[SpaceBattle.*.Tests]*%2c[SpaceBattle.App]*" \
     -m:1
   verify_coverage "${MERGED_FILE}" ""
   exit 0

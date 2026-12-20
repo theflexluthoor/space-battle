@@ -143,13 +143,41 @@ Dictionary<string, Func<Task>> menuActions = new(StringComparer.OrdinalIgnoreCas
     {
         using SpaceBattleCompositionRoot root = new();
         TournamentDemoFacade facade = new(root, Console.Out);
-        await facade.RunInteractiveHumanVsBotConsoleAsync().ConfigureAwait(false);
+        using CancellationTokenSource cts = new();
+        ConsoleCancelEventHandler handler = (_, e) =>
+        {
+            e.Cancel = true;
+            cts.Cancel();
+        };
+        Console.CancelKeyPress += handler;
+        try
+        {
+            await facade.RunInteractiveHumanVsBotConsoleAsync(cts.Token).ConfigureAwait(false);
+        }
+        finally
+        {
+            Console.CancelKeyPress -= handler;
+        }
     },
     ["6"] = async () =>
     {
         using SpaceBattleCompositionRoot root = new();
         TournamentDemoFacade facade = new(root, Console.Out);
-        await facade.RunPlayableWebCanvasServerAsync(port: 5080).ConfigureAwait(false);
+        using CancellationTokenSource cts = new();
+        ConsoleCancelEventHandler handler = (_, e) =>
+        {
+            e.Cancel = true;
+            cts.Cancel();
+        };
+        Console.CancelKeyPress += handler;
+        try
+        {
+            await facade.RunPlayableWebCanvasServerAsync(port: 5080, cts.Token).ConfigureAwait(false);
+        }
+        finally
+        {
+            Console.CancelKeyPress -= handler;
+        }
     },
     ["7"] = async () =>
     {
@@ -194,6 +222,6 @@ while (true)
     }
     else
     {
-        Console.WriteLine("Unknown choice. Enter 0-6 (or run with --auto / --play / --web).");
+        Console.WriteLine("Unknown choice. Enter 0-7 (or run with --auto / --play / --web / --bench / --two-process-demo).");
     }
 }

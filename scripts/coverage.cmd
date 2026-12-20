@@ -61,7 +61,7 @@ if not exist "%COVERAGE_DIR%" mkdir "%COVERAGE_DIR%"
 if exist "%MERGED_FILE%" del /f /q "%MERGED_FILE%"
 
 pushd "%REPO_ROOT%" >nul
-dotnet test SpaceBattle.slnx --configuration Release %NO_BUILD_FLAG% /p:CollectCoverage=true "/p:CoverletOutput=%MERGED_FILE%" "/p:MergeWith=%MERGED_FILE%" "/p:Include=[SpaceBattle.*]*" "/p:Exclude=[SpaceBattle.*.Tests]*" -m:1
+dotnet test SpaceBattle.slnx --configuration Release %NO_BUILD_FLAG% /p:CollectCoverage=true "/p:CoverletOutput=%MERGED_FILE%" "/p:MergeWith=%MERGED_FILE%" "/p:Include=[SpaceBattle.*]*" "/p:Exclude=[SpaceBattle.*.Tests]*%%2c[SpaceBattle.App]*" -m:1
 set "EXIT_CODE=!ERRORLEVEL!"
 if "!EXIT_CODE!"=="0" (
     call :verify_coverage "%MERGED_FILE%" ""

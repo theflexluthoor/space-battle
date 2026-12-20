@@ -198,7 +198,7 @@ public sealed class BattleCoreEndToEndTests
     public void HighSpeedRailgunTunneling_InFullBattleSession_ShouldInterceptMovingTarget_HS7()
     {
         // Missile velocity V = 250 >> 2 * (R_ship + R_missile) = 10; moves across entire 200-unit sector in 1 tick
-        // while enemy ship crosses its trajectory vertically — CCD must intercept before OutOfBounds.
+        // while enemy ship crosses its trajectory vertically – CCD must intercept before OutOfBounds.
         WeaponTypeId railgunId = WeaponTypeId.Create("railgun");
 
         ScriptedBotCommandSource sniperBot = new ScriptedBotCommandSource()

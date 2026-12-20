@@ -9,18 +9,18 @@
    - Входные очереди потоков (`WorkerMailbox<IWorkerTask>`) разделены по ISP на `IMessageQueueWriter<T>` (для Endpoint/продюсеров) и `IMessageQueueReader<T>` (для воркера).
    - Внутренние очереди акторов (`SingleThreadMailbox<GameActorMessage>`, `QueuedBotCommandSource`) работают на обычной непотокобезопасной `Queue<T>` без объектов синхронизации ОС.
 2. **Полиморфный автомат состояния потока (`IWorkerState`, без `switch`):**
-   - `RunningWorkerState` – пачечная вычитка входной очереди + кванты справедливого кооперативного планировщика `WorkerScheduler` (активные vs ожидающие игры, таймаут сиротливых игр).
-   - `MoveToWorkerState` – перенаправление сессионных задач на целевой воркер с контролем хопов.
+   - `RunningWorkerState` – пачечная вычитка входной очереди, изоляция отказов пользовательских задач (fault isolation), кванты справедливого кооперативного планировщика `WorkerScheduler` (дедупликация активных игр, активные vs ожидающие игры, таймаут сиротливых игр) и TTL-очистка устаревших прокси миграции `_migrationProxies`.
+   - `MoveToWorkerState` – перенаправление сессионных задач и эвакуация активных игр на целевой воркер с контролем хопов.
    - `SoftStopWorkerState` – дренаж очереди и эвакуация всех игр на целевой воркер при сжатии пула (`RemoveWorkerAsync`).
    - `HardStopWorkerState` – немедленный останов с отменой оставшихся задач; возврат `null` из `ProcessIteration` завершает цикл потока.
 3. **Active Object / Deadlock-Free Migration Proxy (`BattleSessionExecutionProxy`, `GameMigrationProxy`):**
-   - Все операции сессии ставятся в очередь её текущего потока-владельца.
-   - `MigrateToAsync(targetWorker)` помещает барьерную задачу `MigrateSessionTask`: воркер-источник снимает `GameActor` с планировщика, устанавливает `GameMigrationProxy` с path-compression и лимитом хопов `MaxForwardingHops` (защита от livelock) и передаёт актора через `ForwardNonBlocking`.
-   - При переполнении целевой очереди и встречной миграции `WorkerA ↔ WorkerB` задачи буферизуются в локальном строгом FIFO `_outboundRelays` без блокировки потока – deadlock исключён.
-4. **Endpoint + Graceful Shutdown + JSON-снимок (`LEC05`):**
-   - `BattleEndpointGateway` выполняет O(1)-маршрутизацию `SessionId → IMessageQueueWriter` через IoC (`ScopedRuleContainer`) и применяет `SlidingWindowRateLimiter`.
+   - Все операции сессии ставятся в очередь её текущего потока-владельца; сообщения `SubmitFleetCommandMessage` и `AdvanceTickMessage` поддерживают проверку поколения шага `ExpectedTickGeneration` (отброс устаревших сообщений).
+   - `MigrateToAsync(targetWorker)` помещает барьерную задачу `MigrateSessionTask`: воркер-источник снимает `GameActor` с планировщика, устанавливает `GameMigrationProxy` с path-compression, TTL-истечением и лимитом хопов `MaxForwardingHops` (защита от livelock) и передаёт актора через `ForwardNonBlocking`.
+   - При переполнении целевой очереди и встречной миграции `WorkerA ↔ WorkerB` задачи буферизуются в локальном `_outboundRelays` без блокировки потока – deadlock исключён.
+4. **Endpoint + Graceful Shutdown + JSON-снимок и межпроцессная миграция (`LEC05`):**
+   - `BattleEndpointGateway` выполняет O(1)-маршрутизацию `SessionId → IMessageQueueWriter` через IoC (`ScopedRuleContainer`) и применяет `SlidingWindowRateLimiter`; для живого взаимодействия также доступен двусторонний WebSocket `/ws`, а пропускная способность `1W vs 3W` измеряется синтетическим бенчмарком `EndpointLoadBenchmark`.
    - При `ExecuteGracefulShutdownAndSnapshotAsync()` Endpoint отбрасывает пользовательские сообщения (`Endpoint.ShuttingDown`), замораживает планирование, сериализует `ServerExecutionSnapshot` (включая `ExecutedCommands`, `PendingMessages`, `PendingFleetCommands`) и мягко останавливает воркеры.
-   - `BattleExecutionServer.RestoreFromSnapshotAsync` через IoC-стратегию `"Execution.SnapshotSessionRestorer"` детерминированно воссоздаёт сессии и доигрывает бой с битовой точностью.
+   - `BattleExecutionServer.RestoreFromSnapshotAsync` через IoC-стратегию `"Execution.SnapshotSessionRestorer"` детерминированно воссоздаёт сессии и доигрывает бой с битовой точностью (включая сценарий живой миграции между двумя отдельными процессами ОС `PID A != PID B` в `CrossProcessMigrationRunner`).
 
 ## Последствия
 

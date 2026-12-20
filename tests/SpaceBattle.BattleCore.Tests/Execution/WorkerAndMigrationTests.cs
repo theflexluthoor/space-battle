@@ -709,6 +709,51 @@ public sealed class WorkerAndMigrationTests
         Assert.False(dedupScheduler.RunOneQuantum(BaseUtc));
     }
 
+    [Fact]
+    public async Task StepTickAsync_ShouldDrainPendingActorMessagesDeterministicallyBeforeStepping()
+    {
+        FixedTimeProvider clock = new(BaseUtc);
+        using BattleWorker worker = new("worker-step-drain", clock);
+
+        SessionId sessionId = SessionId.New();
+        (BattleSession session, Dictionary<FleetId, QueuedBotCommandSource> sources) =
+            ExecutionPrimitivesAndSchedulerTests.CreateTestSession(sessionId, maxTicks: 10);
+        GameActor actor = new(session, sources, BaseUtc);
+        BattleSessionExecutionProxy proxy = await BattleSessionExecutionProxy.AttachAsync(actor, worker);
+
+        FleetId fleet1 = session.Fleets[0].Id;
+        ShipId ship1 = session.Fleets[0].Ships[0].Id;
+        Primitives.Vector2D initialPosition = session.Fleets[0].Ships[0].Position;
+
+        // Hold the worker inside a control task so the queued SubmitFleetCommandMessage and StepTickAsync
+        // execute back-to-back within the same input batch before WorkerScheduler.RunOneQuantum runs.
+        using ManualResetEventSlim workerHeld = new(false);
+        using ManualResetEventSlim releaseWorker = new(false);
+
+        Task holdTask = worker.EnqueueControlTask(_ =>
+        {
+            workerHeld.Set();
+            releaseWorker.Wait(TimeSpan.FromSeconds(5));
+            Assert.True(actor.MessageWriter.TryEnqueue(
+                new SubmitFleetCommandMessage(fleet1, MoveShipCommand.Create(ship1).Value)));
+        });
+
+        Assert.True(workerHeld.Wait(TimeSpan.FromSeconds(5)));
+
+        Task<DomainResult<TickExecutionReport>> stepTask = proxy.StepTickAsync();
+        releaseWorker.Set();
+
+        await holdTask.WaitAsync(TimeSpan.FromSeconds(5));
+        DomainResult<TickExecutionReport> report = await stepTask.WaitAsync(TimeSpan.FromSeconds(5));
+
+        Assert.True(report.IsSuccess);
+        Assert.Equal(1, report.Value.TickNumber);
+        Assert.False(actor.HasPendingMessages);
+        Assert.NotEqual(initialPosition, report.Value.RadarSnapshot.Fleets[0].Ships[0].Position);
+
+        await worker.SoftStopAsync().WaitAsync(TimeSpan.FromSeconds(5));
+    }
+
     private static async Task SpinWaitUntilAsync(Func<bool> predicate, TimeSpan timeout)
     {
         DateTime deadline = DateTime.UtcNow.Add(timeout);

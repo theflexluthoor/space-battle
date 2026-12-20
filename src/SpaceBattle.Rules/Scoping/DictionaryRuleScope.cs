@@ -1,3 +1,4 @@
+using System.Collections.Frozen;
 using System.Diagnostics.CodeAnalysis;
 
 namespace SpaceBattle.Rules.Scoping;
@@ -52,5 +53,13 @@ public sealed class DictionaryRuleScope : IMutableRuleScope
         DictionaryRuleScope clone = new(newName, Parent, copied);
         configure(clone);
         return clone;
+    }
+
+    public ReadOnlyRuleScope ToReadOnly(string? newName = null)
+    {
+        return new ReadOnlyRuleScope(
+            newName ?? Name,
+            Parent,
+            _factories.ToFrozenDictionary(StringComparer.Ordinal));
     }
 }

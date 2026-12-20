@@ -72,6 +72,69 @@ public sealed class ScopedRuleContainerTests
     }
 
     [Fact]
+    public void ReadOnlyRuleScope_ShouldBeImmutableFrozenAndSafeBehindHotSwapProxy()
+    {
+        ConcurrentRuleScope root = new("root");
+        root.Register("System.Tag", static _ => "sys");
+
+        Dictionary<string, Func<object?[], object>> rawFactories = new(StringComparer.Ordinal)
+        {
+            [" Rule.Cost "] = static _ => 2,
+        };
+
+        ReadOnlyRuleScope direct = new(" frozen-direct ", root, rawFactories);
+        Assert.Equal("frozen-direct", direct.Name);
+        Assert.Same(root, direct.Parent);
+        Assert.IsNotAssignableFrom<IMutableRuleScope>(direct);
+        Assert.True(direct.TryGetFactory("Rule.Cost", out Func<object?[], object>? costFactory));
+        Assert.Equal(2, costFactory!([]));
+        Assert.False(direct.TryGetFactory("Missing.Key", out _));
+
+        // Validation guards on ReadOnlyRuleScope constructor
+        Assert.Throws<ArgumentException>(() => new ReadOnlyRuleScope(" ", root, rawFactories));
+        Assert.Throws<ArgumentNullException>(() => new ReadOnlyRuleScope("ok", root, null!));
+        Assert.Throws<ArgumentException>(() => new ReadOnlyRuleScope(
+            "ok",
+            root,
+            new Dictionary<string, Func<object?[], object>> { [" "] = static _ => 1 }));
+        Assert.Throws<ArgumentNullException>(() => new ReadOnlyRuleScope(
+            "ok",
+            root,
+            new Dictionary<string, Func<object?[], object>> { ["k"] = null! }));
+
+        // DictionaryRuleScope.ToReadOnly() default & custom name + HotSwapProxyRuleScope integration
+        DictionaryRuleScope mutable = new("base-v1", root);
+        mutable.Register("Rule.Cost", static _ => 4);
+
+        ReadOnlyRuleScope frozenSameName = mutable.ToReadOnly();
+        ReadOnlyRuleScope frozenRenamed = mutable.ToReadOnly("base-v1-frozen");
+        Assert.Throws<ArgumentException>(() => mutable.ToReadOnly(" "));
+        Assert.Equal("base-v1", frozenSameName.Name);
+        Assert.Equal("base-v1-frozen", frozenRenamed.Name);
+        Assert.Same(root, frozenSameName.Parent);
+
+        // Mutating the source DictionaryRuleScope later does NOT affect the frozen snapshot
+        mutable.Register("Rule.Cost", static _ => 99);
+        Assert.True(frozenSameName.TryGetFactory("Rule.Cost", out Func<object?[], object>? frozenFactory));
+        Assert.Equal(4, frozenFactory!([]));
+
+        HotSwapProxyRuleScope proxy = new("hot-proxy", frozenSameName);
+        using ScopedRuleContainer container = new(root);
+        StandardIoCStrategies.RegisterInto(root, container);
+        _ = container.SetCurrentScope(proxy);
+        Assert.Equal(4, container.Resolve<int>("Rule.Cost").Value);
+        Assert.Equal("sys", container.Resolve<string>("System.Tag").Value);
+
+        // IoC.Register must reject mutating ReadOnlyRuleScope
+        _ = container.SetCurrentScope(frozenSameName);
+        Action registerAttempt = container.Resolve<Action>(
+            StandardIoCStrategies.RegisterKey,
+            "Rule.Injected",
+            (Func<object?[], object>)(static _ => 1)).Value;
+        Assert.Throws<InvalidOperationException>(registerAttempt);
+    }
+
+    [Fact]
     public async Task ScopedBattleCommand_ShouldSwitchScopeTransparentlyRestoreOnFaultAndIsolateThreads()
     {
         ConcurrentRuleScope root = new("root");

@@ -754,6 +754,120 @@ public sealed class WorkerAndMigrationTests
         await worker.SoftStopAsync().WaitAsync(TimeSpan.FromSeconds(5));
     }
 
+    [Fact]
+    public async Task BattleWorker_SoftStop_ShouldIgnoreQueuedStateTransitionAndFinishCleanly()
+    {
+        FixedTimeProvider clock = new(BaseUtc);
+        using BattleWorker worker = new("worker-softstop-monotonic", clock);
+
+        using ManualResetEventSlim held = new(false);
+        using ManualResetEventSlim release = new(false);
+
+        Task blocker = worker.EnqueueControlTask(_ =>
+        {
+            held.Set();
+            release.Wait(TimeSpan.FromSeconds(5));
+        });
+        Assert.True(held.Wait(TimeSpan.FromSeconds(5)));
+
+        // Queue a stale state transition before SoftStop; during SoftStop drain it must NOT overwrite SoftStop.
+        Task staleTransition = worker.TransitionToRunningAsync();
+        Task softStop = worker.SoftStopAsync();
+        release.Set();
+
+        await Task.WhenAll(blocker, staleTransition, softStop).WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Equal(WorkerStateKind.Stopped, worker.StateKind);
+    }
+
+    [Fact]
+    public async Task BattleWorker_FlushOutboundRelays_ShouldPreservePerTargetFifoOrder()
+    {
+        FixedTimeProvider clock = new(BaseUtc);
+        WorkerOptions singleSlotOptions = WorkerOptions.Create(
+            inputQueueCapacity: 1,
+            maxInputBatchSize: 1,
+            maxMessagesPerGameQuantum: 2,
+            maxForwardingHops: 4,
+            idleWaitTimeout: TimeSpan.FromMilliseconds(2),
+            orphanIdleTimeout: TimeSpan.FromMinutes(5)).Value;
+
+        using BattleWorker sender = new("worker-fifo-sender", clock, singleSlotOptions);
+        using BattleWorker target = new("worker-fifo-target", clock, singleSlotOptions);
+
+        using ManualResetEventSlim targetHeld = new(false);
+        using ManualResetEventSlim releaseTarget = new(false);
+        Task targetBlocker = target.EnqueueControlTask(_ =>
+        {
+            targetHeld.Set();
+            releaseTarget.Wait(TimeSpan.FromSeconds(5));
+        });
+        Assert.True(targetHeld.Wait(TimeSpan.FromSeconds(5)));
+
+        // Fill target's single mailbox slot so all subsequent forwards from sender queue into _outboundRelays.
+        ProbeSessionTask slotFiller = new(SessionId.New(), 0);
+        Assert.True(target.TaskWriter.TryEnqueue(slotFiller));
+
+        List<int> executionOrder = [];
+        TaskCompletionSource firstDone = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        TaskCompletionSource secondDone = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        OrderedSessionTask firstRelay = new(SessionId.New(), 1, executionOrder, firstDone);
+        OrderedSessionTask secondRelay = new(SessionId.New(), 2, executionOrder, secondDone);
+
+        await sender.EnqueueControlTask(context =>
+        {
+            context.ForwardNonBlocking(target, firstRelay);
+            context.ForwardNonBlocking(target, secondRelay);
+        }).WaitAsync(TimeSpan.FromSeconds(5));
+
+        // Let sender execute at least one FlushOutboundRelays pass while target is still full (hits blockedTargets skip path).
+        await sender.EnqueueControlTask(static _ => { }).WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Equal(2, sender.PendingRelayCount);
+
+        releaseTarget.Set();
+        await Task.WhenAll(targetBlocker, slotFiller.ExecutedThreadTask, firstDone.Task, secondDone.Task)
+            .WaitAsync(TimeSpan.FromSeconds(5));
+
+        Assert.Equal([1, 2], executionOrder);
+
+        await sender.SoftStopAsync().WaitAsync(TimeSpan.FromSeconds(5));
+        await target.SoftStopAsync().WaitAsync(TimeSpan.FromSeconds(5));
+    }
+
+    private sealed class OrderedSessionTask : ISessionWorkerTask
+    {
+        private readonly int _sequence;
+        private readonly List<int> _orderLog;
+        private readonly TaskCompletionSource _done;
+
+        public OrderedSessionTask(SessionId targetSessionId, int sequence, List<int> orderLog, TaskCompletionSource done)
+        {
+            TargetSessionId = targetSessionId;
+            _sequence = sequence;
+            _orderLog = orderLog;
+            _done = done;
+        }
+
+        public SessionId TargetSessionId { get; }
+
+        public int HopCount => 0;
+
+        public void Execute(IWorkerExecutionContext context)
+        {
+            _orderLog.Add(_sequence);
+            _ = _done.TrySetResult();
+        }
+
+        public void Cancel(string reason)
+        {
+            _ = _done.TrySetException(new OperationCanceledException(reason));
+        }
+
+        public ISessionWorkerTask WithIncrementedHop()
+        {
+            return this;
+        }
+    }
+
     private static async Task SpinWaitUntilAsync(Func<bool> predicate, TimeSpan timeout)
     {
         DateTime deadline = DateTime.UtcNow.Add(timeout);

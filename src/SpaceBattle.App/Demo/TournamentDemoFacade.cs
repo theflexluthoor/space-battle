@@ -634,7 +634,7 @@ public sealed class TournamentDemoFacade
 
     public async Task RunPlayableWebCanvasServerAsync(int port = 0, CancellationToken cancellationToken = default)
     {
-        WebCanvasBattleHost host;
+        WebCanvasBattleHost? host = null;
         try
         {
             host = new WebCanvasBattleHost(_root, port);
@@ -642,9 +642,15 @@ public sealed class TournamentDemoFacade
         }
         catch (HttpListenerException) when (port != 0)
         {
+            host?.Dispose();
             // Fall back cleanly to an ephemeral free loopback port if requested port is busy.
             host = new WebCanvasBattleHost(_root, port: 0);
             await host.StartAsync(cancellationToken).ConfigureAwait(false);
+        }
+        catch
+        {
+            host?.Dispose();
+            throw;
         }
 
         using (host)

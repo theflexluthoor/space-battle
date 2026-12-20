@@ -464,8 +464,9 @@ public sealed class SpaceBattleCompositionRoot : IDisposable
         }.ToFrozenDictionary(StringComparer.OrdinalIgnoreCase);
 
     private readonly ConcurrentRuleScope _rootScope;
-    private readonly DictionaryRuleScope _initialBaseRulesScope;
+    private readonly ReadOnlyRuleScope _initialBaseRulesScope;
     private readonly HotSwapProxyRuleScope _hotSwapScope;
+    private readonly Lock _hotSwapLock = new();
     private readonly ShipClass _interceptorClass;
     private readonly ShipClass _cruiserClass;
     private readonly ShipClass _starfighterClass;
@@ -601,10 +602,11 @@ public sealed class SpaceBattleCompositionRoot : IDisposable
         _rootScope.Register("Commands.RotateLeft", static args => RotateShipCommand.Create((ShipId)args[0]!, RotationDirection.CounterClockwise, 1).Value);
         _rootScope.Register("Commands.RotateRight", static args => RotateShipCommand.Create((ShipId)args[0]!, RotationDirection.Clockwise, 1).Value);
 
-        _initialBaseRulesScope = new DictionaryRuleScope("BaseGameRulesScope-v1", _rootScope);
-        _initialBaseRulesScope.Register(DefaultFuelConfigIoCKey, static _ => FuelConsumptionConfig.Standard);
-        _initialBaseRulesScope.Register(DefaultMeteoriteConfigIoCKey, static _ => MeteoriteSpawnConfig.Standard);
-        _initialBaseRulesScope.Register(DefaultRefuelerConfigIoCKey, static _ => RefuelerConfig.Standard);
+        DictionaryRuleScope initialBuilderScope = new("BaseGameRulesScope-v1", _rootScope);
+        initialBuilderScope.Register(DefaultFuelConfigIoCKey, static _ => FuelConsumptionConfig.Standard);
+        initialBuilderScope.Register(DefaultMeteoriteConfigIoCKey, static _ => MeteoriteSpawnConfig.Standard);
+        initialBuilderScope.Register(DefaultRefuelerConfigIoCKey, static _ => RefuelerConfig.Standard);
+        _initialBaseRulesScope = initialBuilderScope.ToReadOnly();
 
         _hotSwapScope = new HotSwapProxyRuleScope("HotReloadProxyScope", _initialBaseRulesScope);
         Container = new ScopedRuleContainer(_rootScope);
@@ -1165,23 +1167,26 @@ public sealed class SpaceBattleCompositionRoot : IDisposable
         MeteoriteSpawnConfig? meteoriteConfig = null,
         RefuelerConfig? refuelerConfig = null)
     {
-        int nextVersion = Interlocked.Increment(ref _hotReloadVersion);
-        IRuleScope previousLayer = _hotSwapScope.Parent;
+        using (_hotSwapLock.EnterScope())
+        {
+            int nextVersion = Interlocked.Increment(ref _hotReloadVersion);
+            IRuleScope previousLayer = _hotSwapScope.Parent;
 
-        FuelConsumptionConfig effectiveFuel = fuelConfig
-            ?? (ResolveFromScopeOrDefault(previousLayer, DefaultFuelConfigIoCKey, FuelConsumptionConfig.Standard));
-        MeteoriteSpawnConfig effectiveMeteor = meteoriteConfig
-            ?? (ResolveFromScopeOrDefault(previousLayer, DefaultMeteoriteConfigIoCKey, MeteoriteSpawnConfig.Standard));
-        RefuelerConfig effectiveRefueler = refuelerConfig
-            ?? (ResolveFromScopeOrDefault(previousLayer, DefaultRefuelerConfigIoCKey, RefuelerConfig.Standard));
+            FuelConsumptionConfig effectiveFuel = fuelConfig
+                ?? (ResolveFromScopeOrDefault(previousLayer, DefaultFuelConfigIoCKey, FuelConsumptionConfig.Standard));
+            MeteoriteSpawnConfig effectiveMeteor = meteoriteConfig
+                ?? (ResolveFromScopeOrDefault(previousLayer, DefaultMeteoriteConfigIoCKey, MeteoriteSpawnConfig.Standard));
+            RefuelerConfig effectiveRefueler = refuelerConfig
+                ?? (ResolveFromScopeOrDefault(previousLayer, DefaultRefuelerConfigIoCKey, RefuelerConfig.Standard));
 
-        DictionaryRuleScope nextLayer = new($"BaseGameRulesScope-v{nextVersion}", _rootScope);
-        nextLayer.Register(DefaultFuelConfigIoCKey, _ => effectiveFuel);
-        nextLayer.Register(DefaultMeteoriteConfigIoCKey, _ => effectiveMeteor);
-        nextLayer.Register(DefaultRefuelerConfigIoCKey, _ => effectiveRefueler);
+            DictionaryRuleScope nextLayer = new($"BaseGameRulesScope-v{nextVersion}", _rootScope);
+            nextLayer.Register(DefaultFuelConfigIoCKey, _ => effectiveFuel);
+            nextLayer.Register(DefaultMeteoriteConfigIoCKey, _ => effectiveMeteor);
+            nextLayer.Register(DefaultRefuelerConfigIoCKey, _ => effectiveRefueler);
 
-        _hotSwapScope.SwapTarget(nextLayer);
-        return nextVersion;
+            _hotSwapScope.SwapTarget(nextLayer.ToReadOnly());
+            return nextVersion;
+        }
     }
 
     public void Dispose()

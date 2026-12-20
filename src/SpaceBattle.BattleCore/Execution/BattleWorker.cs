@@ -28,6 +28,7 @@ public sealed class BattleWorker : IWorkerExecutionContext, IDisposable
     private int _activeMigrationProxyCount;
     private int _threadId;
     private bool _schedulingSuspended;
+    private int _softStopRequested;
     private int _hardStopRequested;
     private int _isEvacuating;
     private int _disposed;
@@ -136,7 +137,8 @@ public sealed class BattleWorker : IWorkerExecutionContext, IDisposable
             _ = Interlocked.Exchange(ref _isEvacuating, 1);
         }
 
-        RequestStateTransition(WorkerStates.CreateSoftStop(evacuationTarget));
+        _ = Interlocked.Exchange(ref _softStopRequested, 1);
+        Volatile.Write(ref _pendingStateTransition, WorkerStates.CreateSoftStop(evacuationTarget));
         _inputMailbox.CompleteAdding();
         await _stoppedSignal.Task.ConfigureAwait(false);
     }
@@ -184,6 +186,11 @@ public sealed class BattleWorker : IWorkerExecutionContext, IDisposable
     public void RequestStateTransition(IWorkerState nextState)
     {
         ArgumentNullException.ThrowIfNull(nextState);
+        if (Volatile.Read(ref _softStopRequested) != 0)
+        {
+            return;
+        }
+
         Volatile.Write(ref _pendingStateTransition, nextState);
     }
 
@@ -353,6 +360,7 @@ public sealed class BattleWorker : IWorkerExecutionContext, IDisposable
         }
 
         IReadOnlyList<OutboundRelayItem> snapshot = _outboundRelays.DrainAll();
+        HashSet<BattleWorker> blockedTargets = new(ReferenceEqualityComparer.Instance);
         bool flushedAny = false;
 
         for (int index = 0; index < snapshot.Count; index++)
@@ -365,12 +373,19 @@ public sealed class BattleWorker : IWorkerExecutionContext, IDisposable
                 continue;
             }
 
+            if (blockedTargets.Contains(item.TargetWorker))
+            {
+                _ = _outboundRelays.TryEnqueue(item);
+                continue;
+            }
+
             if (item.TargetWorker.TaskWriter.TryEnqueue(item.Task))
             {
                 flushedAny = true;
             }
             else
             {
+                _ = blockedTargets.Add(item.TargetWorker);
                 _ = _outboundRelays.TryEnqueue(item);
             }
         }

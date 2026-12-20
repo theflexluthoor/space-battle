@@ -211,8 +211,21 @@ public sealed class WebCanvasBattleHost : IDisposable
 
     public async Task StartAsync(CancellationToken cancellationToken = default)
     {
-        await InitializeBattleAsync(cancellationToken).ConfigureAwait(false);
         _listener.Start();
+        try
+        {
+            await InitializeBattleAsync(cancellationToken).ConfigureAwait(false);
+        }
+        catch
+        {
+            if (_listener.IsListening)
+            {
+                _listener.Stop();
+            }
+
+            throw;
+        }
+
         _serverLoopTask = Task.Run(() => AcceptHttpLoopAsync(_lifetimeCts.Token), CancellationToken.None);
         _simulationLoopTask = Task.Run(() => RunSimulationLoopAsync(_lifetimeCts.Token), CancellationToken.None);
     }
@@ -654,6 +667,21 @@ public sealed class WebCanvasBattleHost : IDisposable
         catch (ObjectDisposedException)
         {
             // Listener shutting down.
+        }
+        catch (Exception ex)
+        {
+            try
+            {
+                string errorJson = JsonSerializer.Serialize(
+                    new { ok = false, message = ex.Message },
+                    WebJsonOptions);
+                await WriteTextResponseAsync(context.Response, 500, "application/json; charset=utf-8", errorJson)
+                    .ConfigureAwait(false);
+            }
+            catch (Exception)
+            {
+                SafeAbortResponse(context.Response);
+            }
         }
     }
 
@@ -1600,18 +1628,10 @@ public sealed class WebCanvasBattleHost : IDisposable
 
     private async Task HandleCoursePatternsAsync(HttpListenerContext context, CancellationToken cancellationToken)
     {
+        _ = cancellationToken;
         int moveCost = ParseIntOrDefault(context.Request.QueryString["moveCost"], defaultValue: 3, minValue: 1, maxValue: 10);
-        CoursePatternsReport report;
-
-        await _sessionGate.WaitAsync(cancellationToken).ConfigureAwait(false);
-        try
-        {
-            report = CoursePatternsShowcase.ExecuteLiveVerification(_root, moveCost);
-        }
-        finally
-        {
-            _ = _sessionGate.Release();
-        }
+        using SpaceBattleCompositionRoot isolatedRoot = new(_root.TimeProvider, _root.SeasonId);
+        CoursePatternsReport report = CoursePatternsShowcase.ExecuteLiveVerification(isolatedRoot, moveCost);
 
         string json = JsonSerializer.Serialize(
             new
@@ -2137,14 +2157,19 @@ public sealed class WebCanvasBattleHost : IDisposable
             else
             {
                 PlayerId playerId = PlayerId.From(parsedGuid);
-                PlayerProfile? profile = _root.ProfileRepository.FindById(playerId);
-                if (profile is null)
+                PlayerRatedMatchHistory? history = _root.ProfileRepository.ExecuteAtomic(
+                    playerId,
+                    repo =>
+                    {
+                        PlayerProfile? profile = repo.FindById(playerId);
+                        return profile is null ? null : PlayerRatedMatchHistory.FromProfile(profile);
+                    });
+                if (history is null)
                 {
                     payload = new { ok = false, message = "Профиль игрока пока не найден в текущем сезоне." };
                 }
                 else
                 {
-                    PlayerRatedMatchHistory history = PlayerRatedMatchHistory.FromProfile(profile);
                     List<object> entries = new(history.Entries.Count);
                     for (int i = 0; i < history.Entries.Count; i++)
                     {
@@ -2982,8 +3007,10 @@ public sealed class WebCanvasBattleHost : IDisposable
         for (int i = 0; i < snapshot.Entries.Length; i++)
         {
             LeaderboardEntry entry = snapshot.Entries[i];
-            PlayerProfile? profile = _root.ProfileRepository.FindById(entry.PlayerId);
-            string profileStatus = profile?.Status.ToString() ?? (entry.IsDeactivated ? "Deactivated" : "Active");
+            PlayerProfileStatus? atomicStatus = _root.ProfileRepository.ExecuteAtomic(
+                entry.PlayerId,
+                repo => repo.FindById(entry.PlayerId)?.Status);
+            string profileStatus = atomicStatus?.ToString() ?? (entry.IsDeactivated ? "Deactivated" : "Active");
             entries.Add(new
             {
                 rank = entry.Rank,

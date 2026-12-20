@@ -441,8 +441,9 @@ public sealed class SpaceBattleCompositionRoot : IDisposable
     public static readonly WeaponTypeId RapidPlasmaId = WeaponTypeId.Create("rapid-plasma");
     public static readonly WeaponTypeId RtLaserId = WeaponTypeId.Create("rt-laser");
     public static readonly WeaponTypeId RtTorpedoId = WeaponTypeId.Create("rt-torpedo");
+    public const double RealTimeFogVisionRadius = 64.0;
     public static readonly SectorBounds StandardArenaBounds = SectorBounds.Create(minX: 0.0, maxX: 100.0, minY: 0.0, maxY: 60.0).Value;
-    public static readonly SectorBounds RealTimeArenaBounds = SectorBounds.Create(minX: 0.0, maxX: 144.0, minY: 0.0, maxY: 81.0).Value;
+    public static readonly SectorBounds RealTimeArenaBounds = SectorBounds.Create(minX: 0.0, maxX: 192.0, minY: 0.0, maxY: 108.0).Value;
 
     private static readonly FrozenDictionary<string, ShipClassId> RealTimeClassMap =
         new Dictionary<string, ShipClassId>(StringComparer.OrdinalIgnoreCase)
@@ -949,26 +950,26 @@ public sealed class SpaceBattleCompositionRoot : IDisposable
             moveCost: 1,
             rotateCostPerStep: resolved.RotateCostsFuel ? 1 : 0).Value;
         MeteoriteSpawnConfig rtMeteor = MeteoriteSpawnConfig.Create(
-            spawnIntervalTicks: 32,
-            maxActiveMeteorites: 6,
-            minSpeed: 0.38,
-            maxSpeed: 0.92,
-            minRadius: 2.4,
-            maxRadius: 4.8,
+            spawnIntervalTicks: 26,
+            maxActiveMeteorites: 8,
+            minSpeed: 0.42,
+            maxSpeed: 1.02,
+            minRadius: 2.6,
+            maxRadius: 5.0,
             minImpactForce: 24.0,
             maxImpactForce: 105.0).Value;
         RefuelerConfig rtRefueler = RefuelerConfig.Create(
             fuelCapacity: 400,
-            dockingRadius: 13.0,
-            speed: 1.9,
+            dockingRadius: 14.5,
+            speed: 2.2,
             transferPortion: 50,
             lowFuelThresholdRatio: 0.55,
-            maxApproachTicks: 36,
+            maxApproachTicks: 44,
             cooldownTicks: 12).Value;
 
         RulePluginSelection selection = resolved.PluginSelection ?? (withRulePlugins ? RulePluginSelection.All : RulePluginSelection.None);
         SensorProfile? sensorProfile = resolved.FogOfWar
-            ? SensorProfile.Create(visionRadius: 48.0, refreshIntervalTicks: 2).Value
+            ? SensorProfile.Create(visionRadius: RealTimeFogVisionRadius, refreshIntervalTicks: 2).Value
             : null;
         DamageModelConfig? damageConfig = resolved.ArmorPiercing
             ? DamageModelConfig.Create(shieldMultiplier: 1.0, hullMultiplier: 1.0, shieldPenetrationRatio: 0.35).Value

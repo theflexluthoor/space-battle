@@ -307,8 +307,8 @@ public sealed class EndToEndIntegrationTests
                 Assert.Equal("worker-1", doc.RootElement.GetProperty("workerId").GetString());
                 initialSessionId = doc.RootElement.GetProperty("sessionId").GetString()!;
                 Assert.Equal(32, initialSessionId.Length);
-                Assert.Equal(144.0, doc.RootElement.GetProperty("bounds").GetProperty("width").GetDouble());
-                Assert.Equal(81.0, doc.RootElement.GetProperty("bounds").GetProperty("height").GetDouble());
+                Assert.Equal(SpaceBattleCompositionRoot.RealTimeArenaBounds.Width, doc.RootElement.GetProperty("bounds").GetProperty("width").GetDouble());
+                Assert.Equal(SpaceBattleCompositionRoot.RealTimeArenaBounds.Height, doc.RootElement.GetProperty("bounds").GetProperty("height").GetDouble());
                 AssertUniqueFullEntityIds(doc.RootElement);
                 Assert.True(doc.RootElement.GetProperty("rulesEnabled").GetBoolean());
                 Assert.Equal(5, doc.RootElement.GetProperty("activePlugins").GetArrayLength());
@@ -891,7 +891,7 @@ public sealed class EndToEndIntegrationTests
             {
                 JsonElement rootEl = fogStateDoc.RootElement;
                 Assert.True(rootEl.GetProperty("fogOfWar").GetBoolean());
-                Assert.Equal(48.0, rootEl.GetProperty("visionRadius").GetDouble(), 3);
+                Assert.Equal(SpaceBattleCompositionRoot.RealTimeFogVisionRadius, rootEl.GetProperty("visionRadius").GetDouble(), 3);
                 Assert.Equal("rt-laser", rootEl.GetProperty("activeWeapon").GetString());
                 JsonElement ships = rootEl.GetProperty("ships");
                 Assert.Equal(2, ships.GetArrayLength());

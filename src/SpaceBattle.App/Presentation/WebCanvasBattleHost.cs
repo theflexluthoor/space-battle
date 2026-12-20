@@ -2790,7 +2790,7 @@ public sealed class WebCanvasBattleHost : IDisposable
             {
                 RefuelerTelemetry unit = ruleSnap.Refuelers.Refuelers[i];
                 int fleetIdx = radar.Fleets.Count > 0 && unit.FleetId == radar.Fleets[0].FleetId ? 0 : 1;
-                if (applyFogFilter && fleetIdx > 0 && !IsWithinFriendlySensors(unit.Position, radar.Fleets[0].Ships, 48.0))
+                if (applyFogFilter && fleetIdx > 0 && !IsWithinFriendlySensors(unit.Position, radar.Fleets[0].Ships, SpaceBattleCompositionRoot.RealTimeFogVisionRadius))
                 {
                     continue;
                 }
@@ -2899,7 +2899,7 @@ public sealed class WebCanvasBattleHost : IDisposable
             enemyAi = _enemyAiType,
             twoVsTwo = _twoVsTwo,
             fogOfWar = _fogOfWar,
-            visionRadius = _fogOfWar ? 48.0 : 0.0,
+            visionRadius = _fogOfWar ? SpaceBattleCompositionRoot.RealTimeFogVisionRadius : 0.0,
             armorPiercing = _armorPiercing,
             rotateCostsFuel = _rotateCostsFuel,
             activeWeapon = _activeWeaponId.Value,
@@ -3339,7 +3339,7 @@ public sealed class WebCanvasBattleHost : IDisposable
   * { box-sizing: border-box; font-family: 'Segoe UI', system-ui, -apple-system, sans-serif; user-select: none; }
   html, body { margin: 0; padding: 0; color: var(--text); background: var(--bg); }
   body {
-    height: 100dvh; overflow: hidden; display: flex; flex-direction: column; padding: 8px 12px; gap: 8px;
+    height: 100dvh; overflow: hidden; display: flex; flex-direction: column; padding: 6px 10px; gap: 6px;
     background:
       radial-gradient(ellipse at 16% 18%, rgba(56,189,248,0.10), transparent 46%),
       radial-gradient(ellipse at 86% 84%, rgba(244,63,94,0.09), transparent 44%),
@@ -3444,15 +3444,15 @@ public sealed class WebCanvasBattleHost : IDisposable
   button.sm { padding: 3px 7px; font-size: 11px; border-radius: 6px; }
 
   .layout {
-    flex: 1 1 0; min-height: 0; display: grid; grid-template-columns: minmax(0, 1fr) 316px;
-    grid-template-rows: minmax(0, 1fr); gap: 10px;
+    flex: 1 1 0; min-height: 0; display: grid; grid-template-columns: minmax(0, 1fr) 288px;
+    grid-template-rows: minmax(0, 1fr); gap: 8px;
   }
   .card {
     background: var(--panel); border: 1px solid var(--border); border-radius: 12px;
     box-shadow: 0 16px 38px rgba(0,0,0,0.52);
   }
   .arena-card {
-    display: flex; flex-direction: column; min-height: 0; min-width: 0; padding: 9px; gap: 7px;
+    display: flex; flex-direction: column; min-height: 0; min-width: 0; padding: 7px; gap: 6px;
   }
   .canvas-stage {
     flex: 1 1 0; min-height: 0; min-width: 0; container-type: size; display: grid; place-items: center;
@@ -3472,7 +3472,28 @@ public sealed class WebCanvasBattleHost : IDisposable
     background: rgba(56, 189, 248, 0.08); border: 1px solid rgba(56, 189, 248, 0.22);
     font-size: 12px; color: #bae6fd; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
   }
-  .toolbar { flex: 0 0 auto; display: flex; flex-wrap: wrap; gap: 5px; }
+  .toolbar { flex: 0 0 auto; display: flex; flex-wrap: wrap; align-items: center; gap: 4px; }
+  .toolbar-sep { width: 1px; height: 18px; background: #1f3559; margin: 0 2px; }
+  .side-details {
+    background: rgba(5, 10, 22, 0.88); border: 1px solid #1b3052; border-radius: 9px;
+    margin-bottom: 7px; overflow: hidden;
+  }
+  .side-details summary {
+    cursor: pointer; list-style: none; padding: 6px 9px; font-size: 10.5px; font-weight: 700;
+    text-transform: uppercase; letter-spacing: 0.9px; color: #cbd5e1;
+    display: flex; align-items: center; justify-content: space-between;
+  }
+  .side-details summary::-webkit-details-marker { display: none; }
+  .side-details summary::after { content: '▸'; color: var(--cyan); font-size: 11px; transition: transform 0.14s; }
+  .side-details[open] summary::after { transform: rotate(90deg); }
+  .side-details[open] summary { border-bottom: 1px solid #162642; }
+  .side-details-body { padding: 7px 8px; display: flex; flex-direction: column; gap: 6px; }
+  .flight-pad { display: grid; grid-template-columns: repeat(2, 1fr); gap: 4px; }
+  .section-row {
+    display: flex; align-items: center; justify-content: space-between; gap: 6px; margin: 6px 0 4px;
+  }
+  .section-row .section-title { margin: 0; }
+  .section-mini-actions { display: flex; gap: 4px; }
   button {
     background: #101c31; color: var(--text); border: 1px solid #263d63; border-radius: 8px;
     padding: 5px 9px; cursor: pointer; font-size: 12px; font-weight: 600;
@@ -3636,68 +3657,80 @@ public sealed class WebCanvasBattleHost : IDisposable
         </div>
         <div class="banner" id="banner">Подключение к BattleExecutionServer...</div>
         <div class="toolbar">
-          <button tabindex="-1" class="primary" id="btn-move" onpointerdown="event.preventDefault(); setHoldButton('thrust', true)" onpointerup="setHoldButton('thrust', false)" onpointerleave="setHoldButton('thrust', false)" onpointercancel="setHoldButton('thrust', false)">▲ Газ (W/Ц)</button>
-          <button tabindex="-1" id="btn-left" onpointerdown="event.preventDefault(); setHoldButton('left', true)" onpointerup="setHoldButton('left', false)" onpointerleave="setHoldButton('left', false)" onpointercancel="setHoldButton('left', false)">↺ Лево (A/Ф)</button>
-          <button tabindex="-1" id="btn-right" onpointerdown="event.preventDefault(); setHoldButton('right', true)" onpointerup="setHoldButton('right', false)" onpointerleave="setHoldButton('right', false)" onpointercancel="setHoldButton('right', false)">↻ Право (D/В)</button>
-          <button tabindex="-1" class="fire" id="btn-fire" onpointerdown="event.preventDefault(); setHoldButton('fire', true)" onpointerup="setHoldButton('fire', false)" onpointerleave="setHoldButton('fire', false)" onpointercancel="setHoldButton('fire', false)">★ ОГОНЬ (Space/А)</button>
           <button tabindex="-1" class="wpn-btn active" id="btn-wpn-plasma" onclick="selectWeapon('rapid-plasma', this)" title="Rapid Plasma: урон 24, скор. 4.0, КД 4">[1] Плазма</button>
           <button tabindex="-1" class="wpn-btn" id="btn-wpn-laser" onclick="selectWeapon('rt-laser', this)" title="Pulse Laser: урон 14, скор. 5.8, КД 2">[2] Лазер</button>
           <button tabindex="-1" class="wpn-btn" id="btn-wpn-torpedo" onclick="selectWeapon('rt-torpedo', this)" title="Heavy Torpedo: урон 48, скор. 2.8, КД 8">[3] Торпеда</button>
-          <button tabindex="-1" class="accent" onclick="migrateThread(this)">⇄ Поток (M/Ь)</button>
-          <button tabindex="-1" onclick="scaleWorkers('add', null, this)" title="Добавить воркер в пул">+W</button>
-          <button tabindex="-1" onclick="scaleWorkers('remove', null, this)" title="Убрать воркер (с эвакуацией)">−W</button>
-          <button tabindex="-1" onclick="runLiveSnapshot(this, false)" title="JSON-снимок -> Рестарт сервера -> Продолжить">📸 JSON</button>
-          <button tabindex="-1" onclick="controlOp('pause', this)" id="btn-pause">Пауза (P/З)</button>
+          <span class="toolbar-sep"></span>
+          <button tabindex="-1" class="accent" onclick="migrateThread(this)">⇄ Поток (M)</button>
+          <button tabindex="-1" onclick="controlOp('pause', this)" id="btn-pause">Пауза (P)</button>
           <button tabindex="-1" onclick="restartBattle({mode: currentHuman ? 'bots' : 'human'}, this)" id="btn-mode">Режим: Ты vs ИИ</button>
           <button tabindex="-1" class="rules-on" onclick="restartBattle({rules: currentRules ? 'off' : 'on'}, this)" id="btn-rules">RuleBus: ON</button>
           <button tabindex="-1" class="gold" id="btn-publish-arena" onclick="publishArenaFromToolbar(this)" disabled title="Опубликовать завершённый бой Арены в Турнир (Контекст 5)">🏆 В Турнир</button>
-          <button tabindex="-1" onclick="restartBattle({}, this)">↻ Рестарт (R/К)</button>
-          <button tabindex="-1" class="fs-btn" onclick="toggleFullscreen(this)" id="btn-fs">⛶ Полный экран (V/М)</button>
+          <button tabindex="-1" onclick="restartBattle({}, this)">↻ Рестарт (R)</button>
+          <button tabindex="-1" class="fs-btn" onclick="toggleFullscreen(this)" id="btn-fs">⛶ Полный экран (V)</button>
         </div>
       </div>
 
       <div class="card side-card">
-        <div class="section-title" style="margin-top:0">Управление (RU и EN)</div>
-        <div class="guide">
-          • <b>Плавный полёт:</b> зажимай вместе <kbd>W</kbd>/<kbd>Ц</kbd>/<kbd>↑</kbd> (тяга), <kbd>A</kbd>/<kbd>Ф</kbd> и <kbd>D</kbd>/<kbd>В</kbd> (плавный вираж 48 курсов) и <kbd>Space</kbd>/<kbd>А</kbd> (торпеды).<br/>
-          • <b>Орбитальные танкеры:</b> бирюзовый заправляет твой истребитель, янтарно-алый – вражеский.<br/>
-          • <kbd>V</kbd>/<kbd>М</kbd> – полный экран, <kbd>M</kbd>/<kbd>Ь</kbd> – перенос потока, <kbd>P</kbd>/<kbd>З</kbd> – пауза, <kbd>R</kbd>/<kbd>К</kbd> – рестарт.
+        <details class="side-details">
+          <summary>Управление (RU/EN) · W/A/D + Space</summary>
+          <div class="side-details-body">
+            <div class="guide">
+              • <b>Полёт:</b> <kbd>W</kbd>/<kbd>Ц</kbd>/<kbd>↑</kbd> (тяга), <kbd>A</kbd>/<kbd>Ф</kbd> и <kbd>D</kbd>/<kbd>В</kbd> (48 курсов), <kbd>Space</kbd>/<kbd>А</kbd> (огонь), <kbd>1–3</kbd> (оружие).<br/>
+              • <b>Горячие клавиши:</b> <kbd>V</kbd>/<kbd>М</kbd> – полный экран, <kbd>M</kbd>/<kbd>Ь</kbd> – поток, <kbd>P</kbd>/<kbd>З</kbd> – пауза, <kbd>R</kbd>/<kbd>К</kbd> – рестарт.
+            </div>
+            <div class="flight-pad">
+              <button tabindex="-1" class="primary sm" id="btn-move" onpointerdown="event.preventDefault(); setHoldButton('thrust', true)" onpointerup="setHoldButton('thrust', false)" onpointerleave="setHoldButton('thrust', false)" onpointercancel="setHoldButton('thrust', false)">▲ Газ (W/Ц)</button>
+              <button tabindex="-1" class="fire sm" id="btn-fire" onpointerdown="event.preventDefault(); setHoldButton('fire', true)" onpointerup="setHoldButton('fire', false)" onpointerleave="setHoldButton('fire', false)" onpointercancel="setHoldButton('fire', false)">★ ОГОНЬ (Space)</button>
+              <button tabindex="-1" class="sm" id="btn-left" onpointerdown="event.preventDefault(); setHoldButton('left', true)" onpointerup="setHoldButton('left', false)" onpointerleave="setHoldButton('left', false)" onpointercancel="setHoldButton('left', false)">↺ Лево (A/Ф)</button>
+              <button tabindex="-1" class="sm" id="btn-right" onpointerdown="event.preventDefault(); setHoldButton('right', true)" onpointerup="setHoldButton('right', false)" onpointerleave="setHoldButton('right', false)" onpointercancel="setHoldButton('right', false)">↻ Право (D/В)</button>
+            </div>
+          </div>
+        </details>
+        <details class="side-details">
+          <summary>Тактическая настройка (3+4)</summary>
+          <div class="side-details-body">
+            <div class="cfg-row">
+              <select id="cfg-ship-class" class="cfg-select" title="Класс твоего корабля (ShipClassCatalog)">
+                <option value="starfighter">Starfighter (Баланс)</option>
+                <option value="interceptor">Interceptor (Быстрый)</option>
+                <option value="cruiser">Cruiser (Бронированный)</option>
+              </select>
+              <select id="cfg-enemy-ai" class="cfg-select" title="Стратегия ИИ противника (Strategy/LSP)">
+                <option value="ace">ИИ: ArenaAce</option>
+                <option value="hunter">ИИ: Hunter</option>
+                <option value="kiter">ИИ: Kiter</option>
+                <option value="sniper">ИИ: Sniper</option>
+              </select>
+            </div>
+            <div class="cfg-row">
+              <select id="cfg-format" class="cfg-select" title="Формат боя">
+                <option value="1v1">Формат: 1×1 Дуэль</option>
+                <option value="2v2">Формат: 2×2 (с ведомым)</option>
+              </select>
+              <button tabindex="-1" class="primary sm" onclick="applyTacticalConfig(this)">▶ Применить бой</button>
+            </div>
+            <div class="cfg-checks">
+              <label title="Flow 3.12: серверный радар PeriodicSensorPolicy (радиус 64u)"><input type="checkbox" id="cfg-fog" /> Туман 3.12</label>
+              <label title="Flow 3.9: ShieldFirstDamageModel (35% бронебойность)"><input type="checkbox" id="cfg-piercing" /> Пробитие 3.9</label>
+              <label title="Flow 4.2: расход топлива на поворот"><input type="checkbox" id="cfg-rot-fuel" /> Поворот=Топл.</label>
+            </div>
+            <div class="cfg-checks" title="Flow 4.7: независимое подключение плагинов RuleBus">
+              <label><input type="checkbox" id="cfg-p-fuel" checked /> Fuel</label>
+              <label><input type="checkbox" id="cfg-p-ammo" checked /> Ammo</label>
+              <label><input type="checkbox" id="cfg-p-meteor" checked /> Meteorites</label>
+              <label><input type="checkbox" id="cfg-p-refuel" checked /> Refueler</label>
+            </div>
+          </div>
+        </details>
+        <div class="section-row">
+          <div class="section-title">Пул воркеров (клик – перенос)</div>
+          <div class="section-mini-actions">
+            <button tabindex="-1" class="sm" onclick="scaleWorkers('add', null, this)" title="Добавить воркер в пул">+W</button>
+            <button tabindex="-1" class="sm" onclick="scaleWorkers('remove', null, this)" title="Убрать воркер (с эвакуацией)">−W</button>
+            <button tabindex="-1" class="sm" onclick="runLiveSnapshot(this, false)" title="JSON-снимок -> Рестарт сервера -> Продолжить">📸 JSON</button>
+          </div>
         </div>
-        <div class="section-title">Тактическая настройка (Контексты 3+4)</div>
-        <div class="cfg-box">
-          <div class="cfg-row">
-            <select id="cfg-ship-class" class="cfg-select" title="Класс твоего корабля (ShipClassCatalog)">
-              <option value="starfighter">Starfighter (Баланс)</option>
-              <option value="interceptor">Interceptor (Быстрый)</option>
-              <option value="cruiser">Cruiser (Бронированный)</option>
-            </select>
-            <select id="cfg-enemy-ai" class="cfg-select" title="Стратегия ИИ противника (Strategy/LSP)">
-              <option value="ace">ИИ: ArenaAce</option>
-              <option value="hunter">ИИ: Hunter</option>
-              <option value="kiter">ИИ: Kiter</option>
-              <option value="sniper">ИИ: Sniper</option>
-            </select>
-          </div>
-          <div class="cfg-row">
-            <select id="cfg-format" class="cfg-select" title="Формат боя">
-              <option value="1v1">Формат: 1×1 Дуэль</option>
-              <option value="2v2">Формат: 2×2 (с ведомым)</option>
-            </select>
-            <button tabindex="-1" class="primary sm" onclick="applyTacticalConfig(this)">▶ Применить бой</button>
-          </div>
-          <div class="cfg-checks">
-            <label title="Flow 3.12: серверный радар PeriodicSensorPolicy (радиус 48u)"><input type="checkbox" id="cfg-fog" /> Туман 3.12</label>
-            <label title="Flow 3.9: ShieldFirstDamageModel (35% бронебойность)"><input type="checkbox" id="cfg-piercing" /> Пробитие 3.9</label>
-            <label title="Flow 4.2: расход топлива на поворот"><input type="checkbox" id="cfg-rot-fuel" /> Поворот=Топл.</label>
-          </div>
-          <div class="cfg-checks" title="Flow 4.7: независимое подключение плагинов RuleBus">
-            <label><input type="checkbox" id="cfg-p-fuel" checked /> Fuel</label>
-            <label><input type="checkbox" id="cfg-p-ammo" checked /> Ammo</label>
-            <label><input type="checkbox" id="cfg-p-meteor" checked /> Meteorites</label>
-            <label><input type="checkbox" id="cfg-p-refuel" checked /> Refueler</label>
-          </div>
-        </div>
-        <div class="section-title">Пул воркеров (клик – перенос)</div>
         <div class="worker-chips" id="arena-workers-bar"></div>
         <div class="section-title">Корабли и ресурсы</div>
         <div id="ships-panel"></div>
@@ -3908,6 +3941,7 @@ const dom = {
 let activeTab = 'arena';
 let ocpLoadedOnce = false;
 let lastWorkersKey = '';
+let lastSyncedConfigSessionId = '';
 
 function syncCanvasResolution() {
   // Cap DPR at 1.5 (exact native 1920x1080 on 1080p fullscreen, avoids wasteful 2560x1440 fill-rate spikes)
@@ -5416,6 +5450,7 @@ function drawArena(now, dt, t) {
   const b = state.bounds;
   const scaleX = LOGICAL_W / Math.max(b.width, 1);
   const scaleY = LOGICAL_H / Math.max(b.height, 1);
+  const entityScale = Math.min(1, 144 / Math.max(b.width, 1));
 
   ctx.fillStyle = 'rgba(148, 163, 184, 0.34)';
   ctx.font = '10px Consolas, monospace';
@@ -5522,6 +5557,7 @@ function drawArena(now, dt, t) {
 
     ctx.save();
     ctx.translate(rx, ry);
+    ctx.scale(entityScale, entityScale);
     drawRefuelerTanker(now, r, refAng, moved);
     ctx.restore();
   }
@@ -5533,8 +5569,8 @@ function drawArena(now, dt, t) {
     const isFriendly = (link.fleetIndex !== undefined) ? (link.fleetIndex === 0) : (refInfo ? refInfo.isFriendly : true);
     let fx, fy;
     if (refInfo) {
-      fx = refInfo.rx + Math.cos(-refInfo.refAng) * 19.5;
-      fy = refInfo.ry + Math.sin(-refInfo.refAng) * 19.5;
+      fx = refInfo.rx + Math.cos(-refInfo.refAng) * (19.5 * entityScale);
+      fy = refInfo.ry + Math.sin(-refInfo.refAng) * (19.5 * entityScale);
     } else {
       [fx, fy] = toScreen(b, link.fromX, link.fromY);
     }
@@ -5655,9 +5691,9 @@ function drawArena(now, dt, t) {
     // Subtle shield dome arc proportional to shield %
     if (sh.shield > 0) {
       const shFrac = sh.shield / Math.max(sh.maxShield, 1);
-      const pulse = 26 + Math.sin(now * 0.0065) * 0.9;
+      const pulse = (26 + Math.sin(now * 0.0065) * 0.9) * entityScale;
       ctx.strokeStyle = isFriendly ? 'rgba(56, 189, 248, 0.44)' : 'rgba(251, 113, 133, 0.40)';
-      ctx.lineWidth = 1.8;
+      ctx.lineWidth = 1.6;
       ctx.beginPath();
       ctx.arc(sx, sy, pulse, -Math.PI / 2, -Math.PI / 2 + Math.PI * 2 * shFrac);
       ctx.stroke();
@@ -5668,9 +5704,9 @@ function drawArena(now, dt, t) {
     const readyFrac = 1 - Math.min(1, (state.cooldownRemaining || 0) / cdMax);
     if (isFriendly && state.humanMode) {
       ctx.strokeStyle = readyFrac >= 1 ? 'rgba(52, 211, 153, 0.62)' : 'rgba(251, 191, 36, 0.52)';
-      ctx.lineWidth = 1.5;
+      ctx.lineWidth = 1.4;
       ctx.beginPath();
-      ctx.arc(sx, sy, 31, Math.PI * 0.72, Math.PI * 0.72 + Math.PI * 1.56 * readyFrac);
+      ctx.arc(sx, sy, 31 * entityScale, Math.PI * 0.72, Math.PI * 0.72 + Math.PI * 1.56 * readyFrac);
       ctx.stroke();
     }
 
@@ -5678,9 +5714,9 @@ function drawArena(now, dt, t) {
     if (lowFuel && isFriendly && state.humanMode) {
       const fa = 0.45 + 0.45 * Math.sin(now * 0.012);
       ctx.strokeStyle = `rgba(251, 191, 36, ${fa.toFixed(2)})`;
-      ctx.lineWidth = 1.5;
+      ctx.lineWidth = 1.4;
       ctx.setLineDash([4, 4]);
-      ctx.beginPath(); ctx.arc(sx, sy, 35, 0, Math.PI * 2); ctx.stroke();
+      ctx.beginPath(); ctx.arc(sx, sy, 35 * entityScale, 0, Math.PI * 2); ctx.stroke();
       ctx.setLineDash([]);
     }
 
@@ -5703,6 +5739,7 @@ function drawArena(now, dt, t) {
     ctx.save();
     ctx.translate(sx, sy);
     ctx.rotate(-iAng);
+    ctx.scale(entityScale, entityScale);
 
     // Calibrated tactical laser aiming reticle for human pilot
     if (isFriendly && state.humanMode) {
@@ -5729,14 +5766,14 @@ function drawArena(now, dt, t) {
     ctx.restore();
 
     // Compact tactical callsign & micro hull/shield bar
-    ctx.font = 'bold 11px "Segoe UI", sans-serif';
+    ctx.font = 'bold 10.5px "Segoe UI", sans-serif';
     ctx.fillStyle = labelColor;
     ctx.textAlign = 'center';
-    ctx.fillText(sh.player, sx, sy - 35);
+    ctx.fillText(sh.player, sx, sy - Math.round(35 * entityScale) - 4);
     if (lowFuel && isFriendly && state.humanMode) {
-      ctx.font = 'bold 9.5px Consolas, monospace';
+      ctx.font = 'bold 9px Consolas, monospace';
       ctx.fillStyle = '#fbbf24';
-      ctx.fillText('LOW FUEL', sx, sy + 43);
+      ctx.fillText('LOW FUEL', sx, sy + Math.round(43 * entityScale) + 3);
     }
     ctx.textAlign = 'left';
   }
@@ -6015,11 +6052,28 @@ function updateHud(state) {
     dom.bThread.textContent = state.threadId;
     dom.bGen.textContent = state.generation;
     dom.bStatus.textContent = state.status;
-    dom.btnPause.textContent = state.paused ? 'Продолжить (P/З)' : 'Пауза (P/З)';
+    dom.btnPause.textContent = state.paused ? 'Продолжить (P)' : 'Пауза (P)';
     dom.btnMode.textContent = state.humanMode ? 'Режим: Ты vs ИИ' : 'Режим: Демо 2×2';
     dom.btnRules.textContent = state.rulesEnabled ? 'RuleBus: ON' : 'RuleBus: OFF';
     dom.btnRules.classList.toggle('rules-on', !!state.rulesEnabled);
     dom.btnRules.classList.toggle('rules-off', !state.rulesEnabled);
+    if (state.sessionId && state.sessionId !== lastSyncedConfigSessionId) {
+      lastSyncedConfigSessionId = state.sessionId;
+      const setVal = (id, v) => { const el = document.getElementById(id); if (el && v != null) el.value = v; };
+      const setChk = (id, v) => { const el = document.getElementById(id); if (el) el.checked = !!v; };
+      setVal('cfg-ship-class', state.playerShipClass || 'starfighter');
+      setVal('cfg-enemy-ai', state.enemyAi || 'ace');
+      setVal('cfg-format', state.twoVsTwo ? '2v2' : '1v1');
+      setChk('cfg-fog', state.fogOfWar);
+      setChk('cfg-piercing', state.armorPiercing);
+      setChk('cfg-rot-fuel', state.rotateCostsFuel);
+      const pl = state.plugins || {};
+      const on = !!state.rulesEnabled;
+      setChk('cfg-p-fuel', on && pl.fuel);
+      setChk('cfg-p-ammo', on && pl.ammo);
+      setChk('cfg-p-meteor', on && pl.meteorites);
+      setChk('cfg-p-refuel', on && pl.refueler);
+    }
     if (dom.btnPublishArena) {
       dom.btnPublishArena.disabled = !state.hasCompletedArenaEvent;
       dom.btnPublishArena.textContent = state.arenaMatchPublished ? '✓ В Турнире (Дубль?)' : '🏆 В Турнир';

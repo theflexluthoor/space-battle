@@ -16,7 +16,7 @@
    - `PlayerDeactivationService` (`5.3`) опрашивает `IActiveBattleChecker` строго *вне* блокировок репозитория.
 3. **Lock-Free чтение и плоская запись лидерборда (`HS-11`):**
    - `SeasonLeaderboard` – чистый однопоточный агрегат (SRP) с полиморфными состояниями `Open`/`Closed`.
-   - `DeadlockFreeLeaderboardProxy : ISeasonLeaderboard` публикует единый иммутабельный `CachedReadState` (`Top-100`, `AllEntries`, `EntriesByPlayer`, `FinalStandings`) через `Volatile.Write` / `Volatile.Read` (`O(1)` lock-free чтение) и использует ровно один плоский не-вложенный `.NET 10` `Lock` на запись; вызовы внешних портов `IAnalyticsExporter` и `ILeaderboardEventSink` выполняются строго *после* выхода из `lock`.
+   - `DeadlockFreeLeaderboardProxy : ISeasonLeaderboard` публикует единый иммутабельный `CachedReadState` (`Top-100`, `AllEntries`, `EntriesByPlayer`, `FinalStandings`) через `Volatile.Write` / `Volatile.Read` (`O(1)` lock-free чтение) и использует ровно один плоский не-вложенный `.NET 10` `Lock` на запись; вызов внешнего порта `IAnalyticsExporter` выполняется строго *после* выхода из `lock`. Прокси **никогда** не вычищает события из `_inner` сам — единственным владельцем `DrainDomainEvents()` остаётся вызывающий сервис (в `SpaceBattle.App` это `TournamentRatingAndLeaderboardConsumer`, который публикует события в `ILeaderboardEventSink` строго *после* снятия `_projectionLock`), что обеспечивает строгий LSP между `SeasonLeaderboard` и `DeadlockFreeLeaderboardProxy`.
 
 ## Последствия
 

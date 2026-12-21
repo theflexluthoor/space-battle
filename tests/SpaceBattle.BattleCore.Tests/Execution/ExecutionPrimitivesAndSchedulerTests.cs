@@ -127,8 +127,60 @@ public sealed class ExecutionPrimitivesAndSchedulerTests
             JsonSerializer.Serialize(new[] { submitMsg, advanceMsg }, IgnoreDefaultJsonOptions),
             IgnoreDefaultJsonOptions)!;
         Assert.Equal(2, restoredMessages.Length);
-        Assert.IsType<SubmitFleetCommandMessage>(restoredMessages[0]);
-        Assert.IsType<AdvanceTickMessage>(restoredMessages[1]);
+        SubmitFleetCommandMessage restoredSubmit = Assert.IsType<SubmitFleetCommandMessage>(restoredMessages[0]);
+        Assert.Equal(fleetId, restoredSubmit.FleetId);
+        Assert.Equal(moveCmd, restoredSubmit.Command);
+        AdvanceTickMessage restoredAdvance = Assert.IsType<AdvanceTickMessage>(restoredMessages[1]);
+        Assert.Equal(3, restoredAdvance.TickCount);
+
+        // Non-serializable IBattleCommand (directly or nested inside MacroBattleCommand) is rejected before entering queues.
+        IBattleCommand unregisteredCmd = new NonSerializableTestCommand(shipId);
+        IBattleCommand macroWithUnregistered = MacroBattleCommand.Create(shipId, [moveCmd, unregisteredCmd]).Value;
+        Assert.Throws<ArgumentException>(() => new QueuedFleetCommand(fleetId, unregisteredCmd));
+        Assert.Throws<ArgumentException>(() => new QueuedFleetCommand(fleetId, macroWithUnregistered));
+        Assert.Throws<ArgumentException>(() => new SubmitFleetCommandMessage(fleetId, unregisteredCmd));
+        Assert.Throws<ArgumentException>(() => new SubmitFleetCommandMessage(fleetId, macroWithUnregistered));
+        Assert.Throws<ArgumentNullException>(() => BattleCommandSerialization.ValidateSerializable(null!));
+
+        (BattleSession serialSession, Dictionary<FleetId, QueuedBotCommandSource> serialSources) = CreateTestSession(SessionId.New());
+        GameActor serialActor = new(serialSession, serialSources, BaseUtc);
+        FleetId serialFleetId = serialSession.Fleets[0].Id;
+        ShipId serialShipId = serialSession.Fleets[0].Ships[0].Id;
+        DomainResult rejectedDirect = serialActor.EnqueueFleetCommand(serialFleetId, unregisteredCmd);
+        DomainResult rejectedMacro = serialActor.EnqueueFleetCommand(serialFleetId, macroWithUnregistered);
+        Assert.True(rejectedDirect.IsFailure);
+        Assert.Equal("Command.NonSerializableType", rejectedDirect.Error.Code);
+        Assert.True(rejectedMacro.IsFailure);
+        Assert.Equal("Command.NonSerializableType", rejectedMacro.Error.Code);
+        Assert.Equal(0, serialSources[serialFleetId].PendingCommandCount);
+        Assert.Empty(serialActor.CaptureSnapshot("worker-1").PendingFleetCommands);
+
+        // Supported serializable commands round-trip through JSON and execute equivalently.
+        IBattleCommand supportedMacro = MacroBattleCommand.Create(
+            serialShipId,
+            [
+                MoveShipCommand.Create(serialShipId).Value,
+                RotateShipCommand.Create(serialShipId, RotationDirection.CounterClockwise, 1).Value,
+                NullBattleCommand.Create(serialShipId).Value,
+            ]).Value;
+        QueuedFleetCommand supportedQueued = new(serialFleetId, supportedMacro);
+        QueuedFleetCommand restoredQueued = JsonSerializer.Deserialize<QueuedFleetCommand>(
+            JsonSerializer.Serialize(supportedQueued, IgnoreDefaultJsonOptions),
+            IgnoreDefaultJsonOptions)!;
+        Assert.Equal(supportedQueued, restoredQueued);
+
+        (BattleSession replaySession, Dictionary<FleetId, QueuedBotCommandSource> replaySources) = CreateTestSession(serialSession.Id);
+        GameActor replayActor = new(replaySession, replaySources, BaseUtc);
+        Assert.True(serialActor.EnqueueFleetCommand(serialFleetId, supportedMacro).IsSuccess);
+        Assert.True(replayActor.EnqueueFleetCommand(restoredQueued.FleetId, restoredQueued.Command).IsSuccess);
+        TickExecutionReport originalReport = serialActor.StepSingleTick().Value;
+        TickExecutionReport restoredReport = replayActor.StepSingleTick().Value;
+        Assert.Equal(
+            originalReport.RadarSnapshot.Fleets[0].Ships[0].Position,
+            restoredReport.RadarSnapshot.Fleets[0].Ships[0].Position);
+        Assert.Equal(
+            originalReport.RadarSnapshot.Fleets[0].Ships[0].Heading,
+            restoredReport.RadarSnapshot.Fleets[0].Ships[0].Heading);
 
         // QueuedBotCommandSource
         QueuedBotCommandSource bareSource = new(fallbackSource: null, queueCapacity: 1);
@@ -385,5 +437,17 @@ public sealed class ExecutionPrimitivesAndSchedulerTests
             [fleet1] = source1,
             [fleet2] = source2,
         });
+    }
+
+    private sealed class NonSerializableTestCommand(ShipId shipId) : IBattleCommand
+    {
+        public ShipId ShipId => shipId;
+
+        public string CommandType => "Test.NonSerializable";
+
+        public DomainResult Execute(IBattleCommandContext context)
+        {
+            return DomainResult.Success();
+        }
     }
 }

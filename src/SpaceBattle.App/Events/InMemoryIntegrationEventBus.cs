@@ -128,6 +128,7 @@ public sealed class TournamentRatingAndLeaderboardConsumer : IIntegrationEventCo
     private readonly ISeasonLeaderboard _leaderboard;
     private readonly IActiveBattleChecker? _activeBattleChecker;
     private readonly PlayerDeactivationService? _deactivationService;
+    private readonly ILeaderboardEventSink? _leaderboardEventSink;
     private readonly Lock _projectionLock = new();
     private readonly ConcurrentQueue<BattleSessionProcessingReport> _reports = new();
     private int _skippedWrongSeasonCount;
@@ -139,7 +140,8 @@ public sealed class TournamentRatingAndLeaderboardConsumer : IIntegrationEventCo
         IPlayerProfileRepository profileRepository,
         ISeasonLeaderboard leaderboard,
         IActiveBattleChecker? activeBattleChecker = null,
-        PlayerDeactivationService? deactivationService = null)
+        PlayerDeactivationService? deactivationService = null,
+        ILeaderboardEventSink? leaderboardEventSink = null)
     {
         ArgumentNullException.ThrowIfNull(ratingHandler);
         ArgumentNullException.ThrowIfNull(profileRepository);
@@ -150,6 +152,7 @@ public sealed class TournamentRatingAndLeaderboardConsumer : IIntegrationEventCo
         _leaderboard = leaderboard;
         _activeBattleChecker = activeBattleChecker;
         _deactivationService = deactivationService;
+        _leaderboardEventSink = leaderboardEventSink;
     }
 
     public IReadOnlyList<BattleSessionProcessingReport> Reports => Array.AsReadOnly(_reports.ToArray());
@@ -188,10 +191,23 @@ public sealed class TournamentRatingAndLeaderboardConsumer : IIntegrationEventCo
 
             // Flat projection lock guarantees the last thread finishing a player's concurrent matches
             // always projects the latest committed profile rating into the leaderboard (no TOCTOU stale write).
+            IReadOnlyList<IDomainEvent>? drainedEvents = null;
             using (_projectionLock.EnterScope())
             {
                 SyncPlayerToLeaderboard(integrationEvent.FirstPlayerId, integrationEvent.OccurredAtUtc);
                 SyncPlayerToLeaderboard(integrationEvent.SecondPlayerId, integrationEvent.OccurredAtUtc);
+                if (_leaderboardEventSink is not null)
+                {
+                    drainedEvents = _leaderboard.DrainDomainEvents();
+                }
+            }
+
+            if (drainedEvents is not null)
+            {
+                for (int index = 0; index < drainedEvents.Count; index++)
+                {
+                    _leaderboardEventSink!.Publish(drainedEvents[index]);
+                }
             }
         }
 

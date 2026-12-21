@@ -8,7 +8,7 @@
 
 - `SpaceBattle.Contracts` – не зависит ни от одного доменного проекта и от `SpaceBattle.App`.
 - `SpaceBattle.BattleCore` (Контекст 3) – зависит **только** от `SpaceBattle.Contracts` (запрещены `Rules`, `Tournament`, `App`).
-- `SpaceBattle.Rules` (Контекст 4) – зависит от `SpaceBattle.Contracts` и абстракций `SpaceBattle.BattleCore` (запрещены `Tournament`, `App`, а также прямая зависимость на `SpaceBattle.BattleCore.Session` и `SpaceBattle.BattleCore.Execution`).
+- `SpaceBattle.Rules` (Контекст 4) – зависит от `SpaceBattle.Contracts` и разрешённого подмножества `SpaceBattle.BattleCore` (`Abstractions`, `Extensions`, `Primitives`, `Randomness`, `Entities`, `Commands`, `Physics`, `Catalogs`; запрещены `Tournament`, `App`, а также прямая зависимость на `SpaceBattle.BattleCore.Session` и `SpaceBattle.BattleCore.Execution`).
 - `SpaceBattle.Tournament` (Контекст 5) – зависит **только** от `SpaceBattle.Contracts` (полная изоляция от `BattleCore`, `Rules`, `App`).
 - `SpaceBattle.App` – Composition Root, адаптеры границ `1, 2, 6` и демонстрация (CLI + WebSocket/SSE 60 FPS Defense Console).
 - Во всех доменных проектах и `Contracts` запрещены зависимости от `System.Console`, файлового и сетевого I/O (`System.IO.File`/`Directory`, `System.Net.Http`/`Sockets`) и внешних NuGet-пакетов (проверяется `BoundedContextDependencyTests`).

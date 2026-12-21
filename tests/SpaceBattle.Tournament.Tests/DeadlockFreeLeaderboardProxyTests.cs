@@ -43,7 +43,7 @@ public sealed class DeadlockFreeLeaderboardProxyTests
         Assert.True(innerWithPorts.UpsertPlayerRating(p1, Rating.Create(1100).Value, BaseUtc).IsSuccess);
         _ = innerWithPorts.DrainDomainEvents();
 
-        DeadlockFreeLeaderboardProxy proxy = new(innerWithPorts, exporter, sink);
+        DeadlockFreeLeaderboardProxy proxy = new(innerWithPorts, exporter);
         Assert.Equal(seasonId, proxy.SeasonId);
         Assert.Equal(SeasonStatus.Open, proxy.Status);
         Assert.Equal(1, proxy.Version);
@@ -53,46 +53,105 @@ public sealed class DeadlockFreeLeaderboardProxyTests
         Assert.Throws<ArgumentException>(() => proxy.FindPlayerEntry(default));
         Assert.Throws<ArgumentOutOfRangeException>(() => proxy.GetTop(0));
 
-        // Successful upsert publishes snapshot to analytics and event to sink strictly after lock release.
+        // Successful upsert exports snapshot post-lock AND preserves DrainDomainEvents() ownership (strict LSP).
         Assert.True(proxy.UpsertPlayerRating(p2, Rating.Create(1250).Value, BaseUtc.AddMinutes(1)).IsSuccess);
         Assert.Equal(2, proxy.Version);
         Assert.Single(exporter.ExportedSnapshots);
-        Assert.Single(sink.PublishedEvents);
+        IReadOnlyList<IDomainEvent> upsertEvents = proxy.DrainDomainEvents();
+        Assert.Single(upsertEvents);
         Assert.Empty(proxy.DrainDomainEvents());
+        sink.Publish(upsertEvents[0]);
+        Assert.Single(sink.PublishedEvents);
         Assert.Equal(p2, proxy.GetTop(1).Single().PlayerId);
         Assert.Equal(2, proxy.GetTop(10).Length);
         Assert.Equal(2, proxy.GetAllEntries().Length);
 
-        // Freeze deactivated player succeeds, subsequent invalid mutation fails without calling external ports.
+        // Freeze deactivated player succeeds, subsequent invalid mutation fails without calling external ports or emitting events.
         Assert.True(proxy.FreezeDeactivatedPlayer(p1, Rating.Create(1100).Value, BaseUtc.AddMinutes(2)).IsSuccess);
         Assert.Equal(2, exporter.ExportedSnapshots.Count);
+        IReadOnlyList<IDomainEvent> freezeEvents = proxy.DrainDomainEvents();
+        Assert.Single(freezeEvents);
+        sink.Publish(freezeEvents[0]);
         Assert.Equal(2, sink.PublishedEvents.Count);
 
         Assert.True(proxy.UpsertPlayerRating(p1, Rating.Create(1300).Value, BaseUtc.AddMinutes(3)).IsFailure);
         Assert.Equal(2, exporter.ExportedSnapshots.Count);
+        Assert.Empty(proxy.DrainDomainEvents());
         Assert.Equal(2, sink.PublishedEvents.Count);
 
-        // Failed CloseSeason (wrong SeasonId) does not export or publish.
+        // Failed CloseSeason (wrong SeasonId) does not export or emit events.
         Assert.True(proxy.CloseSeason(SeasonId.Create("2026-S9"), BaseUtc.AddMinutes(4)).IsFailure);
         Assert.Empty(exporter.ExportedFinalStandings);
+        Assert.Empty(proxy.DrainDomainEvents());
 
-        // Valid CloseSeason exports both final snapshot and SeasonFinalStandings + SeasonClosedEvent.
+        // Valid CloseSeason exports both final snapshot and SeasonFinalStandings while leaving SeasonClosedEvent for caller drain.
         DomainResult<SeasonFinalStandings> closed = proxy.CloseSeason(seasonId, BaseUtc.AddMinutes(5));
         Assert.True(closed.IsSuccess);
         Assert.Equal(SeasonStatus.Closed, proxy.Status);
         Assert.Same(closed.Value, proxy.GetFinalStandings());
         Assert.Equal(3, exporter.ExportedSnapshots.Count);
         Assert.Single(exporter.ExportedFinalStandings);
+        IReadOnlyList<IDomainEvent> closedEvents = proxy.DrainDomainEvents();
+        Assert.Single(closedEvents);
+        Assert.IsType<SeasonClosedEvent>(closedEvents[0]);
+        sink.Publish(closedEvents[0]);
         Assert.Equal(3, sink.PublishedEvents.Count);
         Assert.IsType<SeasonClosedEvent>(sink.PublishedEvents[2]);
 
-        // Proxy without analyticsExporter or eventSink keeps domain events buffered for manual DrainDomainEvents().
+        // Proxy without analyticsExporter behaves identically for manual DrainDomainEvents().
         SeasonLeaderboard innerNoPorts = SeasonLeaderboard.Create(SeasonId.Create("2026-S2"), BaseUtc).Value;
         DeadlockFreeLeaderboardProxy bareProxy = new(innerNoPorts);
         Assert.True(bareProxy.UpsertPlayerRating(p1, Rating.Create(1150).Value, BaseUtc.AddMinutes(1)).IsSuccess);
         Assert.True(bareProxy.CloseSeason(SeasonId.Create("2026-S2"), BaseUtc.AddMinutes(2)).IsSuccess);
         Assert.Equal(2, bareProxy.DrainDomainEvents().Count);
         Assert.Empty(bareProxy.DrainDomainEvents());
+    }
+
+    [Fact]
+    public void SeasonLeaderboard_And_DeadlockFreeLeaderboardProxy_ShouldSatisfyIdenticalLspContract()
+    {
+        SeasonId seasonId = SeasonId.Create("2026-LSP");
+        PlayerId p1 = PlayerId.Parse("00000000-0000-0000-0000-000000000011");
+        PlayerId p2 = PlayerId.Parse("00000000-0000-0000-0000-000000000012");
+        Guid ev1 = Guid.Parse("11111111-1111-1111-1111-111111111111");
+        Guid ev2 = Guid.Parse("22222222-2222-2222-2222-222222222222");
+        Guid ev3 = Guid.Parse("33333333-3333-3333-3333-333333333333");
+        Guid ev4 = Guid.Parse("44444444-4444-4444-4444-444444444444");
+
+        InMemoryAnalyticsExporter exporter = new();
+        ISeasonLeaderboard[] implementations =
+        [
+            SeasonLeaderboard.Create(seasonId, BaseUtc).Value,
+            new DeadlockFreeLeaderboardProxy(SeasonLeaderboard.Create(seasonId, BaseUtc).Value, exporter),
+        ];
+
+        List<(long Version, SeasonStatus Status, IReadOnlyList<IDomainEvent> Events1, IReadOnlyList<IDomainEvent> Events2, IReadOnlyList<IDomainEvent> Events3, IReadOnlyList<IDomainEvent> Events4)> observed = [];
+
+        foreach (ISeasonLeaderboard leaderboard in implementations)
+        {
+            Assert.True(leaderboard.UpsertPlayerRating(p1, Rating.Create(1100).Value, BaseUtc.AddMinutes(1), ev1).IsSuccess);
+            Assert.True(leaderboard.UpsertPlayerRating(p2, Rating.Create(1200).Value, BaseUtc.AddMinutes(2), ev2).IsSuccess);
+            IReadOnlyList<IDomainEvent> afterUpserts = leaderboard.DrainDomainEvents();
+            IReadOnlyList<IDomainEvent> afterSecondDrain = leaderboard.DrainDomainEvents();
+
+            Assert.True(leaderboard.FreezeDeactivatedPlayer(p1, Rating.Create(1100).Value, BaseUtc.AddMinutes(3), ev3).IsSuccess);
+            IReadOnlyList<IDomainEvent> afterFreeze = leaderboard.DrainDomainEvents();
+
+            Assert.True(leaderboard.CloseSeason(seasonId, BaseUtc.AddMinutes(4), ev4).IsSuccess);
+            IReadOnlyList<IDomainEvent> afterClose = leaderboard.DrainDomainEvents();
+
+            observed.Add((leaderboard.Version, leaderboard.Status, afterUpserts, afterSecondDrain, afterFreeze, afterClose));
+        }
+
+        Assert.Equal(observed[0].Version, observed[1].Version);
+        Assert.Equal(observed[0].Status, observed[1].Status);
+        Assert.Equal(observed[0].Events1, observed[1].Events1);
+        Assert.Empty(observed[0].Events2);
+        Assert.Empty(observed[1].Events2);
+        Assert.Equal(observed[0].Events3, observed[1].Events3);
+        Assert.Equal(observed[0].Events4, observed[1].Events4);
+        Assert.Equal(4, exporter.ExportedSnapshots.Count);
+        Assert.Single(exporter.ExportedFinalStandings);
     }
 
     [Fact]
@@ -104,16 +163,23 @@ public sealed class DeadlockFreeLeaderboardProxyTests
         PlayerId callbackPlayer = PlayerId.New();
 
         ReentrantAnalyticsAndSink callback = new(callbackPlayer, BaseUtc.AddSeconds(30));
-        DeadlockFreeLeaderboardProxy proxy = new(inner, callback, callback);
+        DeadlockFreeLeaderboardProxy proxy = new(inner, callback);
         callback.AttachProxy(proxy);
 
-        // Inside ExportLeaderboardSnapshot and Publish, callback synchronously re-enters proxy (reads + writes).
-        // Because _writeLock is released before external calls, this completes cleanly without deadlock.
+        // Inside ExportLeaderboardSnapshot (post-lock in proxy) and Publish (post-lock via caller drain),
+        // callback synchronously re-enters proxy (reads + writes) without deadlocking.
         DomainResult<LeaderboardRecalculatedEvent> result = proxy.UpsertPlayerRating(
             primaryPlayer,
             Rating.Create(1200).Value,
             BaseUtc);
         Assert.True(result.IsSuccess);
+        IReadOnlyList<IDomainEvent> drained = proxy.DrainDomainEvents();
+        Assert.Equal(2, drained.Count);
+        for (int index = 0; index < drained.Count; index++)
+        {
+            callback.Publish(drained[index]);
+        }
+
         Assert.True(callback.ObservedReadSnapshot);
         Assert.True(callback.ReentrantWriteSucceeded);
         Assert.Equal(2, proxy.GetAllEntries().Length);
@@ -136,11 +202,9 @@ public sealed class DeadlockFreeLeaderboardProxyTests
         PlayerDeactivationService deactivationService = new(profileRepo, activeBattles, clock);
 
         InMemoryAnalyticsExporter analytics = new();
-        InMemoryLeaderboardEventSink eventSink = new();
         DeadlockFreeLeaderboardProxy leaderboard = new(
             SeasonLeaderboard.Create(seasonId, BaseUtc).Value,
-            analytics,
-            eventSink);
+            analytics);
 
         PlayerId alice = PlayerId.New();
         PlayerId bob = PlayerId.New();
@@ -187,8 +251,7 @@ public sealed class DeadlockFreeLeaderboardProxyTests
         InMemoryLeaderboardEventSink eventSink = new();
         DeadlockFreeLeaderboardProxy proxy = new(
             SeasonLeaderboard.Create(seasonId, BaseUtc).Value,
-            analytics,
-            eventSink);
+            analytics);
 
         const int writerCount = 6;
         const int readerCount = 4;
@@ -260,6 +323,12 @@ public sealed class DeadlockFreeLeaderboardProxyTests
         Assert.Equal(expectedPlayers, proxy.GetAllEntries().Length);
         Assert.Equal(ISeasonLeaderboard.TopLeaderboardLimit, proxy.GetTop100Snapshot().Entries.Length);
         Assert.Equal(expectedWrites, analytics.ExportedSnapshots.Count);
+        IReadOnlyList<IDomainEvent> drainedWriteEvents = proxy.DrainDomainEvents();
+        for (int index = 0; index < drainedWriteEvents.Count; index++)
+        {
+            eventSink.Publish(drainedWriteEvents[index]);
+        }
+
         Assert.Equal(expectedWrites, eventSink.PublishedEvents.Count);
 
         // Concurrent season closure race: exactly 1 caller succeeds, all others see AlreadyClosed.

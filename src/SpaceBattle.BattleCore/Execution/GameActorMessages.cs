@@ -20,6 +20,12 @@ public sealed record QueuedFleetCommand
 
         ArgumentNullException.ThrowIfNull(command);
 
+        var serializable = BattleCommandSerialization.ValidateSerializable(command);
+        if (serializable.IsFailure)
+        {
+            throw new ArgumentException(serializable.Error.Message, nameof(command));
+        }
+
         FleetId = fleetId;
         Command = command;
     }
@@ -70,6 +76,12 @@ public sealed record SubmitFleetCommandMessage : GameActorMessage
         }
 
         ArgumentNullException.ThrowIfNull(command);
+
+        var serializable = BattleCommandSerialization.ValidateSerializable(command);
+        if (serializable.IsFailure)
+        {
+            throw new ArgumentException(serializable.Error.Message, nameof(command));
+        }
 
         if (expectedTickGeneration is < 0)
         {

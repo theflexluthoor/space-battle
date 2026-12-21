@@ -6,7 +6,9 @@ namespace SpaceBattle.Rules.Transactions;
 
 /// <summary>
 /// Decorator <see cref="IBattleCommand"/> executing an inner command (such as a multi-step macro-command)
-/// atomically inside a local 2PC <see cref="TransactionalStateStore{TValue}"/> transaction (PRAC04).
+/// while wrapping writes to <see cref="TransactionalStateStore{TValue}"/> in a local single-store transaction journal (PRAC04).
+/// Rollback applies strictly to <see cref="TransactionalStateStore{TValue}"/> state; side effects already committed
+/// through <see cref="IBattleCommandContext"/> (ship movement, rotation, missile launches, core events) are NOT rolled back.
 /// </summary>
 /// <typeparam name="TValue">Type of transactional state values managed by the store.</typeparam>
 public sealed class TransactionalBattleCommand<TValue> : IBattleCommand

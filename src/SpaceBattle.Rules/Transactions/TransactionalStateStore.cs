@@ -153,18 +153,23 @@ public sealed class TransactionalStateStore<TValue>
             DomainResult result = operation();
             if (result.IsSuccess)
             {
-                _ = CommitTransaction(transactionId);
-            }
-            else
-            {
-                _ = RollbackTransaction(transactionId);
+                DomainResult commitResult = CommitTransaction(transactionId);
+                return commitResult.IsFailure ? commitResult : result;
             }
 
-            return result;
+            DomainResult rollbackResult = RollbackTransaction(transactionId);
+            return rollbackResult.IsFailure ? rollbackResult : result;
         }
-        catch
+        catch (Exception ex)
         {
-            _ = RollbackTransaction(transactionId);
+            DomainResult rollbackResult = RollbackTransaction(transactionId);
+            if (rollbackResult.IsFailure)
+            {
+                throw new InvalidOperationException(
+                    $"Transaction '{transactionId}' failed to roll back after an exception: {rollbackResult.Error.Code} – {rollbackResult.Error.Message}",
+                    ex);
+            }
+
             throw;
         }
     }

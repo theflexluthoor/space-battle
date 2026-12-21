@@ -90,6 +90,12 @@ public sealed class GameActor : IGameActorMessageTarget
             return DomainResult.Failure("GameActor.NullCommand", "Command cannot be null.");
         }
 
+        DomainResult serializable = BattleCommandSerialization.ValidateSerializable(command);
+        if (serializable.IsFailure)
+        {
+            return serializable;
+        }
+
         if (IsClosed)
         {
             return DomainResult.Failure("GameActor.Closed", $"Game '{SessionId}' is closed.");

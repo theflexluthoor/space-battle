@@ -264,6 +264,55 @@ public sealed class BridgeAndTransactionsTests
         Assert.True(commitTx.Execute(new RecordingCommandContext()).IsSuccess);
         Assert.True(store.TryGetValue(key, out int afterCommit));
         Assert.Equal(70, afterCommit);
+
+        // 3. MacroBattleCommand([MoveShip, Fail]) wrapped in TransactionalBattleCommand rolls back
+        // strictly TransactionalStateStore state; side effects applied via IBattleCommandContext remain.
+        RecordingCommandContext macroCtx = new();
+        MacroBattleCommand macroWithMoveAndFail = MacroBattleCommand.Create(
+            shipId,
+            [
+                move,
+                new DelegateStateCommand(shipId, "Test.StoreFail", () =>
+                {
+                    _ = store.SetValue(key, 15);
+                    return DomainResult.Failure("Step2.Failed", "Second step failed.");
+                }),
+            ]).Value;
+        TransactionalBattleCommand<int> macroTx = new(macroWithMoveAndFail, store);
+        DomainResult macroResult = macroTx.Execute(macroCtx);
+        Assert.True(macroResult.IsFailure);
+        Assert.Equal("Step2.Failed", macroResult.Error.Code);
+        Assert.True(store.TryGetValue(key, out int afterMacroRollback));
+        Assert.Equal(70, afterMacroRollback);
+        Assert.Equal(["Move"], macroCtx.Log);
+
+        // 4. ExecuteAtomic propagates commit/rollback failures instead of swallowing them.
+        Guid? leakedManualTx = null;
+        DomainResult tamperedCommit = store.ExecuteAtomic(() =>
+        {
+            _ = store.RollbackTransaction(store.ActiveTransactionId!.Value);
+            return DomainResult.Success();
+        });
+        Assert.True(tamperedCommit.IsFailure);
+        Assert.Equal("Transaction.NotActive", tamperedCommit.Error.Code);
+
+        DomainResult tamperedRollback = store.ExecuteAtomic(() =>
+        {
+            _ = store.RollbackTransaction(store.ActiveTransactionId!.Value);
+            return DomainResult.Failure("Op.Failed", "Operation failed after manual rollback.");
+        });
+        Assert.True(tamperedRollback.IsFailure);
+        Assert.Equal("Transaction.NotActive", tamperedRollback.Error.Code);
+
+        InvalidOperationException wrappedEx = Assert.Throws<InvalidOperationException>(() =>
+            store.ExecuteAtomic(() =>
+            {
+                _ = store.CommitTransaction(store.ActiveTransactionId!.Value);
+                leakedManualTx = store.BeginTransaction().Value;
+                throw new InvalidOperationException("Boom after manual commit.");
+            }));
+        Assert.IsType<InvalidOperationException>(wrappedEx.InnerException);
+        Assert.True(store.RollbackTransaction(leakedManualTx!.Value).IsSuccess);
     }
 
     private sealed class DelegateStateCommand(ShipId shipId, string commandType, Func<DomainResult> action) : IBattleCommand

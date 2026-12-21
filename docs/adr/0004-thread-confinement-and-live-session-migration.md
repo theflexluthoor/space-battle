@@ -20,7 +20,7 @@
 4. **Endpoint + Graceful Shutdown + JSON-снимок и межпроцессная миграция (`LEC05`):**
    - `BattleEndpointGateway` выполняет O(1)-маршрутизацию `SessionId → IMessageQueueWriter` через IoC (`ScopedRuleContainer`) и применяет `SlidingWindowRateLimiter`; для живого взаимодействия также доступен двусторонний WebSocket `/ws`, а пропускная способность `1W vs 3W` измеряется синтетическим бенчмарком `EndpointLoadBenchmark`.
    - При `ExecuteGracefulShutdownAndSnapshotAsync()` Endpoint отбрасывает пользовательские сообщения (`Endpoint.ShuttingDown`), замораживает планирование, сериализует `ServerExecutionSnapshot` (включая `ExecutedCommands`, `PendingMessages`, `PendingFleetCommands`) и мягко останавливает воркеры.
-   - `BattleExecutionServer.RestoreFromSnapshotAsync` через IoC-стратегию `"Execution.SnapshotSessionRestorer"` детерминированно воссоздаёт сессии и доигрывает бой с битовой точностью (включая сценарий живой миграции между двумя отдельными процессами ОС `PID A != PID B` в `CrossProcessMigrationRunner`).
+   - `BattleExecutionServer.RestoreFromSnapshotAsync` через IoC-стратегию `"Execution.SnapshotSessionRestorer"` воссоздаёт сессии и выполняет **детерминированный повтор команд (`deterministic command replay`)** с тика `1` по `CurrentTick` по журналу `ExecutedCommands` (не прямую десериализацию приватных полей `BattleSession`, включая перенос между процессами `PID A != PID B` в `CrossProcessMigrationRunner`). Сохраняемая очередь команд (`QueuedFleetCommand`, `SubmitFleetCommandMessage`, `GameActor.EnqueueFleetCommand`) принимает только закрытый сериализуемый набор `[JsonDerivedType]` на `IBattleCommand`, валидируемый рекурсивно через `BattleCommandSerialization.ValidateSerializable`.
 
 ## Последствия
 

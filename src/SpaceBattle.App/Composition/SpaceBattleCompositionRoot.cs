@@ -675,7 +675,7 @@ public sealed class SpaceBattleCompositionRoot : IDisposable
         LeaderboardEventSink = new InMemoryLeaderboardEventSink();
 
         SeasonLeaderboard rawLeaderboard = SeasonLeaderboard.Create(SeasonId, TimeProvider.GetUtcNow()).Value;
-        Leaderboard = new DeadlockFreeLeaderboardProxy(rawLeaderboard, AnalyticsExporter, LeaderboardEventSink);
+        Leaderboard = new DeadlockFreeLeaderboardProxy(rawLeaderboard, AnalyticsExporter);
 
         RatingHandler = new BattleSessionCompletedHandler(
             ProfileRepository,
@@ -690,7 +690,8 @@ public sealed class SpaceBattleCompositionRoot : IDisposable
             ProfileRepository,
             Leaderboard,
             ActiveBattleChecker,
-            DeactivationService);
+            DeactivationService,
+            LeaderboardEventSink);
         _tournamentSubscription = EventBus.Subscribe(TournamentConsumer);
     }
 

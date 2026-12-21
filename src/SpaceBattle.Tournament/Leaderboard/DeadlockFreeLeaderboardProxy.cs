@@ -12,28 +12,26 @@ namespace SpaceBattle.Tournament.Leaderboard;
 /// Deadlock-free Synchronization and Caching Proxy over <see cref="ISeasonLeaderboard"/> (Hot Spot HS-11).
 /// Provides O(1) lock-free reads via <see cref="Volatile.Read{T}(ref readonly T)"/> over immutable snapshots,
 /// flat non-nested <see cref="Lock"/> synchronization for writes, and strictly post-lock invocation of
-/// external <see cref="IAnalyticsExporter"/> and <see cref="ILeaderboardEventSink"/> ports.
+/// external <see cref="IAnalyticsExporter"/>. Preserves strict <see cref="ISeasonLeaderboard"/> LSP by never
+/// draining domain events internally: callers retain sole ownership of <see cref="DrainDomainEvents"/>.
 /// </summary>
 public sealed class DeadlockFreeLeaderboardProxy : ISeasonLeaderboard
 {
     private readonly ISeasonLeaderboard _inner;
     private readonly SeasonId _seasonId;
     private readonly IAnalyticsExporter? _analyticsExporter;
-    private readonly ILeaderboardEventSink? _eventSink;
     private readonly Lock _writeLock = new();
     private CachedReadState _readState;
 
     public DeadlockFreeLeaderboardProxy(
         ISeasonLeaderboard inner,
-        IAnalyticsExporter? analyticsExporter = null,
-        ILeaderboardEventSink? eventSink = null)
+        IAnalyticsExporter? analyticsExporter = null)
     {
         ArgumentNullException.ThrowIfNull(inner);
 
         _inner = inner;
         _seasonId = inner.SeasonId;
         _analyticsExporter = analyticsExporter;
-        _eventSink = eventSink;
         _readState = CaptureReadState(inner);
     }
 
@@ -104,7 +102,6 @@ public sealed class DeadlockFreeLeaderboardProxy : ISeasonLeaderboard
         DomainResult<SeasonFinalStandings> result;
         LeaderboardSnapshot? snapshotToExport = null;
         SeasonFinalStandings? standingsToExport = null;
-        IReadOnlyList<IDomainEvent>? eventsToPublish = null;
 
         using (_writeLock.EnterScope())
         {
@@ -115,19 +112,14 @@ public sealed class DeadlockFreeLeaderboardProxy : ISeasonLeaderboard
                 Volatile.Write(ref _readState, updatedState);
                 snapshotToExport = updatedState.Top100Snapshot;
                 standingsToExport = result.Value;
-                eventsToPublish = DrainEventsIfSinkConfigured();
             }
         }
 
         // External side effects execute strictly after releasing _writeLock to guarantee deadlock freedom.
-        if (standingsToExport is not null)
+        if (standingsToExport is not null && _analyticsExporter is not null)
         {
-            PublishExternalEvents(eventsToPublish);
-            if (_analyticsExporter is not null)
-            {
-                _analyticsExporter.ExportLeaderboardSnapshot(snapshotToExport!);
-                _analyticsExporter.ExportSeasonFinalStandings(standingsToExport);
-            }
+            _analyticsExporter.ExportLeaderboardSnapshot(snapshotToExport!);
+            _analyticsExporter.ExportSeasonFinalStandings(standingsToExport);
         }
 
         return result;
@@ -151,7 +143,6 @@ public sealed class DeadlockFreeLeaderboardProxy : ISeasonLeaderboard
     {
         DomainResult<LeaderboardRecalculatedEvent> result;
         LeaderboardSnapshot? snapshotToExport = null;
-        IReadOnlyList<IDomainEvent>? eventsToPublish = null;
 
         using (_writeLock.EnterScope())
         {
@@ -161,36 +152,16 @@ public sealed class DeadlockFreeLeaderboardProxy : ISeasonLeaderboard
                 CachedReadState updatedState = CaptureReadState(_inner);
                 Volatile.Write(ref _readState, updatedState);
                 snapshotToExport = updatedState.Top100Snapshot;
-                eventsToPublish = DrainEventsIfSinkConfigured();
             }
         }
 
         // External side effects execute strictly after releasing _writeLock to guarantee deadlock freedom.
         if (snapshotToExport is not null)
         {
-            PublishExternalEvents(eventsToPublish);
             _analyticsExporter?.ExportLeaderboardSnapshot(snapshotToExport);
         }
 
         return result;
-    }
-
-    private IReadOnlyList<IDomainEvent>? DrainEventsIfSinkConfigured()
-    {
-        return _eventSink is not null ? _inner.DrainDomainEvents() : null;
-    }
-
-    private void PublishExternalEvents(IReadOnlyList<IDomainEvent>? eventsToPublish)
-    {
-        if (eventsToPublish is null)
-        {
-            return;
-        }
-
-        for (int index = 0; index < eventsToPublish.Count; index++)
-        {
-            _eventSink!.Publish(eventsToPublish[index]);
-        }
     }
 
     private static CachedReadState CaptureReadState(ISeasonLeaderboard inner)

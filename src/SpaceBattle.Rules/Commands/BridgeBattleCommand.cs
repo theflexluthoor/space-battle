@@ -11,6 +11,7 @@ namespace SpaceBattle.Rules.Commands;
 /// </summary>
 public sealed class BridgeBattleCommand : IBattleCommand
 {
+    private static readonly Lock LinkGraphLock = new();
     private IBattleCommand _innerCommand;
 
     private BridgeBattleCommand(IBattleCommand initialCommand)
@@ -62,17 +63,21 @@ public sealed class BridgeBattleCommand : IBattleCommand
                 $"Replacement command targets ship '{nextCommand.ShipId}', expected '{ShipId}'.");
         }
 
-        for (IBattleCommand? cursor = nextCommand; cursor is BridgeBattleCommand nested; cursor = Volatile.Read(ref nested._innerCommand))
+        using (LinkGraphLock.EnterScope())
         {
-            if (ReferenceEquals(nested, this))
+            for (IBattleCommand? cursor = nextCommand; cursor is BridgeBattleCommand nested; cursor = Volatile.Read(ref nested._innerCommand))
             {
-                return DomainResult.Failure(
-                    "BridgeCommand.CyclicReference",
-                    "Replacement command would create a cyclic BridgeBattleCommand reference.");
+                if (ReferenceEquals(nested, this))
+                {
+                    return DomainResult.Failure(
+                        "BridgeCommand.CyclicReference",
+                        "Replacement command would create a cyclic BridgeBattleCommand reference.");
+                }
             }
+
+            Volatile.Write(ref _innerCommand, nextCommand);
         }
 
-        Volatile.Write(ref _innerCommand, nextCommand);
         return DomainResult.Success();
     }
 

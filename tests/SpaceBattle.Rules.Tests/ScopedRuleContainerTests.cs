@@ -209,7 +209,7 @@ public sealed class ScopedRuleContainerTests
     }
 
     [Fact]
-    public void ScopesAndContainer_ShouldValidateAllErrorAndGuardBranches()
+    public async Task ScopesAndContainer_ShouldValidateAllErrorAndGuardBranches()
     {
         Assert.Throws<ArgumentException>(() => new DictionaryRuleScope(" "));
         Assert.Throws<ArgumentException>(() => new ConcurrentRuleScope(" "));
@@ -238,6 +238,42 @@ public sealed class ScopedRuleContainerTests
         MutableParentScope cyclicB = new("cyclic-b") { Parent = cyclicA };
         cyclicA.Parent = cyclicB;
         Assert.Throws<ArgumentException>(() => proxy.SwapTarget(cyclicA));
+
+        // Concurrent opposing SwapTarget(p1->p2 / p2->p1) never forms a cycle.
+        for (int iteration = 0; iteration < 200; iteration++)
+        {
+            HotSwapProxyRuleScope p1 = new("p1", dict);
+            HotSwapProxyRuleScope p2 = new("p2", dict);
+            using Barrier swapBarrier = new(2);
+            Task<bool> s1 = Task.Run(() =>
+            {
+                swapBarrier.SignalAndWait();
+                try
+                {
+                    p1.SwapTarget(p2);
+                    return true;
+                }
+                catch (ArgumentException)
+                {
+                    return false;
+                }
+            });
+            Task<bool> s2 = Task.Run(() =>
+            {
+                swapBarrier.SignalAndWait();
+                try
+                {
+                    p2.SwapTarget(p1);
+                    return true;
+                }
+                catch (ArgumentException)
+                {
+                    return false;
+                }
+            });
+            bool[] swapResults = await Task.WhenAll(s1, s2);
+            Assert.Equal(1, swapResults.Count(static ok => ok));
+        }
 
         Assert.Throws<ArgumentNullException>(() => new ScopedRuleContainer(null!));
 

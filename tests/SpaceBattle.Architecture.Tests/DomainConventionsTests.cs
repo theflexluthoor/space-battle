@@ -42,12 +42,18 @@ public sealed class DomainConventionsTests
     private static readonly HashSet<Type> ForbiddenMutableStaticCollectionDefinitions =
     [
         typeof(Dictionary<,>),
+        typeof(SortedDictionary<,>),
         typeof(List<>),
+        typeof(LinkedList<>),
         typeof(HashSet<>),
+        typeof(SortedSet<>),
         typeof(Queue<>),
+        typeof(PriorityQueue<,>),
         typeof(Stack<>),
+        typeof(System.Collections.ObjectModel.Collection<>),
         typeof(ConcurrentDictionary<,>),
         typeof(ConcurrentQueue<>),
+        typeof(ConcurrentStack<>),
         typeof(ConcurrentBag<>),
     ];
 
@@ -385,8 +391,9 @@ public sealed class DomainConventionsTests
                 foreach (FieldInfo field in staticFields)
                 {
                     Type fieldType = field.FieldType;
-                    if (fieldType.IsGenericType
-                        && ForbiddenMutableStaticCollectionDefinitions.Contains(fieldType.GetGenericTypeDefinition()))
+                    if (fieldType.IsArray
+                        || (fieldType.IsGenericType
+                            && ForbiddenMutableStaticCollectionDefinitions.Contains(fieldType.GetGenericTypeDefinition())))
                     {
                         violations.Add($"{type.FullName}.{field.Name} ({fieldType.Name})");
                     }
@@ -444,19 +451,48 @@ public sealed class DomainConventionsTests
 
             string[] lines = File.ReadAllLines(filePath);
             bool insideRawString = false;
+            bool insideBlockComment = false;
             for (int i = 0; i < lines.Length; i++)
             {
                 string trimmed = lines[i].Trim();
-                if (trimmed.Contains("\"\"\"", StringComparison.Ordinal))
+                int tripleQuotes = CountOccurrences(trimmed, "\"\"\"");
+                if (tripleQuotes > 0)
                 {
-                    insideRawString = !insideRawString;
+                    if ((tripleQuotes % 2) != 0)
+                    {
+                        insideRawString = !insideRawString;
+                    }
+
                     continue;
                 }
 
-                if (insideRawString
-                    || trimmed.StartsWith("//", StringComparison.Ordinal)
-                    || trimmed.StartsWith('*')
-                    || trimmed.StartsWith("/*", StringComparison.Ordinal))
+                if (insideRawString)
+                {
+                    continue;
+                }
+
+                if (insideBlockComment)
+                {
+                    if (trimmed.Contains("*/", StringComparison.Ordinal))
+                    {
+                        insideBlockComment = false;
+                    }
+
+                    continue;
+                }
+
+                if (trimmed.StartsWith("/*", StringComparison.Ordinal))
+                {
+                    if (!trimmed.Contains("*/", StringComparison.Ordinal))
+                    {
+                        insideBlockComment = true;
+                    }
+
+                    continue;
+                }
+
+                if (trimmed.StartsWith("//", StringComparison.Ordinal)
+                    || trimmed.StartsWith('*'))
                 {
                     continue;
                 }
@@ -477,6 +513,19 @@ public sealed class DomainConventionsTests
         return !type.IsDefined(typeof(CompilerGeneratedAttribute), inherit: false)
             && !string.Equals(type.Name, "<Module>", StringComparison.Ordinal)
             && !type.Name.StartsWith('<');
+    }
+
+    private static int CountOccurrences(string text, string value)
+    {
+        int count = 0;
+        int index = 0;
+        while ((index = text.IndexOf(value, index, StringComparison.Ordinal)) >= 0)
+        {
+            count++;
+            index += value.Length;
+        }
+
+        return count;
     }
 
     private static string StripGenericArity(string typeName)

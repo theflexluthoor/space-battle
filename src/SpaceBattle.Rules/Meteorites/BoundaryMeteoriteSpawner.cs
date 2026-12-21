@@ -1,3 +1,4 @@
+using System.Collections.Immutable;
 using SpaceBattle.BattleCore.Primitives;
 using SpaceBattle.BattleCore.Randomness;
 using SpaceBattle.Contracts.Results;
@@ -14,7 +15,7 @@ public sealed class BoundaryMeteoriteSpawner : IMeteoriteSpawner
     private const double EdgeUsableFraction = 0.8;
     private const double MaxInwardDeviationRadians = Math.PI / 4.0;
 
-    private static readonly BoundaryEdge[] Edges =
+    private static readonly ImmutableArray<BoundaryEdge> Edges =
     [
         new(
             static (bounds, u) => Vector2D.Create(bounds.MinX, bounds.MinY + (u * bounds.Height)).Value,

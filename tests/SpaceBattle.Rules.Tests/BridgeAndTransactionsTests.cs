@@ -15,7 +15,7 @@ namespace SpaceBattle.Rules.Tests;
 public sealed class BridgeAndTransactionsTests
 {
     [Fact]
-    public void BridgeBattleCommand_ShouldSupportTransparentReplacementAndO1Stop()
+    public async Task BridgeBattleCommand_ShouldSupportTransparentReplacementAndO1Stop()
     {
         ShipId shipId = ShipId.New();
         ShipId otherShipId = ShipId.New();
@@ -57,6 +57,27 @@ public sealed class BridgeAndTransactionsTests
         Assert.Equal(NullBattleCommand.CanonicalType, bridge.CommandType);
         Assert.True(bridge.Execute(context).IsSuccess);
         Assert.Equal(["Move", "Rotate"], context.Log);
+
+        // Concurrent opposing ReplaceWith(A->B / B->A) never forms a cycle.
+        for (int iteration = 0; iteration < 200; iteration++)
+        {
+            BridgeBattleCommand a = BridgeBattleCommand.Create(move).Value;
+            BridgeBattleCommand b = BridgeBattleCommand.Create(rotate).Value;
+            using Barrier barrier = new(2);
+            Task<DomainResult> t1 = Task.Run(() =>
+            {
+                barrier.SignalAndWait();
+                return a.ReplaceWith(b);
+            });
+            Task<DomainResult> t2 = Task.Run(() =>
+            {
+                barrier.SignalAndWait();
+                return b.ReplaceWith(a);
+            });
+            DomainResult[] outcomes = await Task.WhenAll(t1, t2);
+            Assert.Equal(1, outcomes.Count(static r => r.IsSuccess));
+            Assert.Equal(1, outcomes.Count(static r => r.IsFailure && r.Error.Code == "BridgeCommand.CyclicReference"));
+        }
     }
 
     [Fact]

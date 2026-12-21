@@ -8,6 +8,7 @@ namespace SpaceBattle.Rules.Scoping;
 /// </summary>
 public sealed class HotSwapProxyRuleScope : IRuleScope
 {
+    private static readonly Lock SwapGraphLock = new();
     private IRuleScope _target;
 
     public HotSwapProxyRuleScope(string name, IRuleScope initialTarget)
@@ -27,18 +28,21 @@ public sealed class HotSwapProxyRuleScope : IRuleScope
     {
         ArgumentNullException.ThrowIfNull(newTarget);
 
-        HashSet<IRuleScope> visited = new(ReferenceEqualityComparer.Instance);
-        for (IRuleScope? cursor = newTarget; cursor is not null; cursor = cursor.Parent)
+        using (SwapGraphLock.EnterScope())
         {
-            if (ReferenceEquals(cursor, this) || !visited.Add(cursor))
+            HashSet<IRuleScope> visited = new(ReferenceEqualityComparer.Instance);
+            for (IRuleScope? cursor = newTarget; cursor is not null; cursor = cursor.Parent)
             {
-                throw new ArgumentException(
-                    "HotSwapProxyRuleScope target would create a cycle in the scope hierarchy.",
-                    nameof(newTarget));
+                if (ReferenceEquals(cursor, this) || !visited.Add(cursor))
+                {
+                    throw new ArgumentException(
+                        "HotSwapProxyRuleScope target would create a cycle in the scope hierarchy.",
+                        nameof(newTarget));
+                }
             }
-        }
 
-        Volatile.Write(ref _target, newTarget);
+            Volatile.Write(ref _target, newTarget);
+        }
     }
 
     public bool TryGetFactory(string key, [NotNullWhen(true)] out Func<object?[], object>? factory)

@@ -1,3 +1,4 @@
+using System.Collections.Immutable;
 using System.Diagnostics.CodeAnalysis;
 using System.Globalization;
 using System.Runtime.InteropServices;
@@ -43,9 +44,9 @@ public sealed class ConsoleBattleSpectator : IDisposable
     private const int GridHeight = 11;
     private const int MinDisplayWidth = 60;
 
-    private static readonly char[] HeadingGlyphs = ['→', '↗', '↑', '↖', '←', '↙', '↓', '↘'];
-    private static readonly string[] DirectionShort = ["E", "NE", "N", "NW", "W", "SW", "S", "SE"];
-    private static readonly string[] AnsiForegroundByStyle =
+    private static readonly ImmutableArray<char> HeadingGlyphs = ['→', '↗', '↑', '↖', '←', '↙', '↓', '↘'];
+    private static readonly ImmutableArray<string> DirectionShort = ["E", "NE", "N", "NW", "W", "SW", "S", "SE"];
+    private static readonly ImmutableArray<string> AnsiForegroundByStyle =
     [
         "\x1b[38;2;38;54;86m",    // GridDot
         "\x1b[38;2;56;82;124m",   // GridCross

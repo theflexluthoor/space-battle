@@ -404,4 +404,166 @@ public sealed class ExecutionServerSnapshotAndLoadTests
         sw.Stop();
         return sw.ElapsedMilliseconds;
     }
+
+    [Fact]
+    public async Task RemoveWorkerAndRestoreGuards_ShouldRejectInvalidRemovalsAndReplayFailures()
+    {
+        FixedTimeProvider clock = new(BaseUtc);
+        WorkerOptions opts = WorkerOptions.Create(64, 4, 2, 4, TimeSpan.FromMilliseconds(2), TimeSpan.FromMinutes(5)).Value;
+        using BattleExecutionServer server = new(clock, opts, initialWorkerCount: 3);
+
+        // Hold worker-1 inside a control task while RemoveWorkerAsync("worker-1", "worker-2") is in flight.
+        using ManualResetEventSlim releaseHold = new(false);
+        using ManualResetEventSlim enteredHold = new(false);
+        Task holdW1 = server.GetWorker("worker-1").EnqueueControlTask(_ =>
+        {
+            enteredHold.Set();
+            releaseHold.Wait(TimeSpan.FromSeconds(5));
+        });
+        Assert.True(enteredHold.Wait(TimeSpan.FromSeconds(5)));
+
+        Task<DomainResult> removingW1 = server.RemoveWorkerAsync("worker-1", "worker-2");
+        await SpinWaitConditionAsync(() => server.RemoveWorkerAsync("worker-1", "worker-3").Result.IsFailure, TimeSpan.FromSeconds(5));
+
+        Assert.Equal("ExecutionServer.WorkerAlreadyRemoving", (await server.RemoveWorkerAsync("worker-1", "worker-3")).Error!.Code);
+        Assert.Equal("ExecutionServer.WorkerIsEvacuationTarget", (await server.RemoveWorkerAsync("worker-2", "worker-3")).Error!.Code);
+        Assert.Equal("ExecutionServer.InvalidEvacuationTarget", (await server.RemoveWorkerAsync("worker-3", "worker-1")).Error!.Code);
+
+        (BattleSession sPin, Dictionary<FleetId, QueuedBotCommandSource> srcPin) =
+            ExecutionPrimitivesAndSchedulerTests.CreateTestSession(SessionId.New(), maxTicks: 5);
+        await Assert.ThrowsAsync<KeyNotFoundException>(() =>
+            server.RegisterGameAsync(new GameActor(sPin, srcPin, BaseUtc), preferredWorkerId: "worker-1"));
+
+        // CaptureSnapshotAndShutdownAsync waits for in-flight removal of worker-1 to finish cleanly.
+        Task<ServerExecutionSnapshot> shutdownTask = server.CaptureSnapshotAndShutdownAsync();
+        releaseHold.Set();
+        await Task.WhenAll(holdW1, removingW1).WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.True((await removingW1).IsSuccess);
+        _ = await shutdownTask.WaitAsync(TimeSpan.FromSeconds(5));
+
+        // Two workers evacuating concurrently into the same target increment/decrement refcount cleanly.
+        using BattleExecutionServer serverRef = new(clock, opts, initialWorkerCount: 3);
+        using ManualResetEventSlim releaseShared = new(false);
+        using ManualResetEventSlim enteredShared1 = new(false);
+        using ManualResetEventSlim enteredShared2 = new(false);
+        Task holdS1 = serverRef.GetWorker("worker-1").EnqueueControlTask(_ =>
+        {
+            enteredShared1.Set();
+            releaseShared.Wait(TimeSpan.FromSeconds(5));
+        });
+        Task holdS2 = serverRef.GetWorker("worker-2").EnqueueControlTask(_ =>
+        {
+            enteredShared2.Set();
+            releaseShared.Wait(TimeSpan.FromSeconds(5));
+        });
+        Assert.True(enteredShared1.Wait(TimeSpan.FromSeconds(5)));
+        Assert.True(enteredShared2.Wait(TimeSpan.FromSeconds(5)));
+        Task<DomainResult> rem1 = serverRef.RemoveWorkerAsync("worker-1", "worker-3");
+        Task<DomainResult> rem2 = serverRef.RemoveWorkerAsync("worker-2", "worker-3");
+        await SpinWaitConditionAsync(() => serverRef.RemoveWorkerAsync("worker-3", "worker-1").Result.IsFailure, TimeSpan.FromSeconds(5));
+        releaseShared.Set();
+        await Task.WhenAll(holdS1, holdS2, rem1, rem2).WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.True((await rem1).IsSuccess);
+        Assert.True((await rem2).IsSuccess);
+        Assert.Single(serverRef.WorkerIds);
+
+        // Failed AttachAsync rolls back _reservedSessions so the same SessionId can be re-registered.
+        using BattleExecutionServer server2 = new(clock, opts, initialWorkerCount: 1);
+        SessionId retrySessionId = SessionId.New();
+        (BattleSession retrySession, Dictionary<FleetId, QueuedBotCommandSource> retrySources) =
+            ExecutionPrimitivesAndSchedulerTests.CreateTestSession(retrySessionId, maxTicks: 5);
+        using CancellationTokenSource alreadyCancelled = new();
+        await alreadyCancelled.CancelAsync();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+            server2.RegisterGameAsync(new GameActor(retrySession, retrySources, BaseUtc), cancellationToken: alreadyCancelled.Token));
+        // Retry with non-cancelled token must succeed (reservation was rolled back).
+        BattleSessionExecutionProxy attached = await server2.RegisterGameAsync(new GameActor(retrySession, retrySources, BaseUtc));
+        Assert.NotNull(attached);
+
+        // Build snapshot at tick 1 with one executed command and exercise all RestoreFromSnapshotAsync guards.
+        Assert.True((await attached.SubmitCommandAsync(retrySession.Fleets[0].Id, MoveShipCommand.Create(retrySession.Fleets[0].Ships[0].Id).Value)).IsSuccess);
+        Assert.True((await attached.StepTickAsync()).IsSuccess);
+        ServerExecutionSnapshot validSnap = await server2.CaptureSnapshotAndShutdownAsync();
+        GameExecutionSnapshot gameSnap = validSnap.Games[0];
+
+        static RestoredBattleSessionRegistration Restorer(GameExecutionSnapshot gs, int cap = int.MaxValue, int maxTicks = 5)
+        {
+            (BattleSession s, Dictionary<FleetId, QueuedBotCommandSource> src) =
+                ExecutionPrimitivesAndSchedulerTests.CreateTestSession(gs.SessionId, maxTicks: maxTicks, fleetQueueCapacity: cap);
+            return new RestoredBattleSessionRegistration(s, src);
+        }
+
+        // Duplicate executed tick batch rejected.
+        GameExecutionSnapshot dupBatchSnap = new(
+            gameSnap.SessionId, gameSnap.WorkerId, gameSnap.CurrentTick, gameSnap.Generation, gameSnap.Config,
+            gameSnap.RadarSnapshot, [gameSnap.ExecutedCommands[0], gameSnap.ExecutedCommands[0]], [], []);
+        await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            BattleExecutionServer.RestoreFromSnapshotAsync(
+                new ServerExecutionSnapshot(validSnap.CapturedAtUtc, validSnap.WorkerIds, [dupBatchSnap]),
+                gs => Restorer(gs),
+                clock,
+                opts));
+
+        // Future executed tick batch rejected.
+        ExecutedTickCommands futureBatch = new(gameSnap.CurrentTick + 1, gameSnap.ExecutedCommands[0].Commands);
+        GameExecutionSnapshot futureBatchSnap = new(
+            gameSnap.SessionId, gameSnap.WorkerId, gameSnap.CurrentTick, gameSnap.Generation, gameSnap.Config,
+            gameSnap.RadarSnapshot, [futureBatch], [], []);
+        await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            BattleExecutionServer.RestoreFromSnapshotAsync(
+                new ServerExecutionSnapshot(validSnap.CapturedAtUtc, validSnap.WorkerIds, [futureBatchSnap]),
+                gs => Restorer(gs),
+                clock,
+                opts));
+
+        // Replay queue-full rejected instead of silently dropped (2 commands replayed into capacity-1 queue).
+        QueuedFleetCommand cmd1 = gameSnap.ExecutedCommands[0].Commands[0];
+        GameExecutionSnapshot overflowSnap = new(
+            gameSnap.SessionId, gameSnap.WorkerId, gameSnap.CurrentTick, gameSnap.Generation, gameSnap.Config,
+            gameSnap.RadarSnapshot, [new ExecutedTickCommands(1, [cmd1, cmd1])], [], []);
+        await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            BattleExecutionServer.RestoreFromSnapshotAsync(
+                new ServerExecutionSnapshot(validSnap.CapturedAtUtc, validSnap.WorkerIds, [overflowSnap]),
+                gs => Restorer(gs, cap: 1),
+                clock,
+                opts));
+
+        // Radar divergence rejected.
+        QueuedFleetCommand wrongPending = new(gameSnap.ExecutedCommands[0].Commands[0].FleetId, NullBattleCommand.Create(retrySession.Fleets[0].Ships[0].Id).Value);
+        GameExecutionSnapshot divergentSnap = new(
+            gameSnap.SessionId, gameSnap.WorkerId, gameSnap.CurrentTick, gameSnap.Generation, gameSnap.Config,
+            gameSnap.RadarSnapshot, [new ExecutedTickCommands(1, [wrongPending])], [], []);
+        await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            BattleExecutionServer.RestoreFromSnapshotAsync(
+                new ServerExecutionSnapshot(validSnap.CapturedAtUtc, validSnap.WorkerIds, [divergentSnap]),
+                gs => Restorer(gs),
+                clock,
+                opts));
+
+        // Pending fleet command enqueue failure rejected.
+        GameExecutionSnapshot badPendingSnap = new(
+            gameSnap.SessionId, gameSnap.WorkerId, gameSnap.CurrentTick, gameSnap.Generation, gameSnap.Config,
+            gameSnap.RadarSnapshot, gameSnap.ExecutedCommands, [],
+            [new QueuedFleetCommand(FleetId.New(), NullBattleCommand.Create(retrySession.Fleets[0].Ships[0].Id).Value)]);
+        await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            BattleExecutionServer.RestoreFromSnapshotAsync(
+                new ServerExecutionSnapshot(validSnap.CapturedAtUtc, validSnap.WorkerIds, [badPendingSnap]),
+                gs => Restorer(gs),
+                clock,
+                opts));
+    }
+
+    private static async Task SpinWaitConditionAsync(Func<bool> predicate, TimeSpan timeout)
+    {
+        DateTime deadline = DateTime.UtcNow + timeout;
+        while (!predicate())
+        {
+            if (DateTime.UtcNow >= deadline)
+            {
+                throw new TimeoutException("Condition was not satisfied in time.");
+            }
+
+            await Task.Delay(1);
+        }
+    }
 }

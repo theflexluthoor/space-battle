@@ -1335,7 +1335,16 @@ public sealed class SpaceBattleCompositionRoot : IDisposable
                 return new RestoredBattleSessionRegistration(exactRebuild.Session, exactRebuild.FleetCommandSources);
             }
 
-            // Fallback reconstruction when restoring a standard duel into a fresh process without an in-memory blueprint.
+            // Fallback reconstruction is restricted strictly to standard 2-fleet x 2-ship duels
+            // (and verified bit-for-bit against RadarSnapshot by RestoreFromSnapshotAsync).
+            if (snapshot.RadarSnapshot.Fleets.Count != 2
+                || snapshot.RadarSnapshot.Fleets[0].Ships.Count != 2
+                || snapshot.RadarSnapshot.Fleets[1].Ships.Count != 2)
+            {
+                throw new InvalidOperationException(
+                    $"No blueprint is registered for non-standard session '{snapshot.SessionId}'. Register a BattleSessionBlueprint before restoring.");
+            }
+
             FleetTelemetrySnapshot firstFleet = snapshot.RadarSnapshot.Fleets[0];
             FleetTelemetrySnapshot secondFleet = snapshot.RadarSnapshot.Fleets[1];
 

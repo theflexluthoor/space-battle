@@ -1388,6 +1388,213 @@ public sealed class BattleSessionTests
         Assert.Equal(25.0, collSession.Fleets[0].Ships[0].Position.X, 6);
     }
 
+    [Fact]
+    public void StepTick_PostCommitHookException_ShouldPreserveEntityEventsAndReportHookError()
+    {
+        FixedTimeProvider clock = new(BaseTimestamp);
+        WeaponCatalog weapons = CreateWeaponCatalog(clock);
+        FleetId fleetAId = FleetId.Parse("00000000-0000-0000-0000-0000000000a1");
+        FleetId fleetBId = FleetId.Parse("00000000-0000-0000-0000-0000000000b1");
+        ShipId shipA = ShipId.New();
+        ShipId shipB = ShipId.New();
+        ShipClass cls = CreateShipClass(maxHull: 100, maxShield: 50, speed: 5.0, hitboxRadius: 2.0);
+        FleetComposition compA = BuildSingleShipFleet(
+            fleetAId, PlayerId.New(), shipA, cls, Vector2D.Create(20.0, 50.0).Value, DiscreteAngle.Create(0, 8).Value);
+        FleetComposition compB = BuildSingleShipFleet(
+            fleetBId, PlayerId.New(), shipB, cls, Vector2D.Create(150.0, 50.0).Value, DiscreteAngle.Create(4, 8).Value);
+
+        BattleSession session = BattleSession.Create(
+            CreateConfig(maxTicks: 5),
+            new BattleFleetParticipant(compA, new DelegateBotCommandSource(_ => [MoveShipCommand.Create(shipA).Value])),
+            new BattleFleetParticipant(compB, new DelegateBotCommandSource(_ => [])),
+            weapons,
+            clock,
+            new BattleSessionPolicies { RulePipeline = new ThrowingAfterCommitPipeline() });
+
+        TickExecutionReport report = session.StepTick().Value;
+        Assert.Equal(25.0, session.Fleets[0].Ships[0].Position.X, 6);
+        Assert.Single(report.TickEvents.OfType<ShipMovedEvent>());
+        Assert.Empty(session.Fleets[0].Ships[0].DomainEvents);
+        Assert.Contains(
+            report.TickEvents.OfType<BattleCommandRejectedEvent>(),
+            static r => r.ErrorCode == "BattleSession.PostCommitHookException");
+    }
+
+    [Fact]
+    public void StepTick_PolicyFailuresAndForeignWinner_ShouldReturnFailureWithoutCorruptingStatus()
+    {
+        FixedTimeProvider clock = new(BaseTimestamp);
+        WeaponCatalog weapons = CreateWeaponCatalog(clock);
+        FleetId fleetAId = FleetId.Parse("00000000-0000-0000-0000-0000000000a2");
+        FleetId fleetBId = FleetId.Parse("00000000-0000-0000-0000-0000000000b2");
+        PlayerId playerA = PlayerId.New();
+        PlayerId playerB = PlayerId.New();
+        ShipId shipA = ShipId.New();
+        ShipId shipB = ShipId.New();
+        ShipClass cls = CreateShipClass(maxHull: 100, maxShield: 50, speed: 5.0, hitboxRadius: 2.0);
+        FleetComposition compA = BuildSingleShipFleet(
+            fleetAId, playerA, shipA, cls, Vector2D.Create(20.0, 50.0).Value, DiscreteAngle.Create(0, 8).Value);
+        FleetComposition compB = BuildSingleShipFleet(
+            fleetBId, playerB, shipB, cls, Vector2D.Create(30.0, 50.0).Value, DiscreteAngle.Create(4, 8).Value);
+
+        // 1. Initial sensor policy failure throws on BattleSession.Create.
+        Assert.Throws<InvalidOperationException>(() => BattleSession.Create(
+            CreateConfig(maxTicks: 5),
+            new BattleFleetParticipant(compA, new DelegateBotCommandSource(_ => [])),
+            new BattleFleetParticipant(compB, new DelegateBotCommandSource(_ => [])),
+            weapons,
+            clock,
+            new BattleSessionPolicies { SensorPolicy = new FailingSensorPolicy(failAtTick: 0) }));
+
+        // 2. Runtime sensor policy failure rolls back CurrentTick and returns Failure.
+        BattleSession sensorFailSession = BattleSession.Create(
+            CreateConfig(maxTicks: 5),
+            new BattleFleetParticipant(compA, new DelegateBotCommandSource(_ => [])),
+            new BattleFleetParticipant(compB, new DelegateBotCommandSource(_ => [])),
+            weapons,
+            clock,
+            new BattleSessionPolicies { SensorPolicy = new FailingSensorPolicy(failAtTick: 1) });
+        DomainResult<TickExecutionReport> sensorFail = sensorFailSession.StepTick();
+        Assert.True(sensorFail.IsFailure);
+        Assert.Equal("Sensor.Boom", sensorFail.Error.Code);
+        Assert.Equal(0, sensorFailSession.CurrentTick);
+
+        // 3. Damage model failure returns Failure cleanly without throwing.
+        BattleSession damageFailSession = BattleSession.Create(
+            CreateConfig(maxTicks: 5),
+            new BattleFleetParticipant(compA, new DelegateBotCommandSource(ctx => ctx.TickNumber == 1 ? [LaunchMissileCommand.Create(shipA, LaserWeaponId).Value] : [])),
+            new BattleFleetParticipant(compB, new DelegateBotCommandSource(_ => [])),
+            weapons,
+            clock,
+            new BattleSessionPolicies { DamageModel = new FailingDamageModel() });
+        DomainResult<TickExecutionReport> damageFail = damageFailSession.StepTick();
+        Assert.True(damageFail.IsFailure);
+        Assert.Equal("Damage.Boom", damageFail.Error.Code);
+
+        // 4. Victory policy failure and foreign WinnerPlayerId keep Status Running and CompletedEvent null.
+        BattleSession victoryFailSession = BattleSession.Create(
+            CreateConfig(maxTicks: 5),
+            new BattleFleetParticipant(compA, new DelegateBotCommandSource(_ => [])),
+            new BattleFleetParticipant(compB, new DelegateBotCommandSource(_ => [])),
+            weapons,
+            clock,
+            new BattleSessionPolicies { VictoryPolicy = new StubVictoryPolicy(DomainResult.Failure<BattleOutcomeEvaluation>("Victory.Boom", "boom")) });
+        DomainResult<TickExecutionReport> victoryFail = victoryFailSession.StepTick();
+        Assert.True(victoryFail.IsFailure);
+        Assert.Equal("Victory.Boom", victoryFail.Error.Code);
+        Assert.Equal(BattleSessionStatus.Running, victoryFailSession.Status);
+
+        BattleSession foreignWinnerSession = BattleSession.Create(
+            CreateConfig(maxTicks: 5),
+            new BattleFleetParticipant(compA, new DelegateBotCommandSource(_ => [])),
+            new BattleFleetParticipant(compB, new DelegateBotCommandSource(_ => [])),
+            weapons,
+            clock,
+            new BattleSessionPolicies
+            {
+                VictoryPolicy = new StubVictoryPolicy(
+                    DomainResult.Success(BattleOutcomeEvaluation.Victory(fleetAId, PlayerId.New()))),
+            });
+        DomainResult<TickExecutionReport> foreignWinner = foreignWinnerSession.StepTick();
+        Assert.True(foreignWinner.IsFailure);
+        Assert.Equal("BattleSession.InvalidWinnerPlayer", foreignWinner.Error.Code);
+        Assert.Equal(BattleSessionStatus.Running, foreignWinnerSession.Status);
+        Assert.Null(foreignWinnerSession.CompletedEvent);
+    }
+
+    [Fact]
+    public void StepTick_MultipleMissileHits_ShouldCommitEventsInChronologicalTimeOfImpactOrder()
+    {
+        FixedTimeProvider clock = new(BaseTimestamp);
+        WeaponCatalog weapons = CreateWeaponCatalog(clock);
+        FleetId fleetAId = FleetId.Parse("00000000-0000-0000-0000-0000000000c1");
+        FleetId fleetBId = FleetId.Parse("00000000-0000-0000-0000-0000000000c2");
+        ShipId shipA = ShipId.New();
+        ShipId shipB = ShipId.New();
+        ShipClass cls = CreateShipClass(maxHull: 100, maxShield: 50, speed: 1.0, hitboxRadius: 2.0);
+        FleetComposition compA = BuildSingleShipFleet(
+            fleetAId, PlayerId.New(), shipA, cls, Vector2D.Create(20.0, 50.0).Value, DiscreteAngle.Create(0, 8).Value);
+        FleetComposition compB = BuildSingleShipFleet(
+            fleetBId, PlayerId.New(), shipB, cls, Vector2D.Create(29.0, 50.0).Value, DiscreteAngle.Create(4, 8).Value);
+
+        // Fire slow laser first (smaller deterministic MissileId, hits later) and fast torpedo second (larger MissileId, hits earlier).
+        BattleSession session = BattleSession.Create(
+            CreateConfig(maxTicks: 5),
+            new BattleFleetParticipant(compA, new DelegateBotCommandSource(ctx => ctx.TickNumber == 1
+                ? [LaunchMissileCommand.Create(shipA, LaserWeaponId).Value, LaunchMissileCommand.Create(shipA, FastTorpedoWeaponId).Value]
+                : [])),
+            new BattleFleetParticipant(compB, new DelegateBotCommandSource(_ => [])),
+            weapons,
+            clock);
+
+        TickExecutionReport report = session.StepTick().Value;
+        DirectHitRecordedEvent[] hits = report.TickEvents.OfType<DirectHitRecordedEvent>().ToArray();
+        Assert.Equal(2, hits.Length);
+        Assert.True(hits[0].TimeOfImpact <= hits[1].TimeOfImpact);
+        Assert.True(hits[0].TimeOfImpact < hits[1].TimeOfImpact);
+    }
+
+    private sealed class ThrowingAfterCommitPipeline : IRuleExecutionPipeline
+    {
+        public ActionInterceptionDecision BeforeAction(BattleActionContext context) => ActionInterceptionDecision.Allow();
+
+        public void AfterActionCommitted(BattleActionContext context) => throw new InvalidOperationException("post-commit boom");
+
+        public void OnTickPhase(ITickPhaseContext context)
+        {
+        }
+    }
+
+    private sealed class FailingSensorPolicy(int failAtTick) : ISensorVisibilityPolicy
+    {
+        public SensorProfile Profile => SensorProfile.Create(visionRadius: 100.0, refreshIntervalTicks: 1).Value;
+
+        public IReadOnlyList<IDomainEvent> DomainEvents => [];
+
+        public DomainResult Configure(SensorProfile profile) => DomainResult.Success();
+
+        public bool ShouldRecalculate(int tickNumber) => true;
+
+        public DomainResult<FleetVisibilitySnapshot> ComputeVisibility(
+            FleetAggregate observerFleet,
+            IReadOnlyList<FleetAggregate> allFleets,
+            IReadOnlyList<MissileEntity> activeMissiles,
+            int tickNumber)
+        {
+            return tickNumber == failAtTick
+                ? DomainResult.Failure<FleetVisibilitySnapshot>("Sensor.Boom", "sensor failed")
+                : DomainResult.Success(new FleetVisibilitySnapshot(observerFleet.Id, tickNumber, [], []));
+        }
+
+        public void ClearDomainEvents()
+        {
+        }
+    }
+
+    private sealed class FailingDamageModel : IDamageModel
+    {
+        public DamageModelConfig Configuration => DamageModelConfig.Standard;
+
+        public IReadOnlyList<IDomainEvent> DomainEvents => [];
+
+        public DomainResult Configure(DamageModelConfig configuration) => DomainResult.Success();
+
+        public DomainResult<DamageBreakdown> CalculateDamage(int rawDamage, HitPoints currentShield)
+            => DomainResult.Failure<DamageBreakdown>("Damage.Boom", "damage failed");
+
+        public void ClearDomainEvents()
+        {
+        }
+    }
+
+    private sealed class StubVictoryPolicy(DomainResult<BattleOutcomeEvaluation> result) : IVictoryConditionsPolicy
+    {
+        public DomainResult<BattleOutcomeEvaluation> Evaluate(
+            IReadOnlyList<FleetAggregate> fleets,
+            int currentTick,
+            int maxTicks) => result;
+    }
+
     private sealed record TestHookEvent(
         Guid EventId,
         DateTimeOffset OccurredAtUtc,

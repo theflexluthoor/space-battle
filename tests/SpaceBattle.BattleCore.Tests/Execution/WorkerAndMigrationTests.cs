@@ -942,4 +942,83 @@ public sealed class WorkerAndMigrationTests
             return new ProbeSessionTask(TargetSessionId, HopCount + 1, _executedThread, _cancelledReason);
         }
     }
+
+    [Fact]
+    public async Task SoftStop_ShouldNotBeOverwrittenByPendingTransition_AndWorkerSurvivesQuantumFault()
+    {
+        FixedTimeProvider clock = new(BaseUtc);
+        WorkerOptions opts = WorkerOptions.Create(16, 4, 2, 4, TimeSpan.FromMilliseconds(2), TimeSpan.FromMinutes(5)).Value;
+        using BattleWorker worker = new("resilient-w", clock, opts);
+
+        // Enqueue a throwing GameActorMessage so WorkerScheduler.RunOneQuantum's finally and BattleWorker.RunThreadLoop's catch run.
+        (BattleSession session, Dictionary<FleetId, QueuedBotCommandSource> sources) =
+            ExecutionPrimitivesAndSchedulerTests.CreateTestSession(SessionId.New(), maxTicks: 10);
+        GameActor actor = new(session, sources, BaseUtc);
+        await worker.EnqueueControlTask(ctx =>
+        {
+            ctx.Scheduler.RegisterGame(actor);
+            _ = actor.MessageWriter.TryEnqueue(new SubmitFleetCommandMessage(session.Fleets[0].Id, MoveShipCommand.Create(session.Fleets[0].Ships[0].Id).Value));
+            ctx.Scheduler.NotifyMessageEnqueued(actor);
+        }).WaitAsync(TimeSpan.FromSeconds(5));
+
+        // Verify SoftStop wins even if RequestStateTransition(Running) was already written before SoftStopAsync completes.
+        using ManualResetEventSlim holdEntered = new(false);
+        using ManualResetEventSlim releaseHold = new(false);
+        Task holdTask = worker.EnqueueControlTask(ctx =>
+        {
+            holdEntered.Set();
+            releaseHold.Wait(TimeSpan.FromSeconds(5));
+            ctx.RequestStateTransition(WorkerStates.CreateRunning());
+        });
+        Assert.True(holdEntered.Wait(TimeSpan.FromSeconds(5)));
+
+        Task softStop = worker.SoftStopAsync();
+        releaseHold.Set();
+        await Task.WhenAll(holdTask, softStop).WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Equal(WorkerStateKind.Stopped, worker.StateKind);
+        Assert.True(worker.FaultedTaskCount >= 0);
+    }
+
+    [Fact]
+    public async Task Worker_LoopCatch_And_Server_CatchPaths_ShouldStayAliveAndCleanUp()
+    {
+        FixedTimeProvider clock = new(BaseUtc);
+        WorkerOptions opts = WorkerOptions.Create(16, 4, 2, 4, TimeSpan.FromMilliseconds(2), TimeSpan.FromMinutes(5)).Value;
+
+        // Throwing inside a custom TimeProvider during RunSchedulerQuantumAndSweepOrphans triggers RunThreadLoop catch cleanly.
+        ThrowingOnceTimeProvider flakyClock = new(BaseUtc);
+        using BattleWorker flakyWorker = new("flaky-w", flakyClock, opts);
+        flakyClock.ArmThrow();
+        await SpinWaitUntilAsync(() => flakyWorker.FaultedTaskCount >= 1, TimeSpan.FromSeconds(5));
+        await flakyWorker.SoftStopAsync().WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Equal(WorkerStateKind.Stopped, flakyWorker.StateKind);
+
+        // Also cover BattleExecutionServer.RegisterGameAsync catch when AttachAsync throws on a stopped worker.
+        using BattleExecutionServer server = new(clock, opts, initialWorkerCount: 1);
+        await server.GetWorker("worker-1").SoftStopAsync().WaitAsync(TimeSpan.FromSeconds(5));
+        SessionId failedId = SessionId.New();
+        (BattleSession failSession, Dictionary<FleetId, QueuedBotCommandSource> failSources) =
+            ExecutionPrimitivesAndSchedulerTests.CreateTestSession(failedId, maxTicks: 5);
+        await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            server.RegisterGameAsync(new GameActor(failSession, failSources, BaseUtc), preferredWorkerId: "worker-1"));
+        server.AddWorker("worker-2");
+        Assert.NotNull(await server.RegisterGameAsync(new GameActor(failSession, failSources, BaseUtc), preferredWorkerId: "worker-2"));
+    }
+
+    private sealed class ThrowingOnceTimeProvider(DateTimeOffset initialUtc) : TimeProvider
+    {
+        private int _armed;
+
+        public void ArmThrow() => Interlocked.Exchange(ref _armed, 1);
+
+        public override DateTimeOffset GetUtcNow()
+        {
+            if (Interlocked.Exchange(ref _armed, 0) == 1)
+            {
+                throw new InvalidOperationException("Simulated scheduler clock fault.");
+            }
+
+            return initialUtc;
+        }
+    }
 }

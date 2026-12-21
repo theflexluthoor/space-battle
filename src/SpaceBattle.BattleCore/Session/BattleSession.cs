@@ -85,7 +85,12 @@ public sealed class BattleSession
         Status = BattleSessionStatus.Running;
         Outcome = BattleOutcomeEvaluation.InProgress();
 
-        RefreshSensorVisibility(tickNumber: 0);
+        DomainResult initialSensors = RefreshSensorVisibility(tickNumber: 0);
+        if (initialSensors.IsFailure)
+        {
+            throw new InvalidOperationException(
+                $"Initial sensor visibility failed: {initialSensors.Error.Code} – {initialSensors.Error.Message}");
+        }
 
         _domainEvents.Add(new BattleSessionInitializedEvent(
             Guid.NewGuid(),
@@ -268,7 +273,12 @@ public sealed class BattleSession
 
         if (_sensorPolicy.ShouldRecalculate(CurrentTick))
         {
-            RefreshSensorVisibility(CurrentTick);
+            DomainResult sensorResult = RefreshSensorVisibility(CurrentTick);
+            if (sensorResult.IsFailure)
+            {
+                CurrentTick--;
+                return DomainResult.Failure<TickExecutionReport>(sensorResult.Error);
+            }
         }
 
         Dictionary<ShipId, Vector2D> shipStartPositions = CaptureAliveShipStartPositions();
@@ -318,10 +328,18 @@ public sealed class BattleSession
 
         DeactivateOutOfBoundsMissiles(tickEvents);
         PruneInactiveMissiles();
-        ApplyBatchedShipDamage(pendingDamageByShip, tickEvents);
+        DomainResult damageResult = ApplyBatchedShipDamage(pendingDamageByShip, tickEvents);
+        if (damageResult.IsFailure)
+        {
+            return DomainResult.Failure<TickExecutionReport>(damageResult.Error);
+        }
 
         // Phase 6: Fleet status, victory evaluation, completion event generation, and TickEnd hooks.
-        EvaluateFleetStatusesAndOutcome(tickTimestamp, tickEvents);
+        DomainResult outcomeResult = EvaluateFleetStatusesAndOutcome(tickTimestamp, tickEvents);
+        if (outcomeResult.IsFailure)
+        {
+            return DomainResult.Failure<TickExecutionReport>(outcomeResult.Error);
+        }
 
         _rulePipeline.OnTickPhase(new TickPhaseContext(
             this,
@@ -456,15 +474,22 @@ public sealed class BattleSession
         clearSource();
     }
 
-    private void RefreshSensorVisibility(int tickNumber)
+    private DomainResult RefreshSensorVisibility(int tickNumber)
     {
         for (int i = 0; i < _fleets.Length; i++)
         {
             FleetAggregate fleet = _fleets[i];
-            _visibilityByFleet[fleet.Id] = _sensorPolicy
-                .ComputeVisibility(fleet, _fleets, _activeMissiles, tickNumber)
-                .Value;
+            DomainResult<FleetVisibilitySnapshot> computed = _sensorPolicy
+                .ComputeVisibility(fleet, _fleets, _activeMissiles, tickNumber);
+            if (computed.IsFailure)
+            {
+                return DomainResult.Failure(computed.Error);
+            }
+
+            _visibilityByFleet[fleet.Id] = computed.Value;
         }
+
+        return DomainResult.Success();
     }
 
     private Dictionary<ShipId, Vector2D> CaptureAliveShipStartPositions()
@@ -728,6 +753,15 @@ public sealed class BattleSession
         List<IDomainEvent> tickEvents,
         Dictionary<ShipId, int> pendingDamageByShip)
     {
+        if (scheduledHits.Count > 1)
+        {
+            scheduledHits.Sort(static (left, right) =>
+            {
+                int timeCmp = left.Hit.TimeOfImpact.CompareTo(right.Hit.TimeOfImpact);
+                return timeCmp != 0 ? timeCmp : left.Missile.Id.CompareTo(right.Missile.Id);
+            });
+        }
+
         for (int i = 0; i < scheduledHits.Count; i++)
         {
             ScheduledMissileShipHit scheduled = scheduledHits[i];
@@ -794,7 +828,7 @@ public sealed class BattleSession
         }
     }
 
-    private void ApplyBatchedShipDamage(
+    private DomainResult ApplyBatchedShipDamage(
         Dictionary<ShipId, int> pendingDamageByShip,
         List<IDomainEvent> tickEvents)
     {
@@ -809,14 +843,22 @@ public sealed class BattleSession
                     continue;
                 }
 
-                DamageBreakdown breakdown = _damageModel.CalculateDamage(totalRawDamage, ship.Shield).Value;
+                DomainResult<DamageBreakdown> breakdownResult = _damageModel.CalculateDamage(totalRawDamage, ship.Shield);
+                if (breakdownResult.IsFailure)
+                {
+                    return DomainResult.Failure(breakdownResult.Error);
+                }
+
+                DamageBreakdown breakdown = breakdownResult.Value;
                 _ = fleet.ApplyDamageToShip(ship.Id, breakdown.ShieldDamage, breakdown.HullDamage);
                 DrainEvents(ship.DomainEvents, ship.ClearDomainEvents, tickEvents);
             }
         }
+
+        return DomainResult.Success();
     }
 
-    private void EvaluateFleetStatusesAndOutcome(DateTimeOffset tickTimestamp, List<IDomainEvent> tickEvents)
+    private DomainResult EvaluateFleetStatusesAndOutcome(DateTimeOffset tickTimestamp, List<IDomainEvent> tickEvents)
     {
         for (int i = 0; i < _fleets.Length; i++)
         {
@@ -824,7 +866,50 @@ public sealed class BattleSession
             DrainEvents(fleet.DomainEvents, fleet.ClearDomainEvents, tickEvents);
         }
 
-        BattleOutcomeEvaluation evaluation = _victoryPolicy.Evaluate(_fleets, CurrentTick, Config.MaxTicks).Value;
+        DomainResult<BattleOutcomeEvaluation> evalResult = _victoryPolicy.Evaluate(_fleets, CurrentTick, Config.MaxTicks);
+        if (evalResult.IsFailure)
+        {
+            return DomainResult.Failure(evalResult.Error);
+        }
+
+        BattleOutcomeEvaluation evaluation = evalResult.Value;
+        BattleSessionCompletedEvent? completedEvent = null;
+
+        if (evaluation.IsFinished)
+        {
+            if (evaluation.Status == VictoryEvaluationStatus.Victory)
+            {
+                PlayerId winnerId = evaluation.WinnerPlayerId!.Value;
+                if (winnerId != _fleets[0].PlayerId && winnerId != _fleets[1].PlayerId)
+                {
+                    return DomainResult.Failure(
+                        "BattleSession.InvalidWinnerPlayer",
+                        $"Victory policy returned player '{winnerId}' who does not participate in session '{Config.SessionId}'.");
+                }
+
+                completedEvent = BattleSessionCompletedEvent.CreateVictory(
+                    Config.SessionId,
+                    Config.SeasonId,
+                    _fleets[0].PlayerId,
+                    _fleets[1].PlayerId,
+                    winnerId,
+                    Config.IsRated,
+                    CurrentTick,
+                    tickTimestamp);
+            }
+            else
+            {
+                completedEvent = BattleSessionCompletedEvent.CreateDraw(
+                    Config.SessionId,
+                    Config.SeasonId,
+                    _fleets[0].PlayerId,
+                    _fleets[1].PlayerId,
+                    Config.IsRated,
+                    CurrentTick,
+                    tickTimestamp);
+            }
+        }
+
         Outcome = evaluation;
 
         tickEvents.Add(new BattleOutcomeEvaluatedEvent(
@@ -835,28 +920,11 @@ public sealed class BattleSession
 
         if (!evaluation.IsFinished)
         {
-            return;
+            return DomainResult.Success();
         }
 
+        CompletedEvent = completedEvent;
         Status = BattleSessionStatus.Completed;
-        CompletedEvent = evaluation.Status == VictoryEvaluationStatus.Victory
-            ? BattleSessionCompletedEvent.CreateVictory(
-                Config.SessionId,
-                Config.SeasonId,
-                _fleets[0].PlayerId,
-                _fleets[1].PlayerId,
-                evaluation.WinnerPlayerId!.Value,
-                Config.IsRated,
-                CurrentTick,
-                tickTimestamp)
-            : BattleSessionCompletedEvent.CreateDraw(
-                Config.SessionId,
-                Config.SeasonId,
-                _fleets[0].PlayerId,
-                _fleets[1].PlayerId,
-                Config.IsRated,
-                CurrentTick,
-                tickTimestamp);
 
         tickEvents.Add(new BattleSessionFinishedEvent(
             Guid.NewGuid(),
@@ -864,6 +932,8 @@ public sealed class BattleSession
             Config.SessionId,
             CurrentTick,
             evaluation));
+
+        return DomainResult.Success();
     }
 
     private MissileId NextDeterministicMissileId()
@@ -959,8 +1029,8 @@ public sealed class BattleSession
 
             _ = ship.MoveStraight();
             _ = _movedShipsThisTick.Add(shipId);
-            _session._rulePipeline.AfterActionCommitted(actionContext);
             DrainEvents(ship.DomainEvents, ship.ClearDomainEvents, _tickEvents);
+            NotifyActionCommitted(shipId, MoveShipCommand.CanonicalType, actionContext);
             return DomainResult.Success();
         }
 
@@ -1004,8 +1074,8 @@ public sealed class BattleSession
 
             _ = ship.Rotate(direction, steps);
             _ = _rotatedShipsThisTick.Add(shipId);
-            _session._rulePipeline.AfterActionCommitted(actionContext);
             DrainEvents(ship.DomainEvents, ship.ClearDomainEvents, _tickEvents);
+            NotifyActionCommitted(shipId, RotateShipCommand.CanonicalType, actionContext);
             return DomainResult.Success();
         }
 
@@ -1054,9 +1124,26 @@ public sealed class BattleSession
             _session.RegisterMissile(missile);
             _session._weaponNextReadyTick[cooldownKey] = (long)_session.CurrentTick + weaponType.CooldownTicks + 1L;
 
-            _session._rulePipeline.AfterActionCommitted(actionContext);
             DrainEvents(ship.DomainEvents, ship.ClearDomainEvents, _tickEvents);
+            NotifyActionCommitted(shipId, LaunchMissileCommand.CanonicalType, actionContext);
             return DomainResult.Success();
+        }
+
+        private void NotifyActionCommitted(ShipId shipId, string actionType, BattleActionContext actionContext)
+        {
+            try
+            {
+                _session._rulePipeline.AfterActionCommitted(actionContext);
+            }
+            catch (Exception ex)
+            {
+                RecordRejected(
+                    shipId,
+                    actionType,
+                    new DomainError(
+                        "BattleSession.PostCommitHookException",
+                        $"Post-commit rule hook for '{actionType}' threw {ex.GetType().Name}: {ex.Message}"));
+            }
         }
 
         private DomainResult<SpaceShip> TryGetOperationalShip(ShipId shipId, string actionType)

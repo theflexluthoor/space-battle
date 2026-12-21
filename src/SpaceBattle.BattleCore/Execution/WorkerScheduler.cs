@@ -113,16 +113,21 @@ public sealed class WorkerScheduler
                 continue;
             }
 
-            _ = actor.ProcessMessageQuantum(MaxMessagesPerQuantum, nowUtc);
-
-            if (actor.HasPendingMessages)
+            try
             {
-                EnqueueActiveUnique(actor);
+                _ = actor.ProcessMessageQuantum(MaxMessagesPerQuantum, nowUtc);
             }
-            else
+            finally
             {
-                _ = _activeSet.Remove(actor.SessionId);
-                _waitingGames[actor.SessionId] = actor;
+                if (actor.HasPendingMessages)
+                {
+                    EnqueueActiveUnique(actor);
+                }
+                else
+                {
+                    _ = _activeSet.Remove(actor.SessionId);
+                    _waitingGames[actor.SessionId] = actor;
+                }
             }
 
             return true;

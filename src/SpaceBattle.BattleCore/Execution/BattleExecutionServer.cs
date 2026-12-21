@@ -1,6 +1,7 @@
 using System.Collections.Concurrent;
 using System.Diagnostics.CodeAnalysis;
 using System.Globalization;
+using System.Text.Json;
 
 using SpaceBattle.BattleCore.Session;
 using SpaceBattle.Contracts.Identifiers;
@@ -38,11 +39,14 @@ public sealed class BattleExecutionServer : IDisposable
 {
     private readonly Lock _topologyLock = new();
     private readonly Dictionary<string, BattleWorker> _workers = new(StringComparer.Ordinal);
+    private readonly Dictionary<BattleWorker, int> _activeEvacuationTargets = new(ReferenceEqualityComparer.Instance);
+    private readonly HashSet<string> _drainingWorkers = new(StringComparer.Ordinal);
     private readonly HashSet<SessionId> _reservedSessions = [];
     private readonly ConcurrentDictionary<SessionId, BattleSessionExecutionProxy> _sessions = new();
     private readonly TimeProvider _timeProvider;
     private readonly WorkerOptions _workerOptions;
     private int _acceptingUserMessages = 1;
+    private long _inFlightSubmissions;
     private int _roundRobinCursor;
     private int _disposed;
 
@@ -159,6 +163,20 @@ public sealed class BattleExecutionServer : IDisposable
                     $"Worker '{normalizedId}' was not found.");
             }
 
+            if (_drainingWorkers.Contains(normalizedId))
+            {
+                return DomainResult.Failure(
+                    "ExecutionServer.WorkerAlreadyRemoving",
+                    $"Worker '{normalizedId}' is already being removed.");
+            }
+
+            if (_activeEvacuationTargets.ContainsKey(foundDeparting))
+            {
+                return DomainResult.Failure(
+                    "ExecutionServer.WorkerIsEvacuationTarget",
+                    $"Worker '{normalizedId}' is currently receiving evacuated sessions.");
+            }
+
             if (_workers.Count <= 1)
             {
                 return DomainResult.Failure(
@@ -170,6 +188,7 @@ public sealed class BattleExecutionServer : IDisposable
             {
                 string normalizedTarget = evacuationTargetWorkerId.Trim();
                 if (string.Equals(normalizedTarget, normalizedId, StringComparison.Ordinal)
+                    || _drainingWorkers.Contains(normalizedTarget)
                     || !_workers.TryGetValue(normalizedTarget, out BattleWorker? explicitTarget))
                 {
                     return DomainResult.Failure(
@@ -182,22 +201,45 @@ public sealed class BattleExecutionServer : IDisposable
             else
             {
                 evacuationTarget = _workers
-                    .Where(pair => !string.Equals(pair.Key, normalizedId, StringComparison.Ordinal))
+                    .Where(pair => !string.Equals(pair.Key, normalizedId, StringComparison.Ordinal)
+                        && !_drainingWorkers.Contains(pair.Key))
                     .OrderBy(static pair => pair.Key, StringComparer.Ordinal)
                     .First()
                     .Value;
             }
 
             departingWorker = foundDeparting;
-            _ = _workers.Remove(normalizedId);
+            _ = _drainingWorkers.Add(normalizedId);
+            _activeEvacuationTargets[evacuationTarget] = _activeEvacuationTargets.GetValueOrDefault(evacuationTarget) + 1;
         }
 
-        await departingWorker.SoftStopAsync(evacuationTarget).WaitAsync(cancellationToken).ConfigureAwait(false);
-        departingWorker.Dispose();
+        try
+        {
+            await departingWorker.SoftStopAsync(evacuationTarget).WaitAsync(cancellationToken).ConfigureAwait(false);
+            departingWorker.Dispose();
 
-        // Barrier on evacuationTarget ensures all evacuated AcceptMigratedGameTasks have executed
-        // and updated every BattleSessionExecutionProxy owner reference before RemoveWorkerAsync returns.
-        await evacuationTarget.EnqueueControlTask(static _ => { }).WaitAsync(cancellationToken).ConfigureAwait(false);
+            // Barrier on evacuationTarget ensures all evacuated AcceptMigratedGameTasks have executed
+            // and updated every BattleSessionExecutionProxy owner reference before RemoveWorkerAsync returns.
+            await evacuationTarget.EnqueueControlTask(static _ => { }).WaitAsync(cancellationToken).ConfigureAwait(false);
+        }
+        finally
+        {
+            using (_topologyLock.EnterScope())
+            {
+                _ = _drainingWorkers.Remove(normalizedId);
+                _ = _workers.Remove(normalizedId);
+                int remaining = _activeEvacuationTargets[evacuationTarget] - 1;
+                if (remaining == 0)
+                {
+                    _ = _activeEvacuationTargets.Remove(evacuationTarget);
+                }
+                else
+                {
+                    _activeEvacuationTargets[evacuationTarget] = remaining;
+                }
+            }
+        }
+
         return DomainResult.Success();
     }
 
@@ -210,9 +252,22 @@ public sealed class BattleExecutionServer : IDisposable
         cancellationToken.ThrowIfCancellationRequested();
 
         BattleWorker targetWorker = ResolveAndReserveTargetWorker(actor.SessionId, preferredWorkerId);
-        BattleSessionExecutionProxy proxy = await BattleSessionExecutionProxy
-            .AttachAsync(actor, targetWorker, cancellationToken)
-            .ConfigureAwait(false);
+        BattleSessionExecutionProxy proxy;
+        try
+        {
+            proxy = await BattleSessionExecutionProxy
+                .AttachAsync(actor, targetWorker, cancellationToken)
+                .ConfigureAwait(false);
+        }
+        catch
+        {
+            using (_topologyLock.EnterScope())
+            {
+                _ = _reservedSessions.Remove(actor.SessionId);
+            }
+
+            throw;
+        }
 
         _sessions[actor.SessionId] = proxy;
         return proxy;
@@ -251,21 +306,29 @@ public sealed class BattleExecutionServer : IDisposable
 
         ArgumentNullException.ThrowIfNull(message);
 
-        if (!IsAcceptingUserMessages)
+        _ = Interlocked.Increment(ref _inFlightSubmissions);
+        try
         {
-            return DomainResult.Failure(
-                "ExecutionServer.ShuttingDown",
-                "Endpoint rejected user message because server is shutting down.");
-        }
+            if (!IsAcceptingUserMessages)
+            {
+                return DomainResult.Failure(
+                    "ExecutionServer.ShuttingDown",
+                    "Endpoint rejected user message because server is shutting down.");
+            }
 
-        if (!_sessions.TryGetValue(sessionId, out BattleSessionExecutionProxy? proxy))
+            if (!_sessions.TryGetValue(sessionId, out BattleSessionExecutionProxy? proxy))
+            {
+                return DomainResult.Failure(
+                    "ExecutionServer.SessionNotFound",
+                    $"Session '{sessionId}' is not registered on this server.");
+            }
+
+            return proxy.TryEnqueueMessage(message);
+        }
+        finally
         {
-            return DomainResult.Failure(
-                "ExecutionServer.SessionNotFound",
-                $"Session '{sessionId}' is not registered on this server.");
+            _ = Interlocked.Decrement(ref _inFlightSubmissions);
         }
-
-        return proxy.TryEnqueueMessage(message);
     }
 
     public async Task<ServerExecutionSnapshot> CaptureSnapshotAndShutdownAsync(
@@ -278,9 +341,26 @@ public sealed class BattleExecutionServer : IDisposable
         using (_topologyLock.EnterScope())
         {
             _ = Interlocked.Exchange(ref _acceptingUserMessages, 0);
-            workers = _workers.Values.OrderBy(static w => w.WorkerId, StringComparer.Ordinal).ToArray();
-            workerIds = workers.Select(static w => w.WorkerId).ToArray();
-            _workers.Clear();
+        }
+
+        // Wait for any caller that passed IsAcceptingUserMessages before the shutdown flip,
+        // and any in-flight RemoveWorkerAsync evacuation, before capturing snapshots.
+        SpinWait.SpinUntil(() => Volatile.Read(ref _inFlightSubmissions) == 0);
+
+        while (true)
+        {
+            using (_topologyLock.EnterScope())
+            {
+                if (_drainingWorkers.Count == 0)
+                {
+                    workers = _workers.Values.OrderBy(static w => w.WorkerId, StringComparer.Ordinal).ToArray();
+                    workerIds = workers.Select(static w => w.WorkerId).ToArray();
+                    _workers.Clear();
+                    break;
+                }
+            }
+
+            await Task.Delay(1, cancellationToken).ConfigureAwait(false);
         }
 
         if (workers.Length > 0)
@@ -352,63 +432,93 @@ public sealed class BattleExecutionServer : IDisposable
         BattleExecutionServer server = new(timeProvider, workerOptions ?? WorkerOptions.Default, workerIds);
         HashSet<string> availableWorkers = new(workerIds, StringComparer.Ordinal);
 
-        for (int gameIndex = 0; gameIndex < snapshot.Games.Count; gameIndex++)
+        try
         {
-            GameExecutionSnapshot gameSnapshot = snapshot.Games[gameIndex];
-            RestoredBattleSessionRegistration registration = sessionRestorer(gameSnapshot)
-                ?? throw new InvalidOperationException(
-                    $"Session restorer returned null for session '{gameSnapshot.SessionId}'.");
-
-            BattleSession session = registration.Session;
-            IReadOnlyDictionary<FleetId, QueuedBotCommandSource> fleetSources = registration.FleetCommandSources;
-
-            Dictionary<int, IReadOnlyList<QueuedFleetCommand>> commandsByTick = [];
-            for (int c = 0; c < gameSnapshot.ExecutedCommands.Count; c++)
+            for (int gameIndex = 0; gameIndex < snapshot.Games.Count; gameIndex++)
             {
-                ExecutedTickCommands batch = gameSnapshot.ExecutedCommands[c];
-                commandsByTick[batch.TickNumber] = batch.Commands;
-            }
+                GameExecutionSnapshot gameSnapshot = snapshot.Games[gameIndex];
+                RestoredBattleSessionRegistration registration = sessionRestorer(gameSnapshot)
+                    ?? throw new InvalidOperationException(
+                        $"Session restorer returned null for session '{gameSnapshot.SessionId}'.");
 
-            for (int tick = 1; tick <= gameSnapshot.CurrentTick; tick++)
-            {
-                if (commandsByTick.TryGetValue(tick, out IReadOnlyList<QueuedFleetCommand>? tickCommands))
+                BattleSession session = registration.Session;
+                IReadOnlyDictionary<FleetId, QueuedBotCommandSource> fleetSources = registration.FleetCommandSources;
+
+                Dictionary<int, IReadOnlyList<QueuedFleetCommand>> commandsByTick = [];
+                for (int c = 0; c < gameSnapshot.ExecutedCommands.Count; c++)
                 {
-                    for (int idx = 0; idx < tickCommands.Count; idx++)
+                    ExecutedTickCommands batch = gameSnapshot.ExecutedCommands[c];
+                    if (batch.TickNumber > gameSnapshot.CurrentTick || !commandsByTick.TryAdd(batch.TickNumber, batch.Commands))
                     {
-                        QueuedFleetCommand cmd = tickCommands[idx];
-                        _ = fleetSources[cmd.FleetId].TryEnqueueCommand(cmd.Command);
+                        throw new InvalidOperationException(
+                            $"Invalid executed command batch at tick {batch.TickNumber} for session '{gameSnapshot.SessionId}'.");
                     }
                 }
 
-                DomainResult<TickExecutionReport> stepResult = session.StepTick();
-                if (stepResult.IsFailure)
+                for (int tick = 1; tick <= gameSnapshot.CurrentTick; tick++)
+                {
+                    if (commandsByTick.TryGetValue(tick, out IReadOnlyList<QueuedFleetCommand>? tickCommands))
+                    {
+                        for (int idx = 0; idx < tickCommands.Count; idx++)
+                        {
+                            QueuedFleetCommand cmd = tickCommands[idx];
+                            if (!fleetSources[cmd.FleetId].TryEnqueueCommand(cmd.Command))
+                            {
+                                throw new InvalidOperationException(
+                                    $"Failed to enqueue replay command at tick {tick} for fleet '{cmd.FleetId}' in session '{gameSnapshot.SessionId}'.");
+                            }
+                        }
+                    }
+
+                    DomainResult<TickExecutionReport> stepResult = session.StepTick();
+                    if (stepResult.IsFailure)
+                    {
+                        throw new InvalidOperationException(
+                            $"Failed to replay tick {tick} for session '{gameSnapshot.SessionId}': {stepResult.Error.Message}");
+                    }
+                }
+
+                string expectedRadarJson = JsonSerializer.Serialize(gameSnapshot.RadarSnapshot);
+                string actualRadarJson = JsonSerializer.Serialize(session.CaptureRadarSnapshot());
+                if (!string.Equals(expectedRadarJson, actualRadarJson, StringComparison.Ordinal))
                 {
                     throw new InvalidOperationException(
-                        $"Failed to replay tick {tick} for session '{gameSnapshot.SessionId}': {stepResult.Error.Message}");
+                        $"Replay divergence detected for session '{gameSnapshot.SessionId}' at tick {gameSnapshot.CurrentTick}.");
                 }
+
+                GameActor restoredActor = new(session, fleetSources, snapshot.CapturedAtUtc);
+                restoredActor.RestoreMetadata(gameSnapshot.Generation, gameSnapshot.ExecutedCommands);
+
+                for (int f = 0; f < gameSnapshot.PendingFleetCommands.Count; f++)
+                {
+                    QueuedFleetCommand pendingCmd = gameSnapshot.PendingFleetCommands[f];
+                    DomainResult enqueuePending = restoredActor.EnqueueFleetCommand(pendingCmd.FleetId, pendingCmd.Command);
+                    if (enqueuePending.IsFailure)
+                    {
+                        throw new InvalidOperationException(
+                            $"Failed to enqueue pending fleet command for session '{gameSnapshot.SessionId}': {enqueuePending.Error.Code} – {enqueuePending.Error.Message}");
+                    }
+                }
+
+                for (int m = 0; m < gameSnapshot.PendingMessages.Count; m++)
+                {
+                    // Restored GameActor uses unbounded capacity (int.MaxValue) and validated non-null snapshot entries.
+                    _ = restoredActor.MessageWriter.TryEnqueue(gameSnapshot.PendingMessages[m]);
+                }
+
+                string? preferredWorker = availableWorkers.Contains(gameSnapshot.WorkerId)
+                    ? gameSnapshot.WorkerId
+                    : null;
+                _ = await server.RegisterGameAsync(restoredActor, preferredWorker, cancellationToken).ConfigureAwait(false);
             }
 
-            GameActor restoredActor = new(session, fleetSources, snapshot.CapturedAtUtc);
-            restoredActor.RestoreMetadata(gameSnapshot.Generation, gameSnapshot.ExecutedCommands);
-
-            for (int f = 0; f < gameSnapshot.PendingFleetCommands.Count; f++)
-            {
-                QueuedFleetCommand pendingCmd = gameSnapshot.PendingFleetCommands[f];
-                _ = restoredActor.EnqueueFleetCommand(pendingCmd.FleetId, pendingCmd.Command);
-            }
-
-            for (int m = 0; m < gameSnapshot.PendingMessages.Count; m++)
-            {
-                _ = restoredActor.MessageWriter.TryEnqueue(gameSnapshot.PendingMessages[m]);
-            }
-
-            string? preferredWorker = availableWorkers.Contains(gameSnapshot.WorkerId)
-                ? gameSnapshot.WorkerId
-                : null;
-            _ = await server.RegisterGameAsync(restoredActor, preferredWorker, cancellationToken).ConfigureAwait(false);
+            return server;
         }
-
-        return server;
+        catch
+        {
+            server.Dispose();
+            throw;
+        }
     }
 
     public void Dispose()
@@ -450,7 +560,8 @@ public sealed class BattleExecutionServer : IDisposable
             if (preferredWorkerId is not null)
             {
                 string normalized = preferredWorkerId.Trim();
-                if (!_workers.TryGetValue(normalized, out BattleWorker? explicitWorker))
+                if (_drainingWorkers.Contains(normalized)
+                    || !_workers.TryGetValue(normalized, out BattleWorker? explicitWorker))
                 {
                     throw new KeyNotFoundException($"Worker '{preferredWorkerId}' does not exist in this server.");
                 }
@@ -460,10 +571,11 @@ public sealed class BattleExecutionServer : IDisposable
             else
             {
                 BattleWorker[] ordered = _workers.Values
+                    .Where(worker => !_drainingWorkers.Contains(worker.WorkerId))
                     .OrderBy(static worker => worker.WorkerId, StringComparer.Ordinal)
                     .ToArray();
                 int index = Interlocked.Increment(ref _roundRobinCursor) - 1;
-                selected = ordered[index % ordered.Length];
+                selected = ordered[(uint)index % (uint)ordered.Length];
             }
 
             _ = _reservedSessions.Add(sessionId);

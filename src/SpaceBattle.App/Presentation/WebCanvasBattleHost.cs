@@ -1444,11 +1444,6 @@ public sealed class WebCanvasBattleHost : IDisposable
                     .ExecuteGracefulShutdownAndSnapshotAsync(cancellationToken)
                     .ConfigureAwait(false);
 
-                _routedHandle?.Dispose();
-                _routedHandle = null;
-                _server.Dispose();
-                _server = null;
-
                 string compactJson = JsonSerializer.Serialize(capturedSnapshot);
                 string prettyJson = JsonSerializer.Serialize(capturedSnapshot, PrettyJsonOptions);
                 ServerExecutionSnapshot deserialized = JsonSerializer.Deserialize<ServerExecutionSnapshot>(compactJson)
@@ -1482,6 +1477,10 @@ public sealed class WebCanvasBattleHost : IDisposable
                     restoredServer.Dispose();
                     throw new InvalidOperationException("Restored live battle proxy was not registered.");
                 }
+
+                // Dispose previous server handles strictly AFTER replacement server is successfully restored.
+                _routedHandle?.Dispose();
+                _server.Dispose();
 
                 _server = restoredServer;
                 _endpointGateway = _root.CreateEndpointGateway(restoredServer);

@@ -21,6 +21,7 @@ public sealed class BattleWorker : IWorkerExecutionContext, IDisposable
 
     private IWorkerState? _currentState;
     private IWorkerState? _pendingStateTransition;
+    private BattleWorker? _softStopEvacuationTarget;
     private long _processedTaskCount;
     private long _faultedTaskCount;
     private int _evictedOrphanCount;
@@ -29,6 +30,7 @@ public sealed class BattleWorker : IWorkerExecutionContext, IDisposable
     private int _threadId;
     private bool _schedulingSuspended;
     private int _softStopRequested;
+    private int _softStopEntered;
     private int _hardStopRequested;
     private int _isEvacuating;
     private int _disposed;
@@ -135,10 +137,10 @@ public sealed class BattleWorker : IWorkerExecutionContext, IDisposable
         if (evacuationTarget is not null)
         {
             _ = Interlocked.Exchange(ref _isEvacuating, 1);
+            _ = Interlocked.CompareExchange(ref _softStopEvacuationTarget, evacuationTarget, null);
         }
 
         _ = Interlocked.Exchange(ref _softStopRequested, 1);
-        Volatile.Write(ref _pendingStateTransition, WorkerStates.CreateSoftStop(evacuationTarget));
         _inputMailbox.CompleteAdding();
         await _stoppedSignal.Task.ConfigureAwait(false);
     }
@@ -244,6 +246,13 @@ public sealed class BattleWorker : IWorkerExecutionContext, IDisposable
         if (Volatile.Read(ref _hardStopRequested) != 0)
         {
             return WorkerStates.CreateHardStop();
+        }
+
+        if (Volatile.Read(ref _softStopRequested) != 0)
+        {
+            return Interlocked.Exchange(ref _softStopEntered, 1) == 0
+                ? WorkerStates.CreateSoftStop(Volatile.Read(ref _softStopEvacuationTarget))
+                : null;
         }
 
         return Interlocked.Exchange(ref _pendingStateTransition, null);
@@ -540,15 +549,24 @@ public sealed class BattleWorker : IWorkerExecutionContext, IDisposable
                     current = urgentTransition;
                 }
 
-                IWorkerState? next = current.ProcessIteration(this);
-                if (!ReferenceEquals(next, current))
+                try
                 {
-                    Volatile.Write(ref _currentState, next);
+                    IWorkerState? next = current.ProcessIteration(this);
+                    if (!ReferenceEquals(next, current))
+                    {
+                        Volatile.Write(ref _currentState, next);
+                    }
+                }
+                catch
+                {
+                    _ = Interlocked.Increment(ref _faultedTaskCount);
                 }
             }
         }
         finally
         {
+            CompleteInputMailbox();
+            CancelRemainingTasks("Worker thread terminated.");
             Volatile.Write(ref _currentState, null);
             _ = _stoppedSignal.TrySetResult();
         }
@@ -641,6 +659,7 @@ internal sealed class AcceptMigratedGameTask : ISessionWorkerTask
 
     public void Cancel(string reason)
     {
+        _actor.MarkClosed();
         _ = _completionSource?.TrySetResult(
             DomainResult.Failure<BattleSessionMigratedEvent>("Execution.MigrationCancelled", reason));
     }

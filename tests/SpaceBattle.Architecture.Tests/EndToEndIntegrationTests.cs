@@ -255,6 +255,9 @@ public sealed class EndToEndIntegrationTests
         Assert.Equal(PlayerProfileStatus.Deactivated, tournament.DeactivationReport.Status);
         Assert.Equal(SeasonId.Create("2026-E2E"), tournament.FinalStandings.SeasonId);
         Assert.Equal(4, tournament.FinalStandings.Standings.Length);
+        Assert.Contains(
+            root.LeaderboardEventSink.PublishedEvents.OfType<SeasonClosedEvent>(),
+            static e => e.SeasonId == SeasonId.Create("2026-E2E"));
         Assert.Equal(SeasonStatus.Closed, root.Leaderboard.Status);
 
         // Scenario 4: Live JSON snapshot -> Graceful shutdown -> Restore -> Full SectorRadarSnapshot JSON bit-exact match
@@ -788,6 +791,9 @@ public sealed class EndToEndIntegrationTests
                 Assert.Equal("Closed", state.GetProperty("status").GetString());
                 Assert.True(state.GetProperty("analyticsExports").GetInt32() >= 1);
                 Assert.Equal(4, state.GetProperty("finalStandings").GetProperty("entries").GetArrayLength());
+                Assert.Contains(
+                    root.LeaderboardEventSink.PublishedEvents.OfType<SeasonClosedEvent>(),
+                    e => e.SeasonId == root.SeasonId);
             }
 
             using (JsonDocument resetDoc = await PostJsonAsync(http, "/api/tournament/reset", cts.Token))

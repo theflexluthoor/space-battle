@@ -433,3 +433,86 @@ public sealed record BattleSessionFinishedEvent : IDomainEvent
 
     public BattleOutcomeEvaluation Outcome { get; }
 }
+
+/// <summary>
+/// Domain event emitted when a post-commit rule hook throws after a ship action has already mutated session state.
+/// Distinct from <see cref="BattleCommandRejectedEvent"/> so committed actions are never misreported as rejected.
+/// </summary>
+public sealed record BattlePostCommitHookFailedEvent : IDomainEvent
+{
+    [JsonConstructor]
+    public BattlePostCommitHookFailedEvent(
+        Guid eventId,
+        DateTimeOffset occurredAtUtc,
+        SessionId sessionId,
+        int tickNumber,
+        FleetId fleetId,
+        ShipId shipId,
+        string actionType,
+        string errorCode,
+        string errorMessage)
+    {
+        if (eventId == Guid.Empty)
+        {
+            throw new ArgumentException("EventId cannot be empty.", nameof(eventId));
+        }
+
+        if (occurredAtUtc == default)
+        {
+            throw new ArgumentException("OccurredAtUtc cannot be default.", nameof(occurredAtUtc));
+        }
+
+        if (sessionId.IsEmpty)
+        {
+            throw new ArgumentException("SessionId cannot be empty.", nameof(sessionId));
+        }
+
+        if (tickNumber < 0)
+        {
+            throw new ArgumentOutOfRangeException(nameof(tickNumber), tickNumber, "TickNumber cannot be negative.");
+        }
+
+        if (fleetId.IsEmpty)
+        {
+            throw new ArgumentException("FleetId cannot be empty.", nameof(fleetId));
+        }
+
+        if (shipId.IsEmpty)
+        {
+            throw new ArgumentException("ShipId cannot be empty.", nameof(shipId));
+        }
+
+        ArgumentException.ThrowIfNullOrWhiteSpace(actionType);
+        ArgumentException.ThrowIfNullOrWhiteSpace(errorCode);
+        ArgumentException.ThrowIfNullOrWhiteSpace(errorMessage);
+
+        EventId = eventId;
+        OccurredAtUtc = occurredAtUtc.ToUniversalTime();
+        SessionId = sessionId;
+        TickNumber = tickNumber;
+        FleetId = fleetId;
+        ShipId = shipId;
+        ActionType = actionType;
+        ErrorCode = errorCode;
+        ErrorMessage = errorMessage;
+    }
+
+    public Guid EventId { get; }
+
+    public DateTimeOffset OccurredAtUtc { get; }
+
+    public SessionId SessionId { get; }
+
+    [JsonIgnore(Condition = JsonIgnoreCondition.Never)]
+    public int TickNumber { get; }
+
+    public FleetId FleetId { get; }
+
+    public ShipId ShipId { get; }
+
+    public string ActionType { get; }
+
+    public string ErrorCode { get; }
+
+    public string ErrorMessage { get; }
+}

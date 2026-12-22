@@ -429,17 +429,56 @@ public sealed class ExecutionServerSnapshotAndLoadTests
         Assert.Equal("ExecutionServer.WorkerIsEvacuationTarget", (await server.RemoveWorkerAsync("worker-2", "worker-3")).Error!.Code);
         Assert.Equal("ExecutionServer.InvalidEvacuationTarget", (await server.RemoveWorkerAsync("worker-3", "worker-1")).Error!.Code);
 
+        // CaptureSnapshotAndShutdownAsync waits for in-flight removal of worker-1 to finish cleanly.
         (BattleSession sPin, Dictionary<FleetId, QueuedBotCommandSource> srcPin) =
             ExecutionPrimitivesAndSchedulerTests.CreateTestSession(SessionId.New(), maxTicks: 5);
         await Assert.ThrowsAsync<KeyNotFoundException>(() =>
             server.RegisterGameAsync(new GameActor(sPin, srcPin, BaseUtc), preferredWorkerId: "worker-1"));
 
-        // CaptureSnapshotAndShutdownAsync waits for in-flight removal of worker-1 to finish cleanly.
         Task<ServerExecutionSnapshot> shutdownTask = server.CaptureSnapshotAndShutdownAsync();
         releaseHold.Set();
         await Task.WhenAll(holdW1, removingW1).WaitAsync(TimeSpan.FromSeconds(5));
         Assert.True((await removingW1).IsSuccess);
         _ = await shutdownTask.WaitAsync(TimeSpan.FromSeconds(5));
+
+        // Cancelling caller's wait on RemoveWorkerAsync keeps departing worker in _drainingWorkers and target protected until evacuation finishes.
+        using BattleExecutionServer serverCancel = new(clock, opts, initialWorkerCount: 3);
+        using ManualResetEventSlim enteredCancel = new(false);
+        using ManualResetEventSlim releaseCancel = new(false);
+        Task holdCancel = serverCancel.GetWorker("worker-1").EnqueueControlTask(_ =>
+        {
+            enteredCancel.Set();
+            releaseCancel.Wait(TimeSpan.FromSeconds(5));
+        });
+        Assert.True(enteredCancel.Wait(TimeSpan.FromSeconds(5)));
+        using CancellationTokenSource waitCts = new();
+        waitCts.CancelAfter(20);
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+            serverCancel.RemoveWorkerAsync("worker-1", "worker-2", waitCts.Token));
+        Assert.Equal("ExecutionServer.WorkerAlreadyRemoving", (await serverCancel.RemoveWorkerAsync("worker-1", "worker-3")).Error!.Code);
+        Assert.Equal("ExecutionServer.WorkerIsEvacuationTarget", (await serverCancel.RemoveWorkerAsync("worker-2", "worker-3")).Error!.Code);
+        releaseCancel.Set();
+        await holdCancel.WaitAsync(TimeSpan.FromSeconds(5));
+        await SpinWaitConditionAsync(() => serverCancel.WorkerIds.Count == 2, TimeSpan.FromSeconds(5));
+
+        // Faulted detached removalTask (evacuation target stopped mid-removal after caller cancel) hits fault observer cleanly.
+        using BattleExecutionServer serverFault = new(clock, opts, initialWorkerCount: 2);
+        using ManualResetEventSlim enteredFault = new(false);
+        using ManualResetEventSlim releaseFault = new(false);
+        Task holdFault = serverFault.GetWorker("worker-1").EnqueueControlTask(_ =>
+        {
+            enteredFault.Set();
+            releaseFault.Wait(TimeSpan.FromSeconds(5));
+        });
+        Assert.True(enteredFault.Wait(TimeSpan.FromSeconds(5)));
+        using CancellationTokenSource faultCts = new();
+        faultCts.CancelAfter(20);
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+            serverFault.RemoveWorkerAsync("worker-1", "worker-2", faultCts.Token));
+        await serverFault.GetWorker("worker-2").HardStopAsync().WaitAsync(TimeSpan.FromSeconds(5));
+        releaseFault.Set();
+        await holdFault.WaitAsync(TimeSpan.FromSeconds(5));
+        await SpinWaitConditionAsync(() => serverFault.WorkerIds.Count == 1, TimeSpan.FromSeconds(5));
 
         // Two workers evacuating concurrently into the same target increment/decrement refcount cleanly.
         using BattleExecutionServer serverRef = new(clock, opts, initialWorkerCount: 3);

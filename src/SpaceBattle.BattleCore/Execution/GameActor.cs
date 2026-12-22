@@ -17,6 +17,7 @@ public sealed class GameActor : IGameActorMessageTarget
     private readonly List<ExecutedTickCommands> _executedCommands = [];
     private readonly List<QueuedFleetCommand> _pendingFleetCommands = [];
     private readonly List<IDomainEvent> _migrationEvents = [];
+    private int _isClosed;
 
     public GameActor(
         BattleSession session,
@@ -69,7 +70,7 @@ public sealed class GameActor : IGameActorMessageTarget
 
     public DateTimeOffset LastActivityUtc { get; private set; }
 
-    public bool IsClosed { get; private set; }
+    public bool IsClosed => Volatile.Read(ref _isClosed) != 0;
 
     public int RejectedStaleGenerationCount { get; private set; }
 
@@ -230,7 +231,7 @@ public sealed class GameActor : IGameActorMessageTarget
 
     internal void MarkClosed()
     {
-        IsClosed = true;
+        Volatile.Write(ref _isClosed, 1);
     }
 
     void IGameActorMessageTarget.ApplyFleetCommand(FleetId fleetId, IBattleCommand command, int? expectedTickGeneration)

@@ -529,6 +529,9 @@ public sealed class BattleWorker : IWorkerExecutionContext, IDisposable
 
     private void RunThreadLoop()
     {
+        const int maxConsecutiveLoopFaults = 8;
+        int consecutiveFaults = 0;
+
         Volatile.Write(ref _threadId, Environment.CurrentManagedThreadId);
         _startedSignal.Set();
 
@@ -552,6 +555,7 @@ public sealed class BattleWorker : IWorkerExecutionContext, IDisposable
                 try
                 {
                     IWorkerState? next = current.ProcessIteration(this);
+                    consecutiveFaults = 0;
                     if (!ReferenceEquals(next, current))
                     {
                         Volatile.Write(ref _currentState, next);
@@ -560,6 +564,14 @@ public sealed class BattleWorker : IWorkerExecutionContext, IDisposable
                 catch
                 {
                     _ = Interlocked.Increment(ref _faultedTaskCount);
+                    consecutiveFaults++;
+                    if (Volatile.Read(ref _hardStopRequested) != 0
+                        || consecutiveFaults >= maxConsecutiveLoopFaults)
+                    {
+                        break;
+                    }
+
+                    Thread.Yield();
                 }
             }
         }
@@ -611,6 +623,7 @@ internal sealed class AcceptMigratedGameTask : ISessionWorkerTask
     private readonly int _atTick;
     private readonly long _generation;
     private readonly TaskCompletionSource<DomainResult<BattleSessionMigratedEvent>>? _completionSource;
+    private bool _registered;
 
     internal AcceptMigratedGameTask(
         GameActor actor,
@@ -640,6 +653,7 @@ internal sealed class AcceptMigratedGameTask : ISessionWorkerTask
         context.RemoveMigrationProxy(TargetSessionId);
         _actor.MarkActivity(context.TimeProvider.GetUtcNow());
         context.Scheduler.RegisterGame(_actor);
+        _registered = true;
 
         BattleSessionMigratedEvent migratedEvent = new(
             Guid.NewGuid(),
@@ -659,7 +673,11 @@ internal sealed class AcceptMigratedGameTask : ISessionWorkerTask
 
     public void Cancel(string reason)
     {
-        _actor.MarkClosed();
+        if (!_registered)
+        {
+            _actor.MarkClosed();
+        }
+
         _ = _completionSource?.TrySetResult(
             DomainResult.Failure<BattleSessionMigratedEvent>("Execution.MigrationCancelled", reason));
     }

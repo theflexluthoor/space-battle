@@ -44,7 +44,7 @@ public sealed record CoursePatternsReport(
 
 /// <summary>
 /// Exercises all live course-practice mechanisms on the active <see cref="SpaceBattleCompositionRoot"/>
-/// (4-level IoC HotSwap, ScopedBattleCommand, BridgeBattleCommand O(1) Stop, 2PC TransactionalBattleCommand rollback,
+/// (4-level IoC HotSwap, ScopedBattleCommand, BridgeBattleCommand O(1) Stop, TransactionalBattleCommand journal rollback,
 /// DynamicAdapterGenerator, IoC Commands.Macro, and LSP MacroBuilders).
 /// </summary>
 public static class CoursePatternsShowcase
@@ -88,7 +88,7 @@ public static class CoursePatternsShowcase
         _ = bridge.Execute(bridgeCtx);
         bool bridgeStoppedO1 = bridge.IsStopped && bridgeCtx.MoveCalls == 0;
 
-        // 4. TransactionalStateStore + TransactionalBattleCommand (PRAC04/p2-p3): atomic 2PC rollback on failing macro step
+        // 4. TransactionalStateStore + TransactionalBattleCommand (PRAC04/p2-p3): store-only journal rollback on failing macro step
         TransactionalStateStore<int> txStore = new();
         RuleStateKey fuelKey = RuleStateKey.Create(probeShipId, "fuel").Value;
         _ = txStore.SetValue(fuelKey, 50);
@@ -160,7 +160,7 @@ public static class CoursePatternsShowcase
 
         string summary = string.Create(
             CultureInfo.InvariantCulture,
-            $"HotReload v{versionBefore}->v{versionAfter} (moveCost={resolvedMoveCost}) | ScopedRestore={restoredScope} | BridgeStopO(1)={bridgeStoppedO1} | 2PC Rollback={rolledBack} (fuel={valueAfterRollback}) | DynamicAdapter='{adapterText}' | IoCMacro={macroSteps} steps | MacroBuilder={macroBuilder.BuilderCount} builders");
+            $"HotReload v{versionBefore}->v{versionAfter} (moveCost={resolvedMoveCost}) | ScopedRestore={restoredScope} | BridgeStopO(1)={bridgeStoppedO1} | TxRollback={rolledBack} (fuel={valueAfterRollback}) | DynamicAdapter='{adapterText}' | IoCMacro={macroSteps} steps | MacroBuilder={macroBuilder.BuilderCount} builders");
 
         return new CoursePatternsReport(
             versionBefore,
@@ -191,7 +191,7 @@ public static class CoursePatternsShowcase
         {
             _ = store.SetValue(key, newValue);
             return shouldFail
-                ? DomainResult.Failure("Tx.StepFailed", "Simulated second-step failure to trigger 2PC rollback.")
+                ? DomainResult.Failure("Tx.StepFailed", "Simulated second-step failure to trigger store journal rollback.")
                 : DomainResult.Success();
         }
     }

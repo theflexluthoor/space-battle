@@ -1,7 +1,7 @@
 namespace SpaceBattle.Rules.Transactions;
 
 /// <summary>
-/// Lifecycle status of an in-memory two-phase commit transaction (PRAC04).
+/// Lifecycle status of an in-memory transaction journal entry (PRAC04).
 /// </summary>
 public enum TransactionStatus
 {

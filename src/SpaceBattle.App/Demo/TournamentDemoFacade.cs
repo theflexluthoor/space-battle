@@ -361,10 +361,8 @@ public sealed class TournamentDemoFacade
                 $"    #{entry.Rank} {_root.ResolvePlayerCallsign(entry.PlayerId),-16} Rating={entry.Rating.Value}{frozenMark}"));
         }
 
-        // Flow 5.4: Season closure with immutable final standings Memento.
-        SeasonFinalStandings standings = _root.Leaderboard
-            .CloseSeason(_root.SeasonId, _root.TimeProvider.GetUtcNow())
-            .Value;
+        // Flow 5.4: Season closure with immutable final standings Memento and post-lock event publication.
+        SeasonFinalStandings standings = _root.CloseSeasonAndPublishEvents().Value;
         string championLabel = standings.Standings.Length > 0
             ? _root.ResolvePlayerCallsign(standings.Standings[0].PlayerId)
             : "(none)";

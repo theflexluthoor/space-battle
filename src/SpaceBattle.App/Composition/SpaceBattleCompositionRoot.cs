@@ -18,7 +18,9 @@ using SpaceBattle.BattleCore.Extensions;
 using SpaceBattle.BattleCore.Policies;
 using SpaceBattle.BattleCore.Primitives;
 using SpaceBattle.BattleCore.Session;
+using SpaceBattle.Contracts.Events;
 using SpaceBattle.Contracts.Identifiers;
+using SpaceBattle.Contracts.Results;
 using SpaceBattle.Rules.Bus;
 using SpaceBattle.Rules.Commands;
 using SpaceBattle.Rules.Meteorites;
@@ -663,6 +665,11 @@ public sealed class SpaceBattleCompositionRoot : IDisposable
         return resolvedSeason;
     }
 
+    public DomainResult<SeasonFinalStandings> CloseSeasonAndPublishEvents()
+    {
+        return TournamentConsumer.CloseSeasonAndPublishEvents(TimeProvider.GetUtcNow());
+    }
+
     private void InitializeTournamentSeason(SeasonId seasonId)
     {
         _tournamentSubscription?.Dispose();
@@ -1161,8 +1168,10 @@ public sealed class SpaceBattleCompositionRoot : IDisposable
     }
 
     /// <summary>
-    /// Atomically hot-reloads shared Context 4 default rule configurations for all existing and future session scopes
-    /// using Copy-on-Write swap on <see cref="HotSwapProxyRuleScope"/> (PRAC04, zero locks, zero server restart).
+    /// Atomically hot-reloads shared Context 4 default rule configurations for newly created default-config sessions
+    /// using a Copy-on-Write <see cref="ReadOnlyRuleScope"/> swap on <see cref="HotSwapProxyRuleScope"/> (PRAC04).
+    /// Writers are serialized by <c>_hotSwapLock</c>; readers remain lock-free via <see cref="Volatile.Read{T}(ref readonly T)"/>.
+    /// Already-running sessions keep the rule config instances resolved at assembly time.
     /// </summary>
     public int HotSwapDefaultRuleConfigs(
         FuelConsumptionConfig? fuelConfig = null,

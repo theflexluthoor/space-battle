@@ -213,14 +213,29 @@ public sealed class BattleExecutionServer : IDisposable
             _activeEvacuationTargets[evacuationTarget] = _activeEvacuationTargets.GetValueOrDefault(evacuationTarget) + 1;
         }
 
+        Task removalTask = CompleteWorkerRemovalAsync(normalizedId, departingWorker, evacuationTarget);
+        _ = removalTask.ContinueWith(
+            static task => _ = task.Exception,
+            CancellationToken.None,
+            TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously,
+            TaskScheduler.Default);
+        await removalTask.WaitAsync(cancellationToken).ConfigureAwait(false);
+        return DomainResult.Success();
+    }
+
+    private async Task CompleteWorkerRemovalAsync(
+        string normalizedId,
+        BattleWorker departingWorker,
+        BattleWorker evacuationTarget)
+    {
         try
         {
-            await departingWorker.SoftStopAsync(evacuationTarget).WaitAsync(cancellationToken).ConfigureAwait(false);
+            await departingWorker.SoftStopAsync(evacuationTarget).ConfigureAwait(false);
             departingWorker.Dispose();
 
             // Barrier on evacuationTarget ensures all evacuated AcceptMigratedGameTasks have executed
-            // and updated every BattleSessionExecutionProxy owner reference before RemoveWorkerAsync returns.
-            await evacuationTarget.EnqueueControlTask(static _ => { }).WaitAsync(cancellationToken).ConfigureAwait(false);
+            // and updated every BattleSessionExecutionProxy owner reference before removal completes.
+            await evacuationTarget.EnqueueControlTask(static _ => { }).ConfigureAwait(false);
         }
         finally
         {
@@ -239,8 +254,6 @@ public sealed class BattleExecutionServer : IDisposable
                 }
             }
         }
-
-        return DomainResult.Success();
     }
 
     public async Task<BattleSessionExecutionProxy> RegisterGameAsync(

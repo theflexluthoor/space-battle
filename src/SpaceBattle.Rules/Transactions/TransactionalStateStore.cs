@@ -5,7 +5,7 @@ using SpaceBattle.Contracts.Results;
 namespace SpaceBattle.Rules.Transactions;
 
 /// <summary>
-/// Single-threaded in-memory state store implementing a local Two-Phase Commit (2PC) transaction journal (PRAC04).
+/// Single-threaded in-memory state store implementing a local transaction journal (Begin/Commit/Rollback/Compact, PRAC04).
 /// Encapsulates rollback semantics behind <see cref="TryGetValue"/> and <see cref="SetValue"/> so failing macro-operations
 /// leave rule state completely consistent without compensating actions.
 /// </summary>

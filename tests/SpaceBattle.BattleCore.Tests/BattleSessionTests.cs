@@ -1416,8 +1416,24 @@ public sealed class BattleSessionTests
         Assert.Single(report.TickEvents.OfType<ShipMovedEvent>());
         Assert.Empty(session.Fleets[0].Ships[0].DomainEvents);
         Assert.Contains(
-            report.TickEvents.OfType<BattleCommandRejectedEvent>(),
+            report.TickEvents.OfType<BattlePostCommitHookFailedEvent>(),
             static r => r.ErrorCode == "BattleSession.PostCommitHookException");
+        Assert.DoesNotContain(report.TickEvents.OfType<BattleCommandRejectedEvent>(), static _ => true);
+
+        // Constructor guards and JSON round-trip for BattlePostCommitHookFailedEvent.
+        BattlePostCommitHookFailedEvent hookEvent = report.TickEvents.OfType<BattlePostCommitHookFailedEvent>().Single();
+        string hookJson = JsonSerializer.Serialize(hookEvent);
+        BattlePostCommitHookFailedEvent restoredHook = JsonSerializer.Deserialize<BattlePostCommitHookFailedEvent>(hookJson)!;
+        Assert.Equal(hookEvent, restoredHook);
+        Assert.Throws<ArgumentException>(() => new BattlePostCommitHookFailedEvent(Guid.Empty, BaseTimestamp, SessionId.New(), 1, fleetAId, shipA, "Battle.Move", "E", "m"));
+        Assert.Throws<ArgumentException>(() => new BattlePostCommitHookFailedEvent(Guid.NewGuid(), default, SessionId.New(), 1, fleetAId, shipA, "Battle.Move", "E", "m"));
+        Assert.Throws<ArgumentException>(() => new BattlePostCommitHookFailedEvent(Guid.NewGuid(), BaseTimestamp, default, 1, fleetAId, shipA, "Battle.Move", "E", "m"));
+        Assert.Throws<ArgumentOutOfRangeException>(() => new BattlePostCommitHookFailedEvent(Guid.NewGuid(), BaseTimestamp, SessionId.New(), -1, fleetAId, shipA, "Battle.Move", "E", "m"));
+        Assert.Throws<ArgumentException>(() => new BattlePostCommitHookFailedEvent(Guid.NewGuid(), BaseTimestamp, SessionId.New(), 1, default, shipA, "Battle.Move", "E", "m"));
+        Assert.Throws<ArgumentException>(() => new BattlePostCommitHookFailedEvent(Guid.NewGuid(), BaseTimestamp, SessionId.New(), 1, fleetAId, default, "Battle.Move", "E", "m"));
+        Assert.Throws<ArgumentException>(() => new BattlePostCommitHookFailedEvent(Guid.NewGuid(), BaseTimestamp, SessionId.New(), 1, fleetAId, shipA, " ", "E", "m"));
+        Assert.Throws<ArgumentException>(() => new BattlePostCommitHookFailedEvent(Guid.NewGuid(), BaseTimestamp, SessionId.New(), 1, fleetAId, shipA, "Battle.Move", " ", "m"));
+        Assert.Throws<ArgumentException>(() => new BattlePostCommitHookFailedEvent(Guid.NewGuid(), BaseTimestamp, SessionId.New(), 1, fleetAId, shipA, "Battle.Move", "E", " "));
     }
 
     [Fact]
@@ -1446,18 +1462,24 @@ public sealed class BattleSessionTests
             clock,
             new BattleSessionPolicies { SensorPolicy = new FailingSensorPolicy(failAtTick: 0) }));
 
-        // 2. Runtime sensor policy failure rolls back CurrentTick and returns Failure.
+        // 2. Runtime sensor policy failure happens BEFORE TickStart hooks and rolls back CurrentTick.
+        int tickStartCalls = 0;
         BattleSession sensorFailSession = BattleSession.Create(
             CreateConfig(maxTicks: 5),
             new BattleFleetParticipant(compA, new DelegateBotCommandSource(_ => [])),
             new BattleFleetParticipant(compB, new DelegateBotCommandSource(_ => [])),
             weapons,
             clock,
-            new BattleSessionPolicies { SensorPolicy = new FailingSensorPolicy(failAtTick: 1) });
+            new BattleSessionPolicies
+            {
+                SensorPolicy = new FailingSensorPolicy(failAtTick: 1),
+                RulePipeline = new CountingTickPhasePipeline(() => tickStartCalls++),
+            });
         DomainResult<TickExecutionReport> sensorFail = sensorFailSession.StepTick();
         Assert.True(sensorFail.IsFailure);
         Assert.Equal("Sensor.Boom", sensorFail.Error.Code);
         Assert.Equal(0, sensorFailSession.CurrentTick);
+        Assert.Equal(0, tickStartCalls);
 
         // 3. Damage model failure returns Failure cleanly without throwing.
         BattleSession damageFailSession = BattleSession.Create(
@@ -1500,6 +1522,24 @@ public sealed class BattleSessionTests
         Assert.Equal("BattleSession.InvalidWinnerPlayer", foreignWinner.Error.Code);
         Assert.Equal(BattleSessionStatus.Running, foreignWinnerSession.Status);
         Assert.Null(foreignWinnerSession.CompletedEvent);
+
+        // Mismatched WinnerFleetId/WinnerPlayerId pair (fleetA with playerB) also rejected cleanly.
+        BattleSession mismatchedPairSession = BattleSession.Create(
+            CreateConfig(maxTicks: 5),
+            new BattleFleetParticipant(compA, new DelegateBotCommandSource(_ => [])),
+            new BattleFleetParticipant(compB, new DelegateBotCommandSource(_ => [])),
+            weapons,
+            clock,
+            new BattleSessionPolicies
+            {
+                VictoryPolicy = new StubVictoryPolicy(
+                    DomainResult.Success(BattleOutcomeEvaluation.Victory(fleetAId, playerB))),
+            });
+        DomainResult<TickExecutionReport> mismatchedPair = mismatchedPairSession.StepTick();
+        Assert.True(mismatchedPair.IsFailure);
+        Assert.Equal("BattleSession.InvalidWinnerPlayer", mismatchedPair.Error.Code);
+        Assert.Equal(BattleSessionStatus.Running, mismatchedPairSession.Status);
+        Assert.Null(mismatchedPairSession.CompletedEvent);
     }
 
     [Fact]
@@ -1532,6 +1572,17 @@ public sealed class BattleSessionTests
         Assert.Equal(2, hits.Length);
         Assert.True(hits[0].TimeOfImpact <= hits[1].TimeOfImpact);
         Assert.True(hits[0].TimeOfImpact < hits[1].TimeOfImpact);
+    }
+
+    private sealed class CountingTickPhasePipeline(Action onTickPhase) : IRuleExecutionPipeline
+    {
+        public ActionInterceptionDecision BeforeAction(BattleActionContext context) => ActionInterceptionDecision.Allow();
+
+        public void AfterActionCommitted(BattleActionContext context)
+        {
+        }
+
+        public void OnTickPhase(ITickPhaseContext context) => onTickPhase();
     }
 
     private sealed class ThrowingAfterCommitPipeline : IRuleExecutionPipeline

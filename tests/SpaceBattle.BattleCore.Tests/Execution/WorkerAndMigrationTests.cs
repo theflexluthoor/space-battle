@@ -944,13 +944,13 @@ public sealed class WorkerAndMigrationTests
     }
 
     [Fact]
-    public async Task SoftStop_ShouldNotBeOverwrittenByPendingTransition_AndWorkerSurvivesQuantumFault()
+    public async Task SoftStop_ShouldNotBeOverwrittenByPendingTransition()
     {
         FixedTimeProvider clock = new(BaseUtc);
         WorkerOptions opts = WorkerOptions.Create(16, 4, 2, 4, TimeSpan.FromMilliseconds(2), TimeSpan.FromMinutes(5)).Value;
         using BattleWorker worker = new("resilient-w", clock, opts);
 
-        // Enqueue a throwing GameActorMessage so WorkerScheduler.RunOneQuantum's finally and BattleWorker.RunThreadLoop's catch run.
+        // Register a live actor with a valid queued command to confirm normal scheduling alongside SoftStop.
         (BattleSession session, Dictionary<FleetId, QueuedBotCommandSource> sources) =
             ExecutionPrimitivesAndSchedulerTests.CreateTestSession(SessionId.New(), maxTicks: 10);
         GameActor actor = new(session, sources, BaseUtc);
@@ -961,7 +961,7 @@ public sealed class WorkerAndMigrationTests
             ctx.Scheduler.NotifyMessageEnqueued(actor);
         }).WaitAsync(TimeSpan.FromSeconds(5));
 
-        // Verify SoftStop wins even if RequestStateTransition(Running) was already written before SoftStopAsync completes.
+        // Verify SoftStop wins even if RequestStateTransition(Running) runs concurrently before SoftStop completes.
         using ManualResetEventSlim holdEntered = new(false);
         using ManualResetEventSlim releaseHold = new(false);
         Task holdTask = worker.EnqueueControlTask(ctx =>
@@ -976,7 +976,7 @@ public sealed class WorkerAndMigrationTests
         releaseHold.Set();
         await Task.WhenAll(holdTask, softStop).WaitAsync(TimeSpan.FromSeconds(5));
         Assert.Equal(WorkerStateKind.Stopped, worker.StateKind);
-        Assert.True(worker.FaultedTaskCount >= 0);
+        Assert.Equal(0, worker.FaultedTaskCount);
     }
 
     [Fact]
@@ -993,6 +993,44 @@ public sealed class WorkerAndMigrationTests
         await flakyWorker.SoftStopAsync().WaitAsync(TimeSpan.FromSeconds(5));
         Assert.Equal(WorkerStateKind.Stopped, flakyWorker.StateKind);
 
+        // Throwing persistently inside TimeProvider terminates cleanly after MaxConsecutiveLoopFaults (no 100% CPU hang).
+        AlwaysThrowingTimeProvider brokenClock = new();
+        using BattleWorker brokenWorker = new("broken-w", brokenClock, opts);
+        await brokenWorker.SoftStopAsync().WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Equal(WorkerStateKind.Stopped, brokenWorker.StateKind);
+        Assert.True(brokenWorker.FaultedTaskCount >= 1);
+
+        // Also exercise consecutiveFaults limit while NOT stopping (Running state).
+        using BattleWorker brokenRunningWorker = new("broken-run-w", new AlwaysThrowingTimeProvider(), opts);
+        await SpinWaitUntilAsync(() => brokenRunningWorker.StateKind == WorkerStateKind.Stopped, TimeSpan.FromSeconds(5));
+        Assert.True(brokenRunningWorker.FaultedTaskCount >= 8);
+
+        // Post-registration fault inside AcceptMigratedGameTask (2nd GetUtcNow after RegisterGame) must NOT mark the actor closed.
+        // Hold migDst inside a control task while migSrc evacuates so AcceptMigratedGameTask executes before any scheduler quantum.
+        ThrowOnCallTimeProvider postRegClock = new(BaseUtc, failOnCall: 2);
+        using BattleWorker migSrc = new("mig-src", clock, opts);
+        using BattleWorker migDst = new("mig-dst", postRegClock, opts);
+        (BattleSession migSession, Dictionary<FleetId, QueuedBotCommandSource> migSources) =
+            ExecutionPrimitivesAndSchedulerTests.CreateTestSession(SessionId.New(), maxTicks: 5);
+        GameActor migActor = new(migSession, migSources, BaseUtc);
+        await migSrc.EnqueueControlTask(ctx => ctx.Scheduler.RegisterGame(migActor)).WaitAsync(TimeSpan.FromSeconds(5));
+        using ManualResetEventSlim dstHoldEntered = new(false);
+        using ManualResetEventSlim dstHoldRelease = new(false);
+        Task dstHold = migDst.EnqueueControlTask(_ =>
+        {
+            dstHoldEntered.Set();
+            dstHoldRelease.Wait(TimeSpan.FromSeconds(5));
+        });
+        Assert.True(dstHoldEntered.Wait(TimeSpan.FromSeconds(5)));
+        await migSrc.SoftStopAsync(evacuationTarget: migDst).WaitAsync(TimeSpan.FromSeconds(5));
+        postRegClock.Arm();
+        dstHoldRelease.Set();
+        await dstHold.WaitAsync(TimeSpan.FromSeconds(5));
+        await SpinWaitUntilAsync(() => migDst.FaultedTaskCount >= 1, TimeSpan.FromSeconds(5));
+        int dstGameCount = await migDst.EnqueueControlQuery(static ctx => ctx.Scheduler.TotalGameCount).WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Equal(1, dstGameCount);
+        Assert.False(migActor.IsClosed);
+
         // Also cover BattleExecutionServer.RegisterGameAsync catch when AttachAsync throws on a stopped worker.
         using BattleExecutionServer server = new(clock, opts, initialWorkerCount: 1);
         await server.GetWorker("worker-1").SoftStopAsync().WaitAsync(TimeSpan.FromSeconds(5));
@@ -1003,6 +1041,29 @@ public sealed class WorkerAndMigrationTests
             server.RegisterGameAsync(new GameActor(failSession, failSources, BaseUtc), preferredWorkerId: "worker-1"));
         server.AddWorker("worker-2");
         Assert.NotNull(await server.RegisterGameAsync(new GameActor(failSession, failSources, BaseUtc), preferredWorkerId: "worker-2"));
+    }
+
+    private sealed class ThrowOnCallTimeProvider(DateTimeOffset initialUtc, int failOnCall) : TimeProvider
+    {
+        private int _armed;
+        private int _callCount;
+
+        public void Arm() => Interlocked.Exchange(ref _armed, 1);
+
+        public override DateTimeOffset GetUtcNow()
+        {
+            if (Volatile.Read(ref _armed) != 0 && Interlocked.Increment(ref _callCount) == failOnCall)
+            {
+                throw new InvalidOperationException("Post-registration clock fault.");
+            }
+
+            return initialUtc;
+        }
+    }
+
+    private sealed class AlwaysThrowingTimeProvider : TimeProvider
+    {
+        public override DateTimeOffset GetUtcNow() => throw new InvalidOperationException("Permanent clock fault.");
     }
 
     private sealed class ThrowingOnceTimeProvider(DateTimeOffset initialUtc) : TimeProvider

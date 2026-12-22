@@ -2,6 +2,7 @@ using System.Collections.Concurrent;
 
 using SpaceBattle.Contracts.Events;
 using SpaceBattle.Contracts.Identifiers;
+using SpaceBattle.Contracts.Results;
 using SpaceBattle.Tournament.Leaderboard;
 using SpaceBattle.Tournament.Persistence;
 using SpaceBattle.Tournament.Profiles;
@@ -212,6 +213,31 @@ public sealed class TournamentRatingAndLeaderboardConsumer : IIntegrationEventCo
         }
 
         return Task.CompletedTask;
+    }
+
+    public DomainResult<SeasonFinalStandings> CloseSeasonAndPublishEvents(DateTimeOffset closedAtUtc)
+    {
+        DomainResult<SeasonFinalStandings> closeResult;
+        IReadOnlyList<IDomainEvent>? drainedEvents = null;
+
+        using (_projectionLock.EnterScope())
+        {
+            closeResult = _leaderboard.CloseSeason(_leaderboard.SeasonId, closedAtUtc);
+            if (closeResult.IsSuccess && _leaderboardEventSink is not null)
+            {
+                drainedEvents = _leaderboard.DrainDomainEvents();
+            }
+        }
+
+        if (drainedEvents is not null)
+        {
+            for (int index = 0; index < drainedEvents.Count; index++)
+            {
+                _leaderboardEventSink!.Publish(drainedEvents[index]);
+            }
+        }
+
+        return closeResult;
     }
 
     private void TryCompletePendingDeactivation(PlayerId playerId)

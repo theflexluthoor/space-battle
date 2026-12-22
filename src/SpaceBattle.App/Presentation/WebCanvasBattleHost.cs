@@ -2298,9 +2298,7 @@ public sealed class WebCanvasBattleHost : IDisposable
         await _tournamentGate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
-            DomainResult<SeasonFinalStandings> closeResult = _root.Leaderboard.CloseSeason(
-                _root.SeasonId,
-                _root.TimeProvider.GetUtcNow());
+            DomainResult<SeasonFinalStandings> closeResult = _root.CloseSeasonAndPublishEvents();
 
             if (closeResult.IsFailure)
             {
@@ -3907,10 +3905,10 @@ public sealed class WebCanvasBattleHost : IDisposable
 
         <div class="defense-card">
           <div class="defense-bar">
-            <div class="section-title" style="margin:0;color:#2dd4bf">PRAC01–06 + LEC06–07: 4-Уровневый IoC HotReload, Bridge O(1), 2PC, Adapter, MacroBuilder &amp; WS</div>
+            <div class="section-title" style="margin:0;color:#2dd4bf">PRAC01–06 + LEC06–07: 4-Уровневый IoC HotReload, Bridge O(1), Journal Rollback, Adapter, MacroBuilder &amp; WS</div>
             <button tabindex="-1" class="accent sm" onclick="runCoursePatterns(this)">🔥 Запустить проверку</button>
           </div>
-          <div class="banner" id="prac-patterns-banner" style="margin-top:8px">Двусторонний WebSocket доступен по <code style="color:#5eead4">/ws</code>. Нажми кнопку, чтобы выполнить живой <code style="color:#fff">HotSwapProxyRuleScope</code>, <code style="color:#fff">ScopedBattleCommand</code>, <code style="color:#fff">BridgeBattleCommand.Stop()</code>, откат 2PC (<code style="color:#fff">TransactionalStateStore</code>), runtime <code style="color:#fff">DynamicAdapterGenerator</code> и <code style="color:#fff">MacroBuilder</code>.</div>
+          <div class="banner" id="prac-patterns-banner" style="margin-top:8px">Двусторонний WebSocket доступен по <code style="color:#5eead4">/ws</code>. Нажми кнопку, чтобы выполнить живой <code style="color:#fff">HotSwapProxyRuleScope</code>, <code style="color:#fff">ScopedBattleCommand</code>, <code style="color:#fff">BridgeBattleCommand.Stop()</code>, откат журнала (<code style="color:#fff">TransactionalStateStore</code>), runtime <code style="color:#fff">DynamicAdapterGenerator</code> и <code style="color:#fff">MacroBuilder</code>.</div>
           <div class="kpi-row" id="prac-patterns-kpis"></div>
         </div>
       </div>
@@ -6482,7 +6480,7 @@ async function runEndpointBenchmark(btn) {
 async function runCoursePatterns(btn) {
   if (btn) { btn.blur(); btn.disabled = true; }
   const banner = document.getElementById('prac-patterns-banner');
-  if (banner) banner.textContent = 'Выполняется HotSwapProxyRuleScope, Bridge O(1), 2PC Rollback, DynamicAdapter и MacroBuilder...';
+  if (banner) banner.textContent = 'Выполняется HotSwapProxyRuleScope, Bridge O(1), Journal Rollback, DynamicAdapter и MacroBuilder...';
   try {
     const res = await fetch('/api/ioc/patterns?moveCost=3', { method: 'POST' });
     const d = await res.json();
@@ -6492,7 +6490,7 @@ async function runCoursePatterns(btn) {
       kpis.innerHTML =
         `<div class="kpi"><span>HotReload IoC</span><strong class="ok">v${d.hotReloadVersionBefore} -> v${d.hotReloadVersionAfter} (cost=${d.fuelMoveCostAfterReload})</strong></div>` +
         `<div class="kpi"><span>Bridge O(1) Stop</span><strong class="${d.bridgeStopCancelledInO1 ? 'ok' : 'bad'}">${d.bridgeStopCancelledInO1 ? 'OK' : 'FAIL'}</strong></div>` +
-        `<div class="kpi"><span>2PC Rollback</span><strong class="${d.twoPhaseCommitRolledBackOnFailure ? 'ok' : 'bad'}">${d.twoPhaseCommitRolledBackOnFailure ? 'ROLLED BACK (' + d.transactionStoreValueAfterRollback + ')' : 'FAIL'}</strong></div>` +
+        `<div class="kpi"><span>Journal Rollback</span><strong class="${d.twoPhaseCommitRolledBackOnFailure ? 'ok' : 'bad'}">${d.twoPhaseCommitRolledBackOnFailure ? 'ROLLED BACK (' + d.transactionStoreValueAfterRollback + ')' : 'FAIL'}</strong></div>` +
         `<div class="kpi"><span>DynamicAdapter</span><strong class="ok">${escapeHtml(d.dynamicAdapterResult)}</strong></div>` +
         `<div class="kpi"><span>MacroBuilder / IoC Macro</span><strong>${d.macroBuilderReplicas} / ${d.ioCMacroCommandSteps}</strong></div>`;
     }
